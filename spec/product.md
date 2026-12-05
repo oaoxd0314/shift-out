@@ -182,3 +182,20 @@ CLI 每次執行都重新掃描，不使用桌面版的 scan cache。
 - Header 的 `(saved scan)` 表示這份資料不是這次啟動掃的。
 - 候選項目不存檔，每次都從載入的檔案樹重新辨識。
 - 可以直接用存檔的資料清除（清除前會逐項重新驗證，見 [cleanup.md](cleanup.md)）。真正清除後存檔會刪掉。
+
+## 視覺識別
+
+品牌色四個，其他顏色都由它們推導，全部定義在 `crates/desktop/src/ui.rs`，view 裡不寫死顏色。
+
+| 名稱 | 色碼 | 用途 |
+|---|---|---|
+| Graphite | `#17191C` | 頁面背景、icon 底板 |
+| Ivory | `#F5F5F0` | 主要文字、icon 圖形 |
+| Slate | `#8B919A` | 次要文字 |
+| Mint | `#A4D4B4` | 唯一的強調色：主要按鈕、選取狀態、低風險 |
+
+- 語意色：中風險用琥珀色，高風險與確認清除的按鈕用珊瑚紅，Protected 用藍色。
+- 類別容量條與旭日圖用一組八個低彩度色，從 Mint 開始。顏色旁邊一律有文字與容量。
+- `ui.rs` 的測試會計算對比度：主要文字至少 7:1，次要文字與語意色至少 4.5:1。
+
+App icon 的母版是 `assets/icon.svg`，用 `assets/build-icon.sh` 產生 `assets/Shift.iconset/` 與 `assets/Shift.icns`。App bundle 使用 `Shift.icns`。`assets/Shift.icon` 是 Icon Composer 格式的來源檔。
