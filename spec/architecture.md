@@ -394,6 +394,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 | `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、確認對話框、一次清除的三個步驟（Removing、Updating scan 或 Rescanning、Finding junk）、過期狀態、結果通知與它的逐項結果。能不能勾選、預設勾選、規則的載入與修改都呼叫 `shift_out_core::app`；dry run 與真正的清除都是 `app::run_cleanup`，清除後的掃描結果是 `app::save_scan_after_cleanup` | 沒有 |
 | `progress` | 載入畫面的計算：目前是哪個步驟與每個步驟的狀態、進度條的比例（確定或未知）、`Removing 3 of 12` 的文字、路徑從中間截短、未知進度的色塊位置 | 沒有 |
 | `quick_select` | 風險 chip、大小篩選、規則篩選的畫面狀態（chip 的數字與狀態、點一下要切換哪些列、哪些列顯示）；選到哪些項目由 `app::select`、顯示哪些列由 `app::matches` 決定 | 沒有 |
+| `junk_layout` | Junk Inspector 的版面常數（視窗尺寸、欄寬、列高）、清單寬度與 PATH 欄寬的計算、路徑的中間截斷 | 沒有 |
 | `explore` | Disk Analyzer 的畫面狀態（`Explorer`）：被算進去的類別（一個 `app::CategorySet`，每次掃描從全部開始）、目前的目錄、該目錄的旭日圖、區塊名稱與清單（`DirView`）、進入目錄、切換類別、`Include all`、目前目錄從畫面上消失時往上移、breadcrumb、清單的列與第一圈區塊的對應。每個項目的大小與哪些項目列出由 `app::FilteredView` 決定 | 沒有 |
 | `sunburst` | 旭日圖的 layout（極座標、角度）、hit testing，以及區塊名稱的位置（`labels`：哪些區塊寫名稱、截短成多長、彼此不重疊） | 沒有 |
 | `format` | 容量、時間、路徑的顯示格式；處理方式、結果、disposal 的用詞；確認對話框與結果通知的文字 | 沒有 |
@@ -409,7 +410,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
 - 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不往下走。Layout、區塊名稱與清單只在切換目錄或切換類別開關時重算（切換開關時重建一個 `FilteredView`），滑鼠移動不重算。
 - 旭日圖區塊上的名稱由 `sunburst::labels` 決定，是純計算：用估計的字寬（依字元種類），找出置中在區塊中點、一行高的水平方框在區塊內能放多寬；放得下整個名稱就寫整個名稱，放不下就截短加 `…`，少於三個字就不寫。依區塊大小由大到小放，與已經放好的方框相交的就不寫。畫的時候方框會裁掉超出的文字。
-- 視窗預設 1180 × 780，最小 980 × 740。
+- 視窗預設 1280 × 780，最小 1100 × 740。尺寸與 Junk Inspector 各區塊的寬高常數都在 `junk_layout`，測試用同一組常數計算清單可見列數與 PATH 欄寬。
 
 ### Desktop 的類別容量條
 
