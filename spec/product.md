@@ -75,7 +75,7 @@ macOS 儲存空間設定裡的 System Data 大致是「歸不進 App、文件、
 
 | 指令 | 作用 | 旗標 |
 |---|---|---|
-| `scan [PATH]` | 掃描並列出類別容量、最大的直接子項目（或 `--category` 指定的類別裡的資料夾），以及磁碟已用量、掃描涵蓋量與差額，唯讀 | `--top <N>`（預設 20，搭配 `--category` 時 10）、`--category <NAME>`、`--json`、`--saved-scan` |
+| `scan [PATH]` | 掃描並列出類別容量、最大的直接子項目（可以用 `--category`、`--exclude-category` 只算一部分類別），以及磁碟已用量、掃描涵蓋量與差額，唯讀 | `--top <N>`（預設 20）、`--category <NAMES>`、`--exclude-category <NAMES>`、`--json`、`--saved-scan` |
 | `junk [PATH]` | 列出候選項目、理由、風險、副作用與處理方式，唯讀 | `--json`、`--risk`、`--min-size`、`--rule`、`--include-not-regenerable`、`--saved-scan` |
 | `clean [PATH]` | 依風險、大小、規則選出項目並移到垃圾桶；預設是 dry run | `--risk`、`--min-size`、`--rule`、`--include-medium`、`--include-not-regenerable`、`--saved-scan`、`--execute`、`--yes` |
 | `rules`、`rules list` | 列出所有規則（id、類別、原本風險、有效風險、是否被 override、是否為使用者自訂）、ignore 清單與規則檔路徑，唯讀 | `--json` |
@@ -109,9 +109,13 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 
 - `Storage categories:` 區塊在最大項目清單之前：每個非空類別一列，列出大小、佔掃描總量的百分比與類別名稱（Applications、Documents、Developer、System Data、Trash、Other）。掃描根目錄在 home 底下時只會出現適用的類別，例如掃 `~/Library/Caches` 只有 System Data。分類規則見 [architecture.md](architecture.md)。
 - `--json` 輸出一個物件：`root`、`from_saved_scan`、`scanned_at`（UTC）、`complete`、`entries`、`bytes`、`categories`（六個類別都列出，各有 `category`、`bytes`、`share_percent` 與最大的資料夾 `folders`，最多 10 個）、`largest`（最大的直接子項目，數量由 `--top` 決定）、`volume`（`used_bytes`、`not_covered_bytes`）。掃描不完整的警告印到 stderr。
-- `--category <NAME>` 把最大項目清單換成一個類別的內容，其餘區塊不變。名稱是 `applications`、`documents`、`developer`、`system-data`、`trash`、`other`，不分大小寫；不認得的名稱是參數錯誤，訊息列出所有名稱。輸出一行 `System Data: 12.3 GB (45.6% of this scan)`，接著每個資料夾一列：大小、佔該類別的百分比、路徑，由大到小。`--top <N>` 決定列幾個資料夾（預設 10）；其餘的資料夾與不屬於任何資料夾的散檔合成最後一列 `Other (4 more folders)`（或 `… and loose files`、`loose files`），所以各列加總等於類別總量。沒有剩餘時沒有 Other 這一列；類別是空的時印 `Nothing in this scan is in this category.`。可以與 `--saved-scan` 併用。
-- `--category` 搭配 `--json` 時，物件沒有 `largest`，改有 `category`：`id`、`category`、`bytes`、`share_percent` 與 `entries`。`entries` 與文字輸出是同一組：資料夾是 `{path, bytes, share_percent}`，最後的 Other 是 `{other: true, bytes, share_percent, folders, folder_bytes, loose_bytes, description}`；`bytes` 加總等於類別的 `bytes`。
-- 類別裡有哪些資料夾、Other 怎麼算，是 core 的 `app::Usage::entries`，與 Desktop 的 Disk Analyzer 同一份。
+- `--category <NAMES>` 只算指定的類別，`--exclude-category <NAMES>` 算指定類別以外的全部。名稱是 `applications`、`documents`、`developer`、`system-data`、`trash`、`other`，不分大小寫，用逗號分隔，旗標也可以重複（`--category developer,system-data` 與 `--category developer --category system-data` 相同）。不認得的名稱是參數錯誤，訊息列出所有名稱；兩個旗標同時使用也是參數錯誤。可以與 `--saved-scan` 併用。兩個旗標都沒有時，輸出就是上面兩點所寫的樣子。
+- 有 `--category` 或 `--exclude-category` 時，文字輸出有兩處不同，其餘區塊不變：
+  - `Storage categories:` 的每一列在類別名稱前面多一個詞 `included` 或 `excluded`，區塊最後多一列被算進去的總量：`213.0 KB   57.1%  included total (developer,system-data)`，百分比是佔掃描總量，括號裡是被算進去的類別。
+  - 最大項目清單的標題是 `Largest 2 of 5 items in the included categories:`。清單是掃描根目錄的直接子項目裡，含有被算進去的類別的那些；每一列是大小、佔被算進去的總量的百分比、名稱，由大到小。大小只算該項目裡屬於被算進去的類別的部分，例如排除 Developer 時 `Library` 的大小不含 `~/Library/Developer`。整個不在被算進去的類別裡的項目不列出。`--top <N>` 決定列幾個（預設 20）。沒有任何項目時印 `Nothing in this scan is in the included categories.`。
+  - 各列加總可能小於被算進去的總量，差額是掃描根目錄自己佔的 block（它所屬的類別被算進去時），沒有 `--category` 時的清單也是這樣。
+- 有 `--category` 或 `--exclude-category` 時，`--json` 的物件多兩個欄位：`included_categories`（被算進去的類別名稱，依固定順序）與 `included_bytes`；`largest` 是同一份清單，每一筆是 `{name, bytes, share_percent}`，`bytes` 是被算進去的大小。`categories` 不變。
+- 只算一部分類別時每個項目的大小與哪些項目列出，是 core 的 `app::FilteredView`，與 Desktop 的 Disk Analyzer 同一份。
 
 ### `junk` 的輸出
 

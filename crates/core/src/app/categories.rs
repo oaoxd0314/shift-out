@@ -1,6 +1,7 @@
 //! Storage categories of a scanned tree, decided by path only. See the table in
 //! `spec/architecture.md`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::model::{FileKind, FileTree, NodeId};
@@ -79,6 +80,63 @@ impl Category {
     }
 }
 
+/// A set of categories: the ones a [`FilteredView`] includes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategorySet(u8);
+
+impl CategorySet {
+    pub fn all() -> CategorySet {
+        CategorySet((1 << Category::ALL.len()) - 1)
+    }
+
+    pub fn none() -> CategorySet {
+        CategorySet(0)
+    }
+
+    pub fn is_all(self) -> bool {
+        self == CategorySet::all()
+    }
+
+    pub fn contains(self, category: Category) -> bool {
+        self.0 & (1 << category as u8) != 0
+    }
+
+    /// Takes `category` out if it is in the set, puts it in if it is not.
+    pub fn toggle(&mut self, category: Category) {
+        self.0 ^= 1 << category as u8;
+    }
+
+    /// The categories of the set, in the order of [`Category::ALL`].
+    pub fn iter(self) -> impl Iterator<Item = Category> {
+        Category::ALL
+            .into_iter()
+            .filter(move |&category| self.contains(category))
+    }
+
+    /// Reads one or more [`Category::id`]s separated by commas, e.g. `developer,system-data`:
+    /// the set of exactly these. The empty set has no such form.
+    pub fn parse(text: &str) -> Result<CategorySet, CategoryError> {
+        text.split(',').map(Category::parse).collect()
+    }
+}
+
+impl FromIterator<Category> for CategorySet {
+    fn from_iter<I: IntoIterator<Item = Category>>(categories: I) -> CategorySet {
+        let bits = categories
+            .into_iter()
+            .fold(0, |bits, category| bits | 1 << category as u8);
+        CategorySet(bits)
+    }
+}
+
+/// The form [`CategorySet::parse`] reads, in the order of [`Category::ALL`].
+impl std::fmt::Display for CategorySet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ids: Vec<&str> = self.iter().map(Category::id).collect();
+        f.write_str(&ids.join(","))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
     pub id: NodeId,
@@ -149,7 +207,7 @@ pub struct Usage {
     /// Allocated bytes inside the scanned tree.
     pub bytes: u64,
     /// Every topmost directory that is entirely in this category and holds something,
-    /// largest first, then by path. Clients list [`Usage::entries`], not this.
+    /// largest first, then by path.
     pub folders: Vec<Folder>,
 }
 
@@ -259,6 +317,141 @@ pub fn breakdown(tree: &FileTree, home: &Path) -> Vec<Usage> {
             .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     }
     usage.into()
+}
+
+/// One line of a directory in a [`FilteredView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Child {
+    pub id: NodeId,
+    /// The included bytes of the node: [`FilteredView::size`].
+    pub bytes: u64,
+}
+
+/// What a [`FilteredView`] knows about a node it walked to.
+#[derive(Debug, Clone, Copy)]
+enum Decided {
+    /// Everything below shares one category; `true` when it is included.
+    Whole(bool),
+    /// A directory split between categories: its included bytes, and whether the category
+    /// of what it holds itself is included.
+    Mixed { bytes: u64, own: bool },
+}
+
+/// The scanned tree restricted to a set of categories: the same directories, with the sizes
+/// of what is included only. It does not borrow the tree; pass the tree it was made from.
+///
+/// Building it walks down from the scan root and stops at every node whose subtree is one
+/// category, as [`breakdown`] does. Such a subtree is included or excluded as a whole, so
+/// below that point sizes are the tree's own.
+#[derive(Debug, Clone)]
+pub struct FilteredView {
+    included: CategorySet,
+    total: u64,
+    decided: HashMap<NodeId, Decided>,
+}
+
+impl FilteredView {
+    pub fn new(tree: &FileTree, home: &Path, included: CategorySet) -> FilteredView {
+        let mut view = FilteredView {
+            included,
+            total: 0,
+            decided: HashMap::new(),
+        };
+        view.total = view.decide(tree, home, tree.root_id, tree.root_path.clone());
+        view
+    }
+
+    /// Records `id` and, when it is split between categories, what is below it. Returns its
+    /// included bytes.
+    fn decide(&mut self, tree: &FileTree, home: &Path, id: NodeId, path: PathBuf) -> u64 {
+        let node = tree.node(id);
+        let (category, whole) = classify(&path, node.kind == FileKind::Directory, home);
+        let own = self.included.contains(category);
+        if whole {
+            self.decided.insert(id, Decided::Whole(own));
+            return if own { node.allocated_size } else { 0 };
+        }
+        let (mut below, mut bytes) = (0u64, 0u64);
+        for &child in tree.children(id) {
+            let child_node = tree.node(child);
+            below += child_node.allocated_size;
+            bytes += self.decide(tree, home, child, path.join(&child_node.name));
+        }
+        if own {
+            // What the directory holds itself (its own blocks).
+            bytes += node.allocated_size.saturating_sub(below);
+        }
+        self.decided.insert(id, Decided::Mixed { bytes, own });
+        bytes
+    }
+
+    /// What was decided for `id`, or for the nearest directory above it that was walked to.
+    fn decided(&self, tree: &FileTree, id: NodeId) -> Decided {
+        let mut at = id;
+        loop {
+            match (self.decided.get(&at), tree.node(at).parent_id) {
+                (Some(decided), _) => return *decided,
+                (None, Some(parent)) => at = parent,
+                (None, None) => return Decided::Whole(false),
+            }
+        }
+    }
+
+    /// The categories this view includes.
+    pub fn included(&self) -> CategorySet {
+        self.included
+    }
+
+    /// The included bytes of the scan root: the sum of the included categories' totals.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// The allocated bytes of everything in `id` (itself included) that is in an included
+    /// category. `id` is any node of the tree.
+    pub fn size(&self, tree: &FileTree, id: NodeId) -> u64 {
+        match self.decided(tree, id) {
+            Decided::Whole(true) => tree.node(id).allocated_size,
+            Decided::Whole(false) => 0,
+            Decided::Mixed { bytes, .. } => bytes,
+        }
+    }
+
+    /// The children of `id` that are in the view, largest first, then by name. A child is in
+    /// the view when it has included bytes, or when it is in an included category and holds
+    /// nothing at all (an empty file or directory, which the unfiltered tree lists too).
+    ///
+    /// As in the unfiltered tree, the children add up to less than [`FilteredView::size`] of
+    /// `id` by what the directory holds itself (its own blocks), when that is included.
+    pub fn children(&self, tree: &FileTree, id: NodeId) -> Vec<Child> {
+        let split = match self.decided(tree, id) {
+            Decided::Whole(false) => return Vec::new(),
+            Decided::Whole(true) => false,
+            Decided::Mixed { .. } => true,
+        };
+        let mut children: Vec<Child> = tree
+            .children(id)
+            .iter()
+            .filter_map(|&child| {
+                let size = tree.node(child).allocated_size;
+                // Every child of a split directory was walked to.
+                let (bytes, shown) = match self.decided.get(&child) {
+                    Some(Decided::Whole(included)) if split => (size, *included),
+                    Some(Decided::Mixed { bytes, own }) if split => {
+                        (*bytes, *bytes > 0 || (*own && size == 0))
+                    }
+                    _ => (size, true),
+                };
+                shown.then_some(Child { id: child, bytes })
+            })
+            .collect();
+        children.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| tree.node(a.id).name.cmp(&tree.node(b.id).name))
+        });
+        children
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +952,435 @@ mod tests {
         // One fewer listed: the smallest becomes the entry.
         let fewer = developer.entries(MAX_FOLDERS - 1);
         assert_eq!(rest(&fewer).unwrap().describe(), "1 more folder");
+    }
+
+    const INSIDE_FILES: &[(&str, u64)] = &[
+        ("Developer/CoreSimulator/dev", 50_000),
+        ("Caches/blob", 40_000),
+        ("Application Support/db", 9_000),
+        ("Application Support/empty", 0),
+        ("prefs.plist", 300),
+    ];
+
+    const ABOVE_FILES: &[(&str, u64)] = &[
+        ("Applications/Safari.app/bin", 80_000),
+        ("Library/Caches/blob", 11_000),
+        ("private/var/vm/swapfile", 70_000),
+        ("System/Library/x", 33_000),
+        ("usr/bin/tool", 4_000),
+        ("Users/Shared/file", 2_500),
+        ("Users/me/.Trash/old", 5_000),
+        ("Users/me/.npm/blob", 30_000),
+        ("Users/me/Library/Developer/x", 60_000),
+        ("Users/me/Library/Caches/y", 40_000),
+        ("Users/me/Library/prefs.plist", 300),
+        ("Users/me/Pictures/a.jpg", 10_000),
+        ("Users/me/notes.txt", 800),
+        ("Users/me/empty.txt", 0),
+    ];
+
+    /// A scan of home, of a folder inside home, and of a root above home.
+    fn fixtures() -> [FileTree; 3] {
+        [
+            tree(HOME, HOME_FILES),
+            tree("/Users/me/Library", INSIDE_FILES),
+            tree("/", ABOVE_FILES),
+        ]
+    }
+
+    fn subsets() -> impl Iterator<Item = CategorySet> {
+        (0u8..64).map(|bits| {
+            Category::ALL
+                .into_iter()
+                .filter(|&category| bits & (1 << category as u8) != 0)
+                .collect()
+        })
+    }
+
+    fn id_of(tree: &FileTree, rel: &str) -> NodeId {
+        tree.find(&tree.root_path.join(rel))
+            .unwrap_or_else(|| panic!("{rel} is not in the tree"))
+    }
+
+    /// The names of `children`, in order.
+    fn names(tree: &FileTree, children: &[Child]) -> Vec<String> {
+        children
+            .iter()
+            .map(|child| tree.node(child.id).name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The tree's own children of `id` in the list order: largest first, then by name.
+    fn sorted_children(tree: &FileTree, id: NodeId) -> Vec<Child> {
+        let mut children: Vec<Child> = tree
+            .children(id)
+            .iter()
+            .map(|&id| Child {
+                id,
+                bytes: tree.node(id).allocated_size,
+            })
+            .collect();
+        children.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| tree.node(a.id).name.cmp(&tree.node(b.id).name))
+        });
+        children
+    }
+
+    /// Whether the category of what `id` holds itself is in `set`, by its path alone.
+    fn own_included(tree: &FileTree, id: NodeId, set: CategorySet) -> bool {
+        let is_dir = tree.node(id).kind == FileKind::Directory;
+        set.contains(classify(&tree.path_of(id), is_dir, Path::new(HOME)).0)
+    }
+
+    /// What `id` holds itself: a file's bytes, a directory's own blocks.
+    fn own_bytes(tree: &FileTree, id: NodeId) -> u64 {
+        let below: u64 = tree
+            .children(id)
+            .iter()
+            .map(|&child| tree.node(child).allocated_size)
+            .sum();
+        tree.node(id).allocated_size - below
+    }
+
+    /// The included bytes of `id`, by classifying every node below it on its own.
+    fn slow_size(tree: &FileTree, id: NodeId, set: CategorySet) -> u64 {
+        let own = match own_included(tree, id, set) {
+            true => own_bytes(tree, id),
+            false => 0,
+        };
+        let below: u64 = tree
+            .children(id)
+            .iter()
+            .map(|&child| slow_size(tree, child, set))
+            .sum();
+        own + below
+    }
+
+    #[test]
+    fn every_category_included_is_the_tree_itself() {
+        for tree in fixtures() {
+            let view = FilteredView::new(&tree, Path::new(HOME), CategorySet::all());
+            assert!(view.included().is_all());
+            assert_eq!(view.total(), tree.node(tree.root_id).allocated_size);
+            for node in &tree.nodes {
+                assert_eq!(view.size(&tree, node.id), node.allocated_size);
+                // Empty files included: nothing of the tree is missing.
+                assert_eq!(
+                    view.children(&tree, node.id),
+                    sorted_children(&tree, node.id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_subset_agrees_with_the_breakdown_and_with_node_by_node_classification() {
+        for tree in fixtures() {
+            let usage = breakdown(&tree, Path::new(HOME));
+            for set in subsets() {
+                let view = FilteredView::new(&tree, Path::new(HOME), set);
+                let root = &tree.root_path;
+                let expected: u64 = set.iter().map(|category| bytes(&usage, category)).sum();
+                assert_eq!(view.total(), expected, "{root:?} {set}");
+                assert_eq!(view.size(&tree, tree.root_id), expected, "{root:?} {set}");
+
+                for node in &tree.nodes {
+                    let id = node.id;
+                    let size = view.size(&tree, id);
+                    assert_eq!(size, slow_size(&tree, id, set), "{root:?} {set} {id}");
+
+                    let shown: Vec<Child> = sorted_children(&tree, id)
+                        .into_iter()
+                        .map(|child| Child {
+                            id: child.id,
+                            bytes: slow_size(&tree, child.id, set),
+                        })
+                        .filter(|child| {
+                            child.bytes > 0
+                                || (tree.node(child.id).allocated_size == 0
+                                    && own_included(&tree, child.id, set))
+                        })
+                        .collect();
+                    let children = view.children(&tree, id);
+                    assert!(children.windows(2).all(|w| w[0].bytes >= w[1].bytes));
+                    let mut sorted = children.clone();
+                    sorted.sort_by_key(|child| child.id);
+                    let mut expected = shown;
+                    expected.sort_by_key(|child| child.id);
+                    assert_eq!(sorted, expected, "{root:?} {set} {id}");
+
+                    // The children and what the directory holds itself add up to it.
+                    let own = match own_included(&tree, id, set) {
+                        true => own_bytes(&tree, id),
+                        false => 0,
+                    };
+                    let listed: u64 = children.iter().map(|child| child.bytes).sum();
+                    assert_eq!(listed + own, size, "{root:?} {set} {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn excluding_a_category_removes_its_subtrees_and_shrinks_what_contained_them() {
+        let tree = tree(HOME, HOME_FILES);
+        let usage = breakdown(&tree, Path::new(HOME));
+        let root_size = tree.node(tree.root_id).allocated_size;
+        let library = id_of(&tree, "Library");
+        let library_size = tree.node(library).allocated_size;
+
+        let mut set = CategorySet::all();
+        set.toggle(Category::Documents);
+        let view = FilteredView::new(&tree, Path::new(HOME), set);
+        // `code`, `Documents`, `notes.txt` and `.zshrc` are gone; home's own block with them.
+        assert_eq!(
+            names(&tree, &view.children(&tree, tree.root_id)),
+            ["Library", ".npm", ".cargo", "Applications", ".Trash"]
+        );
+        assert_eq!(
+            view.total(),
+            root_size - bytes(&usage, Category::Documents)
+        );
+        assert_eq!(view.size(&tree, id_of(&tree, "code")), 0);
+        assert_eq!(view.size(&tree, id_of(&tree, "code/project/target")), 0);
+        assert!(view.children(&tree, id_of(&tree, "code")).is_empty());
+        // `~/Library` holds no Documents: unchanged.
+        assert_eq!(view.size(&tree, library), library_size);
+        assert_eq!(
+            view.children(&tree, library),
+            sorted_children(&tree, library)
+        );
+
+        let mut set = CategorySet::all();
+        set.toggle(Category::Developer);
+        let view = FilteredView::new(&tree, Path::new(HOME), set);
+        assert_eq!(
+            names(&tree, &view.children(&tree, tree.root_id)),
+            ["code", "Library", "Applications", "Documents", ".Trash", "notes.txt", ".zshrc"]
+        );
+        assert_eq!(
+            view.total(),
+            root_size - bytes(&usage, Category::Developer)
+        );
+        // `~/Library` shrinks by `~/Library/Developer`, the only Developer bytes under it.
+        let developer = tree.node(id_of(&tree, "Library/Developer")).allocated_size;
+        assert_eq!(view.size(&tree, library), library_size - developer);
+        assert_eq!(
+            names(&tree, &view.children(&tree, library)),
+            ["Caches", "Logs", "prefs.plist"]
+        );
+    }
+
+    #[test]
+    fn below_a_single_category_node_sizes_are_the_trees() {
+        let tree = tree(HOME, HOME_FILES);
+        let view = FilteredView::new(
+            &tree,
+            Path::new(HOME),
+            CategorySet::parse("developer,system-data").unwrap(),
+        );
+        for rel in [
+            ".npm",
+            ".npm/_cacache",
+            ".npm/_cacache/blob",
+            "Library/Caches/app",
+            "Library/Developer/Xcode/DerivedData",
+        ] {
+            let id = id_of(&tree, rel);
+            assert_eq!(view.size(&tree, id), tree.node(id).allocated_size, "{rel}");
+            assert_eq!(view.children(&tree, id), sorted_children(&tree, id), "{rel}");
+        }
+        // Only the split directories and their children are walked to: home, `~/Library`,
+        // the 8 other children of home and the 4 children of `~/Library`.
+        assert_eq!(view.decided.len(), 14);
+        assert!(tree.nodes.len() > 30);
+    }
+
+    #[test]
+    fn a_directory_with_nothing_included_is_not_listed() {
+        let tree = tree("/", ABOVE_FILES);
+        let view = FilteredView::new(&tree, Path::new(HOME), CategorySet::parse("trash").unwrap());
+        // `/Users` and home are listed for the Trash inside them, at its size.
+        let trash = 5_000 + DIR_BLOCK;
+        assert_eq!(view.total(), trash);
+        assert_eq!(
+            view.children(&tree, tree.root_id),
+            [Child {
+                id: id_of(&tree, "Users"),
+                bytes: trash
+            }]
+        );
+        assert_eq!(names(&tree, &view.children(&tree, id_of(&tree, "Users"))), ["me"]);
+        // `~/Library` holds bytes, none of them included; `empty.txt` is Documents.
+        assert_eq!(
+            names(&tree, &view.children(&tree, id_of(&tree, "Users/me"))),
+            [".Trash"]
+        );
+        assert_eq!(view.size(&tree, id_of(&tree, "Users/me/Library")), 0);
+        assert!(view.children(&tree, id_of(&tree, "Users/me/Library")).is_empty());
+
+        // An empty file is listed with its category, as the unfiltered tree lists it.
+        let view =
+            FilteredView::new(&tree, Path::new(HOME), CategorySet::parse("documents").unwrap());
+        assert_eq!(
+            names(&tree, &view.children(&tree, id_of(&tree, "Users/me"))),
+            ["Pictures", "notes.txt", "empty.txt"]
+        );
+    }
+
+    #[test]
+    fn no_category_included_is_an_empty_root() {
+        for tree in fixtures() {
+            let view = FilteredView::new(&tree, Path::new(HOME), CategorySet::none());
+            assert_eq!(view.total(), 0);
+            for node in &tree.nodes {
+                assert_eq!(view.size(&tree, node.id), 0);
+                assert!(view.children(&tree, node.id).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn category_set_toggles_parses_and_formats_in_the_canonical_order() {
+        let mut set = CategorySet::all();
+        assert!(set.is_all());
+        assert_eq!(set.iter().collect::<Vec<_>>(), Category::ALL);
+        assert_eq!(
+            set.to_string(),
+            "applications,documents,developer,system-data,trash,other"
+        );
+
+        set.toggle(Category::Documents);
+        assert!(!set.is_all() && !set.contains(Category::Documents));
+        assert!(set.contains(Category::Developer));
+        assert_eq!(set.to_string(), "applications,developer,system-data,trash,other");
+        set.toggle(Category::Documents);
+        assert_eq!(set, CategorySet::all());
+
+        let mut none = CategorySet::none();
+        assert_eq!((none.iter().count(), none.to_string().as_str()), (0, ""));
+        assert!(Category::ALL.iter().all(|&category| !none.contains(category)));
+        for category in Category::ALL {
+            none.toggle(category);
+        }
+        assert_eq!(none, CategorySet::all());
+
+        // Any order, any letter case, repeats: one set, formatted in the canonical order.
+        let set = CategorySet::parse("System-Data, developer,TRASH,developer").unwrap();
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            [Category::Developer, Category::SystemData, Category::Trash]
+        );
+        assert_eq!(set.to_string(), "developer,system-data,trash");
+        assert_eq!(
+            [Category::Trash, Category::Developer, Category::SystemData]
+                .into_iter()
+                .collect::<CategorySet>(),
+            set
+        );
+        for set in subsets().filter(|set| *set != CategorySet::none()) {
+            assert_eq!(CategorySet::parse(&set.to_string()), Ok(set));
+        }
+        for (text, bad) in [("", ""), ("developer,", ""), ("developer,apps", "apps")] {
+            assert_eq!(CategorySet::parse(text), Err(CategoryError(bad.into())));
+        }
+    }
+
+    /// Timing of a view over at least 1,000,000 nodes. Run it in a release build:
+    /// `cargo test --release -p shift-out-core -- app::categories --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, not a check of behaviour"]
+    fn timing_of_a_view_over_a_million_nodes() {
+        const NODES: usize = 1_000_000;
+        let mut tree = FileTree {
+            nodes: Vec::with_capacity(NODES),
+            root_id: 0,
+            root_path: PathBuf::from("/"),
+            children_index: Vec::with_capacity(NODES),
+        };
+        let mut push = |parent: Option<NodeId>, name: String, kind: FileKind| -> NodeId {
+            let id = tree.nodes.len() as NodeId;
+            tree.nodes.push(FileNode {
+                id,
+                parent_id: parent,
+                name: name.into(),
+                kind,
+                logical_size: 0,
+                allocated_size: 4096,
+                modified_at: None,
+                identity: None,
+                scan_status: ScanStatus::Ok,
+            });
+            tree.children_index.push(Vec::new());
+            if let Some(parent) = parent {
+                tree.children_index[parent as usize].push(id);
+            }
+            id
+        };
+        let dir = FileKind::Directory;
+        let root = push(None, String::new(), dir);
+        let mut tops = Vec::new();
+        // The newest node; `push` holds the tree.
+        let mut last = root;
+        for name in ["Applications", "Library", "private", "System", "usr"] {
+            tops.push(push(Some(root), name.into(), dir));
+        }
+        let users = push(Some(root), "Users".into(), dir);
+        let home = push(Some(users), "me".into(), dir);
+        let library = push(Some(home), "Library".into(), dir);
+        for i in 0..300 {
+            tops.push(push(Some(library), format!("lib{i:03}"), dir));
+        }
+        tops.push(push(Some(library), "Developer".into(), dir));
+        for i in 0..40 {
+            tops.push(push(Some(home), format!("dir{i:02}"), dir));
+            tops.push(push(Some(home), format!(".tool{i:02}"), dir));
+            last = push(Some(home), format!("file{i:02}"), FileKind::File);
+        }
+        // Fill the single-category folders breadth-first, 8 directories and 8 files each.
+        let mut next = 0;
+        while (last as usize) + 1 < NODES {
+            let parent = tops[next];
+            next += 1;
+            for i in 0..8 {
+                tops.push(push(Some(parent), format!("d{i}"), dir));
+                last = push(Some(parent), format!("f{i}"), FileKind::File);
+            }
+        }
+        // Directory sizes are subtree totals: children come after their parent.
+        for id in (1..tree.nodes.len()).rev() {
+            let parent = tree.nodes[id].parent_id.unwrap() as usize;
+            tree.nodes[parent].allocated_size += tree.nodes[id].allocated_size;
+        }
+
+        let home_path = Path::new(HOME);
+        let mut set = CategorySet::all();
+        set.toggle(Category::Documents);
+        let started = std::time::Instant::now();
+        let view = FilteredView::new(&tree, home_path, set);
+        let built = started.elapsed();
+        let children = view.children(&tree, tree.root_id);
+        let answered = started.elapsed();
+        let deepest = (tree.nodes.len() - 1) as NodeId;
+        let started = std::time::Instant::now();
+        let size = view.size(&tree, deepest);
+        let looked_up = started.elapsed();
+
+        let usage = breakdown(&tree, home_path);
+        assert_eq!(
+            view.total(),
+            tree.nodes[0].allocated_size - bytes(&usage, Category::Documents)
+        );
+        assert_eq!((children.len(), size), (6, 4096));
+        eprintln!(
+            "{} nodes: view built in {built:?} walking to {} of them; with the root's {} \
+             children {answered:?}; the size of the deepest node in {looked_up:?}",
+            tree.nodes.len(),
+            view.decided.len(),
+            children.len()
+        );
     }
 
     #[test]

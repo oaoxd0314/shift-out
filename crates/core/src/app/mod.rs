@@ -10,7 +10,10 @@ pub mod rules;
 pub mod scan;
 pub mod selection;
 
-pub use categories::{Category, CategoryError, Entry, Folder, MAX_FOLDERS, Rest, Usage, breakdown};
+pub use categories::{
+    Category, CategoryError, CategorySet, Child, Entry, FilteredView, Folder, MAX_FOLDERS, Rest,
+    Usage, breakdown,
+};
 pub use paths::DataPaths;
 pub use rules::{EditOutcome, IgnorePathError, RuleEdit, RuleEditError, Rules, ignore_form};
 pub use scan::{

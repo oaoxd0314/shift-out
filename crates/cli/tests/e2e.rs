@@ -619,11 +619,15 @@ fn help_lists_every_command_the_globals_and_examples() {
     let scan = parse_error(&["scan", "--help"]);
     for expected in [
         "--top <N>",
-        "[default: 20, with --category 10]",
-        "--category <NAME>",
+        "[default: 20]",
+        "--category <NAMES>",
+        "Comma-separated, and the flag can be repeated",
         "applications, documents, developer, system-data, trash, other",
         "An unknown name is an error",
-        "[default: the largest items of the directory]",
+        "[default: every category]",
+        "--exclude-category <NAMES>",
+        "not together with it",
+        "[default: none excluded]",
         "--json",
         "--saved-scan",
         "[default: always scan]",
@@ -631,19 +635,22 @@ fn help_lists_every_command_the_globals_and_examples() {
     ] {
         assert!(scan.contains(expected), "missing {expected:?} in:\n{scan}");
     }
-    assert!(help.contains("shift-out scan --category system-data --top 5"), "{help}");
+    assert!(help.contains("shift-out scan --exclude-category documents --top 5\n"), "{help}");
 }
 
-/// The lines of `scan --category` between the category's own line and the blank line after
-/// them: (bytes shown, share, name).
-fn category_lines<'a>(out: &'a str, label: &str) -> (&'a str, Vec<(&'a str, f64, &'a str)>) {
+/// The number after `"key": ` in a line of `scan --json`.
+fn json_u64(line: &str, key: &str) -> u64 {
+    let rest = line.split(&format!("\"{key}\": ")).nth(1).unwrap();
+    rest.split([',', '}']).next().unwrap().parse().unwrap()
+}
+
+/// The rows of the largest-items list of a filtered `scan`: (size shown, share, name).
+fn included_items(out: &str) -> Vec<(&str, f64, &str)> {
     let start = out
         .lines()
-        .position(|line| line.starts_with(&format!("{label}: ")))
-        .unwrap_or_else(|| panic!("no `{label}: ` line in:\n{out}"));
-    let head = out.lines().nth(start).unwrap();
-    let lines = out
-        .lines()
+        .position(|line| line.starts_with("Largest ") && line.ends_with(" items in the included categories:"))
+        .unwrap_or_else(|| panic!("no filtered list in:\n{out}"));
+    out.lines()
         .skip(start + 1)
         .take_while(|line| !line.is_empty())
         .map(|line| {
@@ -651,122 +658,91 @@ fn category_lines<'a>(out: &'a str, label: &str) -> (&'a str, Vec<(&'a str, f64,
             let (share, name) = rest.trim_start().split_once("%  ").unwrap();
             (size.trim(), share.parse().unwrap(), name)
         })
+        .collect()
+}
+
+/// The storage categories block of `scan`, without its heading.
+fn categories_block(out: &str) -> Vec<&str> {
+    let start = out.lines().position(|line| line == "Storage categories:").unwrap();
+    out.lines().skip(start + 1).take_while(|line| !line.is_empty()).collect()
+}
+
+/// `bytes` of the row of `label` in the `categories` of `scan --json`.
+fn category_bytes(json: &str, label: &str) -> u64 {
+    let row = json
+        .lines()
+        .find(|line| line.starts_with(&format!("    {{\"category\": \"{label}\"")))
+        .unwrap();
+    json_u64(row, "bytes")
+}
+
+/// `included_categories`, `included_bytes` and the `largest` rows of a filtered `scan --json`.
+fn included_json(json: &str) -> (&str, u64, Vec<(&str, u64)>) {
+    let ids = json.lines().find(|l| l.starts_with("  \"included_categories\": ")).expect("ids");
+    let total = json.lines().find(|l| l.starts_with("  \"included_bytes\": ")).expect("total");
+    let largest = json
+        .lines()
+        .filter(|line| line.starts_with("    {\"name\": "))
+        .map(|line| {
+            assert!(line.contains("\"share_percent\": "), "{line}");
+            (line.split('"').nth(3).unwrap(), json_u64(line, "bytes"))
+        })
         .collect();
-    (head, lines)
+    (ids, json_u64(total, "included_bytes"), largest)
 }
 
 #[test]
-fn scan_category_lists_the_folders_of_one_category() {
+fn scan_category_counts_only_the_named_category() {
     let env = Env::new();
+    let (_, plain) = env.run(&["scan"], "");
     let (ok, out) = env.run(&["scan", "--category", "developer"], "");
     assert!(ok);
-    // The category replaces the largest-items list; the rest of the report stays.
-    assert!(!out.contains("Largest "), "{out}");
-    assert!(out.contains("Storage categories:\n") && out.contains("Volume:\n"), "{out}");
 
-    let (head, lines) = category_lines(&out, "Developer");
-    assert!(head.ends_with("% of this scan)"), "{head}");
-    let names: Vec<&str> = lines.iter().map(|line| line.2).collect();
-    // Largest first, and nothing is left over.
-    assert_eq!(names, ["~/.npm", "~/Library/Developer"], "{out}");
-    let share: f64 = lines.iter().map(|line| line.1).sum();
+    // Every category is marked in words, and the included total closes the block.
+    let block = categories_block(&out);
+    let marks: Vec<&str> = block.iter().map(|line| line[20..].trim()).collect();
+    assert_eq!(marks[..3], ["excluded  Documents", "included  Developer", "excluded  System Data"], "{out}");
+    assert!(marks[3].starts_with("included total (developer)"), "{out}");
+    assert_eq!(block.len(), 4, "{out}");
+    // The rows are the rows of a plain scan with the mark added.
+    let unmarked: Vec<String> =
+        block[..3].iter().map(|line| line.replace("excluded  ", "").replace("included  ", "")).collect();
+    assert_eq!(unmarked, categories_block(&plain), "{out}");
+    assert_eq!(block[3][..18], block[1][..18], "the total is Developer's: {out}");
+
+    // The folders that hold Developer bytes, at that size: `~/Library` counts only
+    // `~/Library/Developer`; `~/code` and `~/Documents` are not listed.
+    assert!(out.contains("Largest 2 of 2 items in the included categories:\n"), "{out}");
+    let items = included_items(&out);
+    let names: Vec<&str> = items.iter().map(|item| item.2).collect();
+    assert_eq!(names, [".npm", "Library"], "{out}");
+    let share: f64 = items.iter().map(|item| item.1).sum();
     assert!((share - 100.0).abs() < 0.2, "{share}\n{out}");
+    assert!(out.contains("Volume:\n"), "{out}");
 
-    // The name is read in any letter case, and the total is the category's row above.
+    // The name is read in any letter case.
     let (_, upper) = env.run(&["scan", "--category", "DEVELOPER"], "");
     assert_eq!(upper, out);
-    let row = out.lines().find(|line| line.ends_with("%  Developer")).unwrap();
-    assert!(head.starts_with(&format!("Developer: {} (", row[..10].trim())), "{out}");
 
-    // A file directly in `~/Library` is System Data in no folder: the closing Other line.
-    env.write("Library/prefs.plist");
-    let (_, out) = env.run(&["scan", "--category", "system-data"], "");
-    let (_, lines) = category_lines(&out, "System Data");
-    let names: Vec<&str> = lines.iter().map(|line| line.2).collect();
-    assert_eq!(
-        names,
-        [
-            "~/Library/Application Support",
-            "~/Library/Caches",
-            "~/Library/Logs",
-            "Other (loose files)"
-        ],
-        "{out}"
-    );
-
-    // A category with nothing in this scan.
-    let (ok, out) = env.run(&["scan", "--category", "trash"], "");
+    let (ok, json) = env.run(&["scan", "--json", "--category", "developer"], "");
     assert!(ok);
-    assert!(
-        out.contains("Trash: 0 B (0.0% of this scan)\n  Nothing in this scan is in this category.\n"),
-        "{out}"
-    );
-}
-
-#[test]
-fn scan_category_merges_what_is_beyond_top_into_one_other_line() {
-    let env = Env::new();
-    // With `~/.npm` and `~/Library/Developer`: 14 Developer folders.
-    for i in 1..=12 {
-        env.write(&format!(".tool{i:02}/blob"));
-    }
-    let json_number = |line: &str, key: &str| -> u64 {
-        let rest = line.split(&format!("\"{key}\": ")).nth(1).unwrap();
-        rest.split([',', '}']).next().unwrap().parse().unwrap()
-    };
-
-    // The default lists 10 folders.
-    let (_, out) = env.run(&["scan", "--category", "developer"], "");
-    let (_, lines) = category_lines(&out, "Developer");
-    assert_eq!(lines.len(), 11, "{out}");
-    assert_eq!(lines[10].2, "Other (4 more folders)", "{out}");
-    assert!(lines[..10].iter().all(|line| line.2.starts_with("~/")), "{out}");
-    let share: f64 = lines.iter().map(|line| line.1).sum();
-    assert!((share - 100.0).abs() < 0.6, "{share}\n{out}");
-
-    // `--top` limits the folder lines; the remainder moves into the Other line.
-    let (_, out) = env.run(&["scan", "--category", "developer", "--top", "3"], "");
-    let (_, lines) = category_lines(&out, "Developer");
-    let names: Vec<&str> = lines.iter().map(|line| line.2).collect();
-    assert_eq!(names[..2], ["~/.npm", "~/Library/Developer"], "{out}");
-    assert_eq!(names.len(), 4, "{out}");
-    assert_eq!(names[3], "Other (11 more folders)", "{out}");
-    let share: f64 = lines.iter().map(|line| line.1).sum();
-    assert!((share - 100.0).abs() < 0.3, "{share}\n{out}");
-    let (_, out) = env.run(&["scan", "--category", "developer", "--top", "0"], "");
-    let (_, lines) = category_lines(&out, "Developer");
-    assert_eq!(lines.len(), 1, "{out}");
-    assert_eq!((lines[0].1, lines[0].2), (100.0, "Other (14 more folders)"), "{out}");
-
-    // JSON carries the same entries, and they add up to the category exactly.
-    let (ok, json) = env.run(&["scan", "--json", "--category", "developer", "--top", "3"], "");
-    assert!(ok);
-    assert!(!json.contains("\"largest\""), "{json}");
-    let head = json.lines().find(|l| l.starts_with("  \"category\": {")).expect("category object");
-    assert!(head.contains("\"id\": \"developer\", \"category\": \"Developer\""), "{head}");
-    let total = json_number(head, "bytes");
-    let row = json.lines().find(|l| l.starts_with("    {\"category\": \"Developer\"")).unwrap();
-    assert_eq!(json_number(row, "bytes"), total, "{json}");
-    let folders: Vec<&str> = json.lines().filter(|l| l.starts_with("    {\"path\": ")).collect();
-    let other: Vec<&str> = json.lines().filter(|l| l.starts_with("    {\"other\": true")).collect();
-    assert_eq!((folders.len(), other.len()), (3, 1), "{json}");
-    assert!(folders[0].contains("/.npm\", \"bytes\": "), "{json}");
-    assert!(folders.windows(2).all(|w| json_number(w[0], "bytes") >= json_number(w[1], "bytes")));
-    assert!(
-        other[0].contains("\"folders\": 11, ")
-            && other[0].contains("\"loose_bytes\": 0, \"description\": \"11 more folders\"}"),
-        "{json}"
-    );
-    assert_eq!(json_number(other[0], "folder_bytes"), json_number(other[0], "bytes"));
-    let sum: u64 = folders.iter().chain(&other).map(|line| json_number(line, "bytes")).sum();
-    assert_eq!(sum, total, "{json}");
+    let (ids, total, largest) = included_json(&json);
+    assert_eq!(ids, "  \"included_categories\": [\"developer\"],");
+    assert_eq!(total, category_bytes(&json, "Developer"), "{json}");
+    assert_eq!(largest.iter().map(|row| row.0).collect::<Vec<_>>(), [".npm", "Library"], "{json}");
+    // Developer is whole folders: the list adds up to the included total.
+    assert_eq!(largest.iter().map(|row| row.1).sum::<u64>(), total, "{json}");
+    let (_, plain_json) = env.run(&["scan", "--json"], "");
+    let library = plain_json.lines().find(|l| l.starts_with("    {\"name\": \"Library\"")).unwrap();
+    assert!(largest[1].1 < json_u64(library, "bytes"), "{json}");
     if let Ok(mut child) = std::process::Command::new("python3")
         .args([
             "-I",
             "-c",
-            "import json,sys; d=json.load(sys.stdin); c=d['category']; \
-             assert 'largest' not in d and c['id']=='developer' and len(c['entries'])==4 \
-             and sum(e['bytes'] for e in c['entries'])==c['bytes'] and c['entries'][3]['other']",
+            "import json,sys; d=json.load(sys.stdin); \
+             assert d['included_categories']==['developer'] and len(d['categories'])==6 \
+             and sum(e['bytes'] for e in d['largest'])==d['included_bytes'] \
+             and all('share_percent' in e for e in d['largest'])",
         ])
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -775,47 +751,161 @@ fn scan_category_merges_what_is_beyond_top_into_one_other_line() {
         child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success(), "python3 could not check:\n{json}");
     }
-    // Without --category the JSON is as before.
-    let (_, json) = env.run(&["scan", "--json"], "");
-    assert!(json.contains("\"largest\"") && !json.contains("  \"category\": {"), "{json}");
+
+    // A category with nothing in this scan.
+    let (ok, out) = env.run(&["scan", "--category", "trash"], "");
+    assert!(ok);
+    assert!(out.contains("       0 B    0.0%  included total (trash)\n"), "{out}");
+    assert!(
+        out.contains(
+            "Largest 0 of 0 items in the included categories:\n  \
+             Nothing in this scan is in the included categories.\n"
+        ),
+        "{out}"
+    );
+
+    // Without either flag nothing of this is printed.
+    for text in ["included", "excluded"] {
+        assert!(!plain.contains(text) && !plain_json.contains(text), "{plain}\n{plain_json}");
+    }
+    assert!(plain.contains("\n\nLargest 4 of 4 items:\n"), "{plain}");
+    assert!(!plain_json.lines().any(|l| l.starts_with("    {\"name\": ") && l.contains("share_percent")));
+}
+
+#[test]
+fn scan_category_takes_several_names_and_exclude_category_takes_the_rest() {
+    let env = Env::new();
+    let (ok, comma) = env.run(&["scan", "--category", "developer,system-data"], "");
+    assert!(ok);
+    let block = categories_block(&comma);
+    let marks: Vec<&str> = block.iter().map(|line| line[20..].trim()).collect();
+    assert_eq!(marks[..3], ["excluded  Documents", "included  Developer", "included  System Data"], "{comma}");
+    assert!(marks[3].starts_with("included total (developer,system-data)"), "{comma}");
+    // All of `~/Library` is included, and nothing of `~/code` or `~/Documents`.
+    let names: Vec<&str> = included_items(&comma).iter().map(|item| item.2).collect();
+    assert_eq!(names, ["Library", ".npm"], "{comma}");
+
+    // Repeated, mixed, in another order and letter case: the same set, the same output.
+    for args in [
+        &["scan", "--category", "developer", "--category", "system-data"][..],
+        &["scan", "--category", "System-Data,developer", "--category", "developer"],
+    ] {
+        assert_eq!(env.run(args, "").1, comma, "{args:?}");
+    }
+
+    // Excluding the other four is the same set, named in full.
+    let (ok, rest) = env.run(&["scan", "--exclude-category", "documents,applications", "--exclude-category", "trash,other"], "");
+    assert!(ok);
+    assert_eq!(rest, comma);
+
+    // Excluding one: its folders and loose files go, and the total shrinks by exactly it.
+    env.write("notes.txt");
+    let (ok, out) = env.run(&["scan", "--exclude-category", "documents"], "");
+    assert!(ok);
+    let marks: Vec<&str> = categories_block(&out).iter().map(|line| line[20..].trim()).collect();
+    assert_eq!(
+        marks,
+        [
+            "excluded  Documents",
+            "included  Developer",
+            "included  System Data",
+            "included total (applications,developer,system-data,trash,other)"
+        ],
+        "{out}"
+    );
+    assert!(out.contains("Largest 2 of 2 items in the included categories:\n"), "{out}");
+    let names: Vec<&str> = included_items(&out).iter().map(|item| item.2).collect();
+    assert_eq!(names, ["Library", ".npm"], "{out}");
+
+    let (_, json) = env.run(&["scan", "--json", "--exclude-category", "documents"], "");
+    let (ids, total, largest) = included_json(&json);
+    assert_eq!(
+        ids,
+        "  \"included_categories\": [\"applications\", \"developer\", \"system-data\", \"trash\", \"other\"],"
+    );
+    let scanned = json_u64(json.lines().find(|l| l.starts_with("  \"bytes\": ")).unwrap(), "bytes");
+    assert_eq!(total, scanned - category_bytes(&json, "Documents"), "{json}");
+    assert_eq!(total, category_bytes(&json, "Developer") + category_bytes(&json, "System Data"), "{json}");
+    // `~/Library` holds no Documents: it is listed at its full size.
+    let (_, plain_json) = env.run(&["scan", "--json"], "");
+    let library = plain_json.lines().find(|l| l.starts_with("    {\"name\": \"Library\"")).unwrap();
+    assert_eq!(largest[0], ("Library", json_u64(library, "bytes")), "{json}");
+    assert_eq!(largest.len(), 2, "{json}");
+
+    // Both flags at once is a usage error.
+    let err = parse_error(&["scan", "--category", "developer", "--exclude-category", "documents"]);
+    assert!(err.contains("cannot be used with") && err.contains("--exclude-category <NAMES>"), "{err}");
+    let output = binary(&env, &["scan", "--exclude-category", "trash", "--category", "developer"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn scan_category_honours_top() {
+    let env = Env::new();
+    // With `~/.npm` and `~/Library`: 24 items hold Developer bytes.
+    for i in 1..=22 {
+        env.write(&format!(".tool{i:02}/blob"));
+    }
+    // The default lists 20, as without the flag.
+    let (_, out) = env.run(&["scan", "--category", "developer"], "");
+    assert!(out.contains("Largest 20 of 24 items in the included categories:\n"), "{out}");
+    assert_eq!(included_items(&out).len(), 20, "{out}");
+
+    let (_, out) = env.run(&["scan", "--category", "developer", "--top", "3"], "");
+    assert!(out.contains("Largest 3 of 24 items in the included categories:\n"), "{out}");
+    let items = included_items(&out);
+    assert_eq!((items.len(), items[0].2, items[1].2), (3, ".npm", "Library"), "{out}");
+    // The share is of the included total, whatever is listed.
+    let (_, json) = env.run(&["scan", "--json", "--category", "developer", "--top", "3"], "");
+    let (_, total, largest) = included_json(&json);
+    assert_eq!(largest.len(), 3, "{json}");
+    assert!(largest.windows(2).all(|w| w[0].1 >= w[1].1), "{json}");
+    assert!((items[0].1 - largest[0].1 as f64 * 100.0 / total as f64).abs() < 0.06, "{out}\n{json}");
+    assert!(largest.iter().map(|row| row.1).sum::<u64>() < total, "{json}");
+
+    let (_, out) = env.run(&["scan", "--category", "developer", "--top", "0"], "");
+    assert!(out.contains("Largest 0 of 24 items in the included categories:\n\n"), "{out}");
 }
 
 #[test]
 fn scan_category_works_from_the_saved_scan() {
     let env = Env::new();
-    let (_, first) = env.run(&["scan", "--category", "developer"], "");
+    let (_, first) = env.run(&["scan", "--exclude-category", "documents"], "");
     assert!(!first.contains(SAVED_NOTE), "{first}");
     assert_eq!(env.saved_scans(), 1);
     // Added after the scan was saved: not in the saved tree.
     env.write(".later-tool/blob");
 
-    let (_, out) = env.run(&["scan", "--category", "developer", "--saved-scan"], "");
+    let (_, out) = env.run(&["scan", "--exclude-category", "documents", "--saved-scan"], "");
     assert!(out.starts_with(SAVED_NOTE), "{out}");
     assert!(!out.contains(".later-tool"), "{out}");
     assert_eq!(out.split_once("\n\n").unwrap().1, first);
     let json = binary(&env, &["scan", "--json", "--category", "developer", "--saved-scan"]);
     let stdout = String::from_utf8_lossy(&json.stdout);
     assert!(stdout.contains("  \"from_saved_scan\": true,\n"), "{stdout}");
-    assert!(stdout.contains("  \"category\": {\"id\": \"developer\""), "{stdout}");
+    assert!(stdout.contains("  \"included_categories\": [\"developer\"],\n"), "{stdout}");
     assert!(!stdout.contains(".later-tool"), "{stdout}");
 
     let (_, out) = env.run(&["scan", "--category", "developer"], "");
-    assert!(!out.contains(SAVED_NOTE) && out.contains("~/.later-tool"), "{out}");
+    assert!(!out.contains(SAVED_NOTE) && out.contains("  .later-tool\n"), "{out}");
 }
 
 #[test]
 fn unknown_category_is_an_error_listing_the_names() {
-    for name in ["apps", "system data", ""] {
-        let err = parse_error(&["scan", "--category", name]);
-        assert!(err.contains("is not a storage category"), "{err}");
-        assert!(
-            err.contains("the categories are applications, documents, developer, system-data, trash, other"),
-            "{err}"
-        );
+    for flag in ["--category", "--exclude-category"] {
+        for name in ["apps", "system data", "", "developer,apps", "developer,"] {
+            let err = parse_error(&["scan", flag, name]);
+            assert!(err.contains("is not a storage category"), "{err}");
+            assert!(
+                err.contains("the categories are applications, documents, developer, system-data, trash, other"),
+                "{err}"
+            );
+        }
+        for name in ["applications", "documents", "developer", "system-data", "trash", "other", "System-Data", "trash,other"] {
+            Cli::try_parse_from(["shift-out", "scan", flag, name]).unwrap();
+        }
     }
-    for name in ["applications", "documents", "developer", "system-data", "trash", "other", "System-Data"] {
-        Cli::try_parse_from(["shift-out", "scan", "--category", name]).unwrap();
-    }
+    assert!(parse_error(&["scan", "--category", "developer,apps"]).contains("`apps` is not"));
     // The real binary: a usage error, and nothing is scanned or saved.
     let env = Env::new();
     let output = binary(&env, &["scan", "--category", "apps"]);

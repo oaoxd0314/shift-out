@@ -44,7 +44,7 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 | `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、手動挑選的項目怎麼選、不能選的原因文字、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`is_not_regenerable`、`exclusion_reason`、`managed_command`、`matches`、`select`、`select_among`、`Selection`、`validate_rule_ids`、`parse_size`、`parse_risks`、`parse_risk_level` |
 | `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`user_is_empty`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
 | `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`prune_saved_scans` |
-| `app::categories` | 類別容量的分類與統計、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`Usage::entries`、`Entry`、`Rest`、`Category::parse`、`MAX_FOLDERS` |
+| `app::categories` | 類別容量的分類與統計、只算一部分類別時的檔案樹、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`FilteredView`、`CategorySet`、`Usage::entries`、`Entry`、`Rest`、`Category::parse`、`MAX_FOLDERS` |
 | `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
 
 - 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是移到垃圾桶、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳 `Selection`：被選到的項目（`selected`）、符合篩選但不能清的項目與原因（`excluded`）、有沒有選到 High（`includes_high`），以及被選到的項目裡靠明確同意才選得到的那些（`not_regenerable`，`selected` 的子集）。
@@ -214,7 +214,14 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 從掃描根目錄往下走，一個節點的整棵子樹類別確定後就不再往下，不會走訪每個節點。掃描根目錄可以是 home、home 裡的資料夾或 `/`。
 - 橫跨多個類別的目錄（`/`、`/Users`、home、`~/Library`）自己佔的 block 算在該目錄本身的類別（依序是 Other、Other、Documents、System Data），所以各類別加總等於掃描根目錄的 allocated size。
 - 「組成資料夾」是整棵子樹都屬於該類別的最上層目錄：Documents 是 home 的直接子目錄；Developer 是 `~/Library/Developer` 與各個 dot 目錄；System Data 是 `~/Library` 的直接子目錄（`Developer` 除外）與系統根目錄。掃描根目錄本身就整個屬於某一類時，它自己是唯一的一筆。只列目錄，不列散檔；allocated size 是 0 的目錄不列。
-- `Usage::entries(max_folders)` 把一個類別表示成一層，是「類別裡有哪些資料夾」唯一的來源（Desktop 的旭日圖第一圈與清單、CLI 的 `scan --category` 與 `scan --json` 的 `folders` 都用它）：前 `max_folders` 個資料夾各是一筆 `Entry::Folder`，帶 `NodeId`，client 可以從那裡往下鑽；其餘的合成最多一筆 `Entry::Other(Rest)`，放在最後，沒有 `NodeId`，不能往下鑽。`Rest` 記錄 `bytes`、被合併的資料夾數 `folders` 與它們的 `folder_bytes`，以及 `loose_bytes`。`loose_bytes` 是屬於該類別但不在任何組成資料夾裡的容量：橫跨多個類別的目錄正下方的散檔，以及那些目錄自己佔的 block；算法是類別總量減掉所有組成資料夾的加總。所以每一筆的 bytes 加總一定等於類別總量。沒有剩餘（沒有被合併的資料夾，`loose_bytes` 也是 0）時沒有 Other。`Rest::describe` 給出兩個 client 共用的說明文字（`4 more folders`、`4 more folders and loose files`、`loose files`）。Desktop 用 `MAX_FOLDERS`（10），CLI 用 `--top`，預設也是 10。
+- `Usage::entries(max_folders)` 把一個類別表示成一層，是「類別裡有哪些資料夾」唯一的來源（Desktop 的旭日圖第一圈與清單用它）：前 `max_folders` 個資料夾各是一筆 `Entry::Folder`，帶 `NodeId`，client 可以從那裡往下鑽；其餘的合成最多一筆 `Entry::Other(Rest)`，放在最後，沒有 `NodeId`，不能往下鑽。`Rest` 記錄 `bytes`、被合併的資料夾數 `folders` 與它們的 `folder_bytes`，以及 `loose_bytes`。`loose_bytes` 是屬於該類別但不在任何組成資料夾裡的容量：橫跨多個類別的目錄正下方的散檔，以及那些目錄自己佔的 block；算法是類別總量減掉所有組成資料夾的加總。所以每一筆的 bytes 加總一定等於類別總量。沒有剩餘（沒有被合併的資料夾，`loose_bytes` 也是 0）時沒有 Other。`Rest::describe` 給出兩個 client 共用的說明文字（`4 more folders`、`4 more folders and loose files`、`loose files`）。Desktop 用 `MAX_FOLDERS`（10）。CLI 的 `scan --json` 在每個類別的 `folders` 列出 `Usage::folders` 的前 `MAX_FOLDERS` 個。
+- `CategorySet` 是一組類別，代表「被算進去的類別」：`all`、`none`、`toggle`、`contains`、`is_all`、`iter`（依 `Category::ALL` 的順序）。`CategorySet::parse` 讀逗號分隔的名稱（每個名稱由 `Category::parse` 讀），`Display` 以同樣的寫法輸出（`developer,system-data`，固定順序）；空集合沒有這種寫法。
+- `FilteredView::new(tree, home, included)` 是只算 `included` 這些類別時的檔案樹：目錄還是同一批，大小只算被算進去的部分。兩個 client 用它回答同樣的問題（CLI 的 `scan --category`、`scan --exclude-category`）。它不借用檔案樹，查詢時把同一棵樹傳進去：
+  - `total()` 是掃描根目錄被算進去的容量，等於被算進去的各類別在 `breakdown` 裡的總量相加。
+  - `size(tree, id)` 是任何節點被算進去的 allocated bytes。整棵子樹同一類的節點不是全算就是 0；橫跨多個類別的目錄（home、`~/Library`、home 的上層）是底下被算進去的部分相加，再加上它自己佔的 block（該目錄本身的類別被算進去時）。
+  - `children(tree, id)` 是該目錄要顯示的子項目（檔案與目錄）與各自被算進去的大小，由大到小，同大小依名稱。被算進去的大小不是 0 的子項目才列出；本身就是 0 bytes 的項目（空檔案、空目錄）在它的類別被算進去時也列出，所以全部類別都算進去時，每個節點的大小與每個目錄的子項目和原本的檔案樹完全相同。
+  - 子項目加總與目錄大小的差額是目錄自己佔的 block，沒有另外一筆代表它，與原本的檔案樹相同；需要時是 `size(tree, id)` 減掉 `children(tree, id)` 的加總。
+  - 建立時從掃描根目錄往下走，走到整棵子樹同一類的節點就停，與 `breakdown` 相同：走到的節點是橫跨多個類別的目錄與它們的直接子項目，數量與檔案樹大小無關。這些節點的結果存起來；更底下的節點在查詢時往上找到最近一個存起來的祖先，成本是深度。一百萬個節點的檔案樹，建立加上列出根目錄的子項目不到 1 ms。
 - `Category::parse` 讀類別名稱（`applications`、`documents`、`developer`、`system-data`、`trash`、`other`，不分大小寫），不認得時的錯誤訊息列出所有名稱。
 - 容量條的分母是「掃描總和 + Not covered + 可用空間」，磁碟數字用 header 已經取得的那一份 `disk_usage`，不另外再取。
 - 這個功能只有檢視與導覽，沒有任何刪除或清除動作。

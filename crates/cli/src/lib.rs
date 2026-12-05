@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use shift_out_core::app::{
-    self, Category, DataPaths, EditOutcome, Entry, Exclusion, Filter, MAX_FOLDERS, RiskFilter,
+    self, CategorySet, DataPaths, EditOutcome, Exclusion, Filter, FilteredView, MAX_FOLDERS, RiskFilter,
     RuleEdit, RuleEditError, Rules, Scan, ScanSource,
 };
 use shift_out_core::cleaner;
@@ -28,8 +28,8 @@ const EXAMPLES: &str = "\
 EXAMPLES:
   shift-out scan ~/Library --top 10
       Show the storage categories and the 10 largest items in ~/Library (read-only)
-  shift-out scan --category system-data --top 5
-      Show what is in one storage category: its 5 largest folders and the rest (read-only)
+  shift-out scan --exclude-category documents --top 5
+      The 5 largest items of the home directory, not counting Documents (read-only)
   shift-out junk ~/Library --risk low,medium --min-size 500MB
       List low and medium risk candidates of at least 500 MB (read-only)
   shift-out junk --rule xcode-derived-data --json
@@ -91,18 +91,21 @@ pub enum Command {
     Scan {
         /// Directory to scan [default: the home directory]
         path: Option<PathBuf>,
-        /// How many of the largest direct children to list; with --category, how many of
-        /// the category's folders [default: 20, with --category 10]
+        /// How many of the largest direct children to list [default: 20]
         #[arg(long, value_name = "N")]
         top: Option<usize>,
-        /// Show what is in one storage category instead of the largest items: its total and
-        /// its folders, largest first, each with its share of the category; the folders
-        /// beyond --top and loose files are one closing "Other" line, so the lines add up to
-        /// the total. Names (any letter case): applications, documents, developer,
-        /// system-data, trash, other. An unknown name is an error
-        /// [default: the largest items of the directory]
-        #[arg(long, value_name = "NAME", value_parser = Category::parse)]
-        category: Option<Category>,
+        /// Count only these storage categories: the largest items are listed with the size
+        /// of what they hold in them and their share of the included total, items holding
+        /// nothing in them are left out, and the categories block marks each category as
+        /// included or excluded. Comma-separated, and the flag can be repeated. Names (any
+        /// letter case): applications, documents, developer, system-data, trash, other. An
+        /// unknown name is an error [default: every category]
+        #[arg(long, value_name = "NAMES", value_parser = CategorySet::parse, conflicts_with = "exclude_category")]
+        category: Vec<CategorySet>,
+        /// Count every storage category except these; same names and syntax as --category,
+        /// and not together with it [default: none excluded]
+        #[arg(long, value_name = "NAMES", value_parser = CategorySet::parse)]
+        exclude_category: Vec<CategorySet>,
         /// Print the result as JSON instead of text
         #[arg(long)]
         json: bool,
@@ -313,9 +316,10 @@ pub fn run(
             cmd_rules(action.as_ref(), *json, &paths.rules_file, &home, out)?;
             Ok(true)
         }
-        Command::Scan { path, top, category, json, saved_scan } => {
+        Command::Scan { path, top, category, exclude_category, json, saved_scan } => {
             let scan = scan(&root_of(path)?, source(*saved_scan), &paths)?;
-            cmd_scan(&scan, &home, *top, *category, *json, platform, out)?;
+            let included = included_categories(category, exclude_category);
+            cmd_scan(&scan, &home, *top, included, *json, platform, out)?;
             Ok(true)
         }
         Command::Junk { path, json, filters, saved_scan } => {
@@ -451,11 +455,23 @@ fn warn_incomplete(scan: &Scan, out: &mut dyn Write) -> std::io::Result<()> {
     writeln!(out)
 }
 
+/// The set `scan --category` / `--exclude-category` asks for; `None` without either flag.
+fn included_categories(only: &[CategorySet], except: &[CategorySet]) -> Option<CategorySet> {
+    let union = |sets: &[CategorySet]| -> CategorySet {
+        sets.iter().flat_map(|set| set.iter()).collect()
+    };
+    if !only.is_empty() {
+        return Some(union(only));
+    }
+    let except = (!except.is_empty()).then(|| union(except))?;
+    Some(CategorySet::all().iter().filter(|&c| !except.contains(c)).collect())
+}
+
 fn cmd_scan(
     scan: &Scan,
     home: &Path,
     top: Option<usize>,
-    category: Option<Category>,
+    included: Option<CategorySet>,
     json: bool,
     platform: &dyn Platform,
     out: &mut dyn Write,
@@ -473,10 +489,14 @@ fn cmd_scan(
     children.sort_by_key(|node| std::cmp::Reverse(node.allocated_size));
     let total = children.len();
     children.truncate(top.unwrap_or(20));
-    // The category asked for, as the core lists it: its folders, then the one "Other" entry.
-    let detail = category.map(|category| {
-        let usage = &categories[category as usize];
-        (usage, usage.entries(top.unwrap_or(MAX_FOLDERS)))
+    // The scan restricted to the categories asked for, as the core sees it: the included
+    // total, and the root's children that hold something included, with that size.
+    let filtered = included.map(|included| {
+        let view = FilteredView::new(tree, home, included);
+        let mut listed = view.children(tree, tree.root_id);
+        let total = listed.len();
+        listed.truncate(top.unwrap_or(20));
+        (view, listed, total)
     });
     let share = |bytes: u64, of: u64| bytes as f64 * 100.0 / of.max(1) as f64;
     let usage = platform.disk_usage(root)?;
@@ -496,15 +516,15 @@ fn cmd_scan(
         writeln!(out, "  \"categories\": [")?;
         for (i, entry) in categories.iter().enumerate() {
             let folders: Vec<String> = entry
-                .entries(MAX_FOLDERS)
+                .folders
                 .iter()
-                .filter_map(|listed| match listed {
-                    Entry::Folder(folder) => Some(format!(
+                .take(MAX_FOLDERS)
+                .map(|folder| {
+                    format!(
                         "{{\"path\": {}, \"bytes\": {}}}",
                         json_str(&folder.path.to_string_lossy()),
                         folder.bytes
-                    )),
-                    Entry::Other(_) => None,
+                    )
                 })
                 .collect();
             writeln!(
@@ -519,39 +539,22 @@ fn cmd_scan(
             )?;
         }
         writeln!(out, "  ],")?;
-        if let Some((usage, entries)) = &detail {
-            writeln!(
-                out,
-                "  \"category\": {{\"id\": {}, \"category\": {}, \"bytes\": {}, \
-                 \"share_percent\": {:.1}, \"entries\": [",
-                json_str(usage.category.id()),
-                json_str(usage.category.label()),
-                usage.bytes,
-                percent(usage.bytes)
-            )?;
-            for (i, entry) in entries.iter().enumerate() {
-                let sizes = format!(
-                    "\"bytes\": {}, \"share_percent\": {:.1}",
-                    entry.bytes(),
-                    share(entry.bytes(), usage.bytes)
-                );
-                let line = match entry {
-                    Entry::Folder(folder) => format!(
-                        "{{\"path\": {}, {sizes}}}",
-                        json_str(&folder.path.to_string_lossy())
-                    ),
-                    Entry::Other(rest) => format!(
-                        "{{\"other\": true, {sizes}, \"folders\": {}, \"folder_bytes\": {}, \
-                         \"loose_bytes\": {}, \"description\": {}}}",
-                        rest.folders,
-                        rest.folder_bytes,
-                        rest.loose_bytes,
-                        json_str(&rest.describe())
-                    ),
-                };
-                writeln!(out, "    {line}{}", comma(i, entries.len()))?;
+        if let Some((view, listed, _)) = &filtered {
+            let ids: Vec<String> = view.included().iter().map(|c| json_str(c.id())).collect();
+            writeln!(out, "  \"included_categories\": [{}],", ids.join(", "))?;
+            writeln!(out, "  \"included_bytes\": {},", view.total())?;
+            writeln!(out, "  \"largest\": [")?;
+            for (i, child) in listed.iter().enumerate() {
+                writeln!(
+                    out,
+                    "    {{\"name\": {}, \"bytes\": {}, \"share_percent\": {:.1}}}{}",
+                    json_str(&tree.node(child.id).name.to_string_lossy()),
+                    child.bytes,
+                    share(child.bytes, view.total()),
+                    comma(i, listed.len())
+                )?;
             }
-            writeln!(out, "  ]}},")?;
+            writeln!(out, "  ],")?;
         } else {
             writeln!(out, "  \"largest\": [")?;
             for (i, node) in children.iter().enumerate() {
@@ -585,37 +588,46 @@ fn cmd_scan(
 
     writeln!(out, "Storage categories:")?;
     for entry in categories.iter().filter(|entry| entry.bytes > 0) {
+        let mark = match &filtered {
+            Some((view, ..)) if view.included().contains(entry.category) => "included  ",
+            Some(_) => "excluded  ",
+            None => "",
+        };
         writeln!(
             out,
-            "{:>10}  {:>5.1}%  {}",
+            "{:>10}  {:>5.1}%  {mark}{}",
             human(entry.bytes),
             percent(entry.bytes),
             entry.category.label()
         )?;
     }
-    writeln!(out)?;
-
-    if let Some((usage, entries)) = &detail {
+    if let Some((view, ..)) = &filtered {
         writeln!(
             out,
-            "{}: {} ({:.1}% of this scan)",
-            usage.category.label(),
-            human(usage.bytes),
-            percent(usage.bytes)
+            "{:>10}  {:>5.1}%  included total ({})",
+            human(view.total()),
+            percent(view.total()),
+            view.included()
         )?;
-        if entries.is_empty() {
-            writeln!(out, "  Nothing in this scan is in this category.")?;
+    }
+    writeln!(out)?;
+
+    if let Some((view, listed, total)) = &filtered {
+        writeln!(
+            out,
+            "Largest {} of {total} items in the included categories:",
+            listed.len()
+        )?;
+        if listed.is_empty() && *total == 0 {
+            writeln!(out, "  Nothing in this scan is in the included categories.")?;
         }
-        for entry in entries {
-            let name = match entry {
-                Entry::Folder(folder) => tilde(&folder.path, home),
-                Entry::Other(rest) => format!("Other ({})", rest.describe()),
-            };
+        for child in listed {
             writeln!(
                 out,
-                "{:>10}  {:>5.1}%  {name}",
-                human(entry.bytes()),
-                share(entry.bytes(), usage.bytes)
+                "{:>10}  {:>5.1}%  {}",
+                human(child.bytes),
+                share(child.bytes, view.total()),
+                tree.node(child.id).name.to_string_lossy()
             )?;
         }
     } else {
