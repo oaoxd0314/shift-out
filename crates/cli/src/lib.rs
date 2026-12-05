@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use shift_out_core::cleaner;
 use shift_out_core::detector::{self, RuleSet};
 use shift_out_core::model::{
@@ -18,9 +18,28 @@ use shift_out_core::platform::Platform;
 use shift_out_core::scanner::{self, ScanOptions, ScanResult};
 use shift_out_core::storage::History;
 
+const EXAMPLES: &str = "\
+EXAMPLES:
+  shift-out scan ~/Library --top 10
+      Show the 10 largest items in ~/Library (read-only)
+  shift-out junk ~/Library --risk low,medium --min-size 500MB
+      List low and medium risk candidates of at least 500 MB (read-only)
+  shift-out junk --rule xcode-derived-data --json
+      One rule only, as JSON (read-only)
+  shift-out clean ~/Library --risk low,medium --min-size 1GB
+      Dry run: show what would be moved to the Trash, change nothing
+  shift-out clean ~/Library --risk low,medium --min-size 1GB --execute
+      Scan and clean in one command; asks you to type `yes` first
+  shift-out clean --rule app-caches --rule homebrew-cache --execute --yes
+      Clean two rules without the prompt (for scripts)
+  shift-out history
+      Show past cleanup runs
+
+Run `shift-out <COMMAND> --help` for the options of one command.";
+
 /// Find and safely remove what inflates macOS "System Data".
 #[derive(Parser, Debug)]
-#[command(name = "shift-out", version, about)]
+#[command(name = "shift-out", version, about, after_help = EXAMPLES)]
 pub struct Cli {
     /// Home directory: expands `~` in the junk rules and is the default scan root
     /// [default: $HOME]
@@ -53,15 +72,25 @@ pub enum Command {
         /// Print the candidates as JSON instead of a table
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
-    /// Move low-risk junk to the Trash. Dry run unless --execute is given
+    /// Move junk to the Trash, chosen by risk, size and rule. Dry run unless --execute is given
+    #[command(mut_arg("risk", |arg| arg.help(
+        "Risk levels to select, comma-separated: low, medium, high (e.g. low,medium). \
+         Protected items, items not cleaned by moving to the Trash and items that cannot be \
+         recreated are never selected [default: low]"
+    )))]
     Clean {
         /// Directory to scan; nothing outside it is ever touched [default: the home directory]
         path: Option<PathBuf>,
-        /// Also select medium-risk candidates (high and protected are never selected)
-        #[arg(long)]
+        #[command(flatten)]
+        filters: Filters,
+        /// Shorthand for `--risk low,medium`; cannot be combined with --risk
+        #[arg(long, conflicts_with = "risk")]
         include_medium: bool,
         /// Really move the selected items to the Trash, after you type `yes`
+        /// [default: dry run, nothing is changed]
         #[arg(long)]
         execute: bool,
         /// With --execute: skip the confirmation prompt (for scripts)
@@ -70,6 +99,101 @@ pub enum Command {
     },
     /// Show past cleanup runs, newest first
     History,
+}
+
+/// Which candidates `junk` lists and `clean` selects.
+#[derive(Args, Debug, Clone, Default)]
+pub struct Filters {
+    /// Only these risk levels, comma-separated: low, medium, high (e.g. low,medium)
+    /// [default: every level, protected included]
+    #[arg(long, value_name = "LEVELS", value_delimiter = ',', value_parser = parse_risk)]
+    pub risk: Vec<RiskLevel>,
+
+    /// Only items whose estimated reclaimable size is at least this: plain bytes, or a number
+    /// with KB, MB, GB or TB (decimal: 1GB = 1,000,000,000 bytes; e.g. 500MB, 1.5GB)
+    /// [default: no minimum]
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub min_size: Option<u64>,
+
+    /// Only candidates of this rule id (the `rule_id` field of `junk --json`); repeat the
+    /// option for several rules. An unknown id is an error [default: every rule]
+    #[arg(long, value_name = "ID")]
+    pub rule: Vec<String>,
+}
+
+impl Filters {
+    fn matches(&self, candidate: &JunkCandidate) -> bool {
+        (self.risk.is_empty() || self.risk.contains(&candidate.risk))
+            && bytes_of(candidate) >= self.min_size.unwrap_or(0)
+            && (self.rule.is_empty() || self.rule.contains(&candidate.rule_id))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.risk.is_empty() && self.min_size.is_none() && self.rule.is_empty()
+    }
+
+    fn describe(&self) -> String {
+        let risks: Vec<&str> = self.risk.iter().map(|&risk| risk_label(risk)).collect();
+        format!(
+            "Filters: risk = {}; min size = {}; rules = {}",
+            if risks.is_empty() { "any".to_string() } else { risks.join(",") },
+            self.min_size.map_or("none".to_string(), human),
+            if self.rule.is_empty() { "any".to_string() } else { self.rule.join(",") }
+        )
+    }
+
+    /// A typo in `--rule` must not silently select nothing.
+    fn check_rules(&self) -> CliResult<()> {
+        let known = RuleSet::builtin()?;
+        for id in &self.rule {
+            if !known.rules.iter().any(|rule| &rule.id == id) {
+                let ids: Vec<&str> = known.rules.iter().map(|rule| rule.id.as_str()).collect();
+                return Err(format!(
+                    "unknown rule id `{id}`: nothing was selected for it. Known rule ids: {}",
+                    ids.join(", ")
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_risk(text: &str) -> Result<RiskLevel, String> {
+    match text {
+        "low" => Ok(RiskLevel::Low),
+        "medium" => Ok(RiskLevel::Medium),
+        "high" => Ok(RiskLevel::High),
+        _ => Err("accepted levels are low, medium, high".into()),
+    }
+}
+
+/// Plain bytes, or a number with a decimal unit: `500MB`, `1.5gb`.
+fn parse_size(text: &str) -> Result<u64, String> {
+    let bad = || {
+        format!(
+            "`{text}` is not a size; use bytes or a number with KB, MB, GB or TB, \
+             e.g. 500MB or 1.5GB"
+        )
+    };
+    let text = text.trim();
+    let split = text
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let factor: u64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => return number.parse().map_err(|_| bad()),
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        _ => return Err(bad()),
+    };
+    let bytes = number.parse::<f64>().map_err(|_| bad())? * factor as f64;
+    if bytes >= u64::MAX as f64 {
+        return Err(bad());
+    }
+    Ok(bytes.round() as u64)
 }
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -107,18 +231,27 @@ pub fn run(
             cmd_scan(&root_of(path)?, *top, platform, out)?;
             Ok(true)
         }
-        Command::Junk { path, json } => {
-            cmd_junk(&root_of(path)?, &home, *json, out)?;
+        Command::Junk { path, json, filters } => {
+            filters.check_rules()?;
+            cmd_junk(&root_of(path)?, &home, *json, filters, out)?;
             Ok(true)
         }
         Command::Clean {
             path,
+            filters,
             include_medium,
             execute,
             yes,
         } => {
+            filters.check_rules()?;
+            let mut filters = filters.clone();
+            if *include_medium {
+                filters.risk = vec![RiskLevel::Low, RiskLevel::Medium];
+            } else if filters.risk.is_empty() {
+                filters.risk = vec![RiskLevel::Low];
+            }
             let opts = CleanOptions {
-                include_medium: *include_medium,
+                filters,
                 execute: *execute,
                 yes: *yes,
             };
@@ -234,25 +367,36 @@ fn detect(result: &ScanResult, home: &Path) -> CliResult<Vec<JunkCandidate>> {
     Ok(detector::detect(&result.tree, &RuleSet::builtin()?, home))
 }
 
-/// What `clean` selects. Default: trashable, Low risk and not irreplaceable.
-/// `--include-medium` adds Medium and lifts the regenerability condition.
-/// Never High or Protected.
-fn selected_by_clean(candidate: &JunkCandidate, include_medium: bool) -> bool {
-    if candidate.cleanup_strategy != CleanupStrategy::MoveToTrash {
-        return false;
-    }
-    match candidate.risk {
-        RiskLevel::Low => {
-            include_medium || candidate.regenerability != Regenerability::NotRegenerable
-        }
-        RiskLevel::Medium => include_medium,
-        RiskLevel::High | RiskLevel::Protected => false,
-    }
+/// What `clean` may ever select, whatever the filters say: trashable, not irreplaceable and
+/// not Protected.
+fn cleanable(candidate: &JunkCandidate) -> bool {
+    candidate.cleanup_strategy == CleanupStrategy::MoveToTrash
+        && candidate.regenerability != Regenerability::NotRegenerable
+        && candidate.risk != RiskLevel::Protected
 }
 
-fn cmd_junk(root: &Path, home: &Path, json: bool, out: &mut dyn Write) -> CliResult<()> {
+/// The candidates `clean` selects, and how many more match the filters but are not cleanable.
+fn select_for_clean(
+    candidates: Vec<JunkCandidate>,
+    filters: &Filters,
+) -> (Vec<JunkCandidate>, usize) {
+    let (selected, excluded): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .filter(|c| filters.matches(c))
+        .partition(cleanable);
+    (selected, excluded.len())
+}
+
+fn cmd_junk(
+    root: &Path,
+    home: &Path,
+    json: bool,
+    filters: &Filters,
+    out: &mut dyn Write,
+) -> CliResult<()> {
     let result = scan_with_progress(root);
-    let candidates = detect(&result, home)?;
+    let mut candidates = detect(&result, home)?;
+    candidates.retain(|c| filters.matches(c));
 
     if json {
         warn_incomplete(&result, &mut std::io::stderr())?;
@@ -260,6 +404,9 @@ fn cmd_junk(root: &Path, home: &Path, json: bool, out: &mut dyn Write) -> CliRes
     }
 
     warn_incomplete(&result, out)?;
+    if !filters.is_empty() {
+        writeln!(out, "{}\n", filters.describe())?;
+    }
     if candidates.is_empty() {
         writeln!(out, "No junk candidates found under {}.", root.display())?;
         return Ok(());
@@ -296,9 +443,12 @@ fn cmd_junk(root: &Path, home: &Path, json: bool, out: &mut dyn Write) -> CliRes
             of_risk.len()
         )?;
     }
+    if !filters.is_empty() {
+        return Ok(());
+    }
     let default: Vec<_> = candidates
         .iter()
-        .filter(|c| selected_by_clean(c, false))
+        .filter(|c| c.risk == RiskLevel::Low && cleanable(c))
         .collect();
     writeln!(
         out,
@@ -357,8 +507,12 @@ fn json_str(s: &str) -> String {
 
 // --- clean ---
 
+const HIGH_RISK_WARNING: &str = "WARNING: HIGH RISK items are included (--risk high). They may \
+hold data you cannot get back; check every line.";
+
 struct CleanOptions {
-    include_medium: bool,
+    /// `risk` is never empty here: `run` fills in the default.
+    filters: Filters,
     execute: bool,
     yes: bool,
 }
@@ -373,17 +527,30 @@ fn cmd_clean(
     out: &mut dyn Write,
 ) -> CliResult<bool> {
     let result = scan_with_progress(root);
+    let high = opts.filters.risk.contains(&RiskLevel::High);
+    writeln!(out, "{}", opts.filters.describe())?;
+    if high {
+        writeln!(out, "{HIGH_RISK_WARNING}")?;
+    }
+    writeln!(out)?;
     warn_incomplete(&result, out)?;
-    let selected: Vec<JunkCandidate> = detect(&result, home)?
-        .into_iter()
-        .filter(|c| selected_by_clean(c, opts.include_medium))
-        .collect();
+    let (selected, excluded) = select_for_clean(detect(&result, home)?, &opts.filters);
     let plan = cleaner::plan(&result.tree, &selected);
     let planned_bytes: u64 = plan.items.iter().map(|item| item.bytes).sum();
 
     if plan.items.is_empty() {
         writeln!(out, "Nothing to clean under {}.", root.display())?;
     }
+    let note_excluded = |out: &mut dyn Write| {
+        if excluded == 0 {
+            return Ok(());
+        }
+        writeln!(
+            out,
+            "{excluded} matching item(s) are not cleaned automatically (managed / inspect only / \
+             not regenerable); see `shift-out junk`."
+        )
+    };
 
     if !opts.execute {
         let report = cleaner::execute(&plan, platform, root, home, true);
@@ -400,6 +567,10 @@ fn cmd_clean(
             report.results.len(),
             human(would.iter().map(|(item, _)| item.bytes).sum())
         )?;
+        note_excluded(out)?;
+        if high {
+            writeln!(out, "{HIGH_RISK_WARNING}")?;
+        }
         writeln!(out, "Re-run with --execute to do it.")?;
         History::open(db)?.record(&report)?;
         return Ok(true);
@@ -417,8 +588,12 @@ fn cmd_clean(
         explain(&item.path, &selected, 12, out)?;
     }
     writeln!(out, "{:>10}  total, {} item(s)", human(planned_bytes), plan.items.len())?;
+    note_excluded(out)?;
 
     if !opts.yes && !plan.items.is_empty() {
+        if high {
+            writeln!(out, "\n{HIGH_RISK_WARNING}")?;
+        }
         write!(out, "\nType `yes` to move these items to the Trash: ")?;
         out.flush()?;
         let mut answer = String::new();
@@ -703,30 +878,109 @@ mod tests {
         }
     }
 
+    fn filters(risk: &[RiskLevel]) -> Filters {
+        Filters {
+            risk: risk.to_vec(),
+            ..Filters::default()
+        }
+    }
+
     #[test]
     fn clean_selection_by_risk_regenerability_and_strategy() {
         use CleanupStrategy::*;
         use Regenerability::*;
         use RiskLevel::*;
-        // (risk, regenerability, strategy, selected by default, selected with --include-medium)
+        // (risk, regenerability, strategy, selected when its own risk level is asked for)
         let cases = [
-            (Low, Regenerable, MoveToTrash, true, true),
-            (Low, ConditionallyRegenerable, MoveToTrash, true, true),
-            (Low, Unknown, MoveToTrash, true, true),
-            (Low, NotRegenerable, MoveToTrash, false, true),
-            (Medium, Regenerable, MoveToTrash, false, true),
-            (Medium, NotRegenerable, MoveToTrash, false, true),
-            (High, Regenerable, MoveToTrash, false, false),
-            (Protected, Regenerable, MoveToTrash, false, false),
-            (Low, Regenerable, InspectOnly, false, false),
-            (Low, Regenerable, PermanentDelete, false, false),
-            (Low, Regenerable, ManagedOperation(ManagedAction::EmptyTrash), false, false),
-            (Medium, Regenerable, ManagedOperation(ManagedAction::NpmCacheClean), false, false),
+            (Low, Regenerable, MoveToTrash, true),
+            (Low, ConditionallyRegenerable, MoveToTrash, true),
+            (Low, Unknown, MoveToTrash, true),
+            (Low, NotRegenerable, MoveToTrash, false),
+            (Medium, Regenerable, MoveToTrash, true),
+            (Medium, NotRegenerable, MoveToTrash, false),
+            (High, Regenerable, MoveToTrash, true),
+            (High, ConditionallyRegenerable, MoveToTrash, true),
+            (High, NotRegenerable, MoveToTrash, false),
+            (High, Regenerable, InspectOnly, false),
+            (High, Regenerable, PermanentDelete, false),
+            (High, Regenerable, ManagedOperation(ManagedAction::DockerPrune), false),
+            (Low, Regenerable, InspectOnly, false),
+            (Low, Regenerable, PermanentDelete, false),
+            (Low, Regenerable, ManagedOperation(ManagedAction::EmptyTrash), false),
+            (Medium, Regenerable, ManagedOperation(ManagedAction::NpmCacheClean), false),
         ];
-        for (risk, regenerability, strategy, default, with_medium) in cases {
+        for (risk, regenerability, strategy, expected) in cases {
             let c = candidate(risk, regenerability, strategy);
-            assert_eq!(selected_by_clean(&c, false), default, "{c:?}");
-            assert_eq!(selected_by_clean(&c, true), with_medium, "{c:?}");
+            let (selected, excluded) = select_for_clean(vec![c.clone()], &filters(&[risk]));
+            assert_eq!(selected.len(), usize::from(expected), "{c:?}");
+            assert_eq!(excluded, usize::from(!expected), "{c:?}");
+            // Every level asked for at once gives the same answer.
+            let (selected, _) = select_for_clean(vec![c.clone()], &filters(&[Low, Medium, High]));
+            assert_eq!(selected.len(), usize::from(expected), "{c:?}");
+            // A level that was not asked for is neither selected nor counted as excluded.
+            let other = if risk == Low { Medium } else { Low };
+            assert_eq!(select_for_clean(vec![c], &filters(&[other])), (Vec::new(), 0));
+        }
+    }
+
+    #[test]
+    fn protected_is_never_selected_even_if_the_filter_names_it() {
+        use RiskLevel::*;
+        let c = candidate(Protected, Regenerability::Regenerable, CleanupStrategy::MoveToTrash);
+        for risk in [vec![], vec![Protected], vec![Low, Medium, High]] {
+            let (selected, _) = select_for_clean(vec![c.clone()], &filters(&risk));
+            assert!(selected.is_empty(), "{risk:?}");
+        }
+    }
+
+    #[test]
+    fn min_size_and_rule_filters() {
+        let mut c = candidate(
+            RiskLevel::Low,
+            Regenerability::Regenerable,
+            CleanupStrategy::MoveToTrash,
+        );
+        c.estimated_reclaimable_bytes = Some(1000);
+        let with = |min_size, rule: &[&str]| Filters {
+            risk: Vec::new(),
+            min_size,
+            rule: rule.iter().map(|id| id.to_string()).collect(),
+        };
+        assert!(with(None, &[]).matches(&c));
+        assert!(with(Some(999), &[]).matches(&c));
+        assert!(with(Some(1000), &[]).matches(&c), "exactly equal is included");
+        assert!(!with(Some(1001), &[]).matches(&c));
+        assert!(with(None, &["r"]).matches(&c));
+        assert!(with(None, &["other", "r"]).matches(&c));
+        assert!(!with(None, &["other"]).matches(&c));
+        // Unknown size counts as 0.
+        c.estimated_reclaimable_bytes = None;
+        assert!(with(Some(0), &[]).matches(&c));
+        assert!(!with(Some(1), &[]).matches(&c));
+    }
+
+    #[test]
+    fn size_parsing() {
+        for (text, bytes) in [
+            ("0", 0),
+            ("123456", 123_456),
+            ("42B", 42),
+            ("1KB", 1_000),
+            ("500MB", 500_000_000),
+            ("500mb", 500_000_000),
+            ("1GB", 1_000_000_000),
+            ("1.5gb", 1_500_000_000),
+            ("1.5 GB", 1_500_000_000),
+            ("0.5Kb", 500),
+            ("2TB", 2_000_000_000_000),
+        ] {
+            assert_eq!(parse_size(text), Ok(bytes), "{text}");
+        }
+        for text in [
+            "", "GB", "abc", "-1", "-1GB", "1.5", "1..5GB", "1XB", "1GiB", "1e3", "1 000", "inf",
+            "nan", "99999999999999TB", "99999999999999999999999",
+        ] {
+            assert!(parse_size(text).is_err(), "{text:?} should be rejected");
         }
     }
 }

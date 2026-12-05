@@ -67,9 +67,11 @@ struct Env {
 
 struct Cand {
     path: String,
+    rule_id: String,
     risk: String,
     strategy: String,
     regenerability: String,
+    bytes: u64,
 }
 
 const FILES: &[&str] = &[
@@ -132,7 +134,12 @@ impl Env {
 
     /// Candidates as reported by `junk --json`, paths relative to the fake home.
     fn candidates(&self) -> Vec<Cand> {
-        let (_, out) = self.run(&["junk", "--json"], "");
+        self.junk_json(&[])
+    }
+
+    /// Candidates as reported by `junk --json <args>`, paths relative to the fake home.
+    fn junk_json(&self, args: &[&str]) -> Vec<Cand> {
+        let (_, out) = self.run(&[&["junk", "--json"], args].concat(), "");
         let home = format!("{}/", self.home().display());
         let field = |line: &str, key: &str| {
             let start = line.find(&format!("\"{key}\": \"")).unwrap() + key.len() + 5;
@@ -142,6 +149,14 @@ impl Env {
             .filter(|line| line.starts_with("  {"))
             .map(|line| Cand {
                 path: field(line, "path").strip_prefix(&home).unwrap().to_string(),
+                rule_id: field(line, "rule_id"),
+                bytes: line
+                    .split("\"estimated_reclaimable_bytes\": ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(',').next())
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
                 risk: field(line, "risk"),
                 strategy: field(line, "cleanup_strategy"),
                 regenerability: field(line, "regenerability"),
@@ -149,18 +164,34 @@ impl Env {
             .collect()
     }
 
-    /// Relative paths `clean` is specified to select.
-    fn selected(&self, include_medium: bool) -> Vec<String> {
+    /// Relative paths `clean --risk <risks>` is specified to select.
+    fn selected(&self, risks: &[&str]) -> Vec<String> {
         self.candidates()
             .into_iter()
-            .filter(|c| c.strategy == "move_to_trash")
-            .filter(|c| match c.risk.as_str() {
-                "low" => include_medium || c.regenerability != "not_regenerable",
-                "medium" => include_medium,
-                _ => false,
-            })
+            .filter(|c| c.strategy == "move_to_trash" && c.regenerability != "not_regenerable")
+            .filter(|c| risks.contains(&c.risk.as_str()))
             .map(|c| c.path)
             .collect()
+    }
+
+    /// Paths listed as `would trash` by a dry run of `clean <args>`, relative to the fake home.
+    fn dry_run(&self, args: &[&str]) -> Vec<String> {
+        let before = self.listing();
+        let (ok, out) = self.run(&[&["clean"], args].concat(), "");
+        assert!(ok, "{out}");
+        assert!(out.contains("DRY RUN: nothing was changed."), "{out}");
+        assert_eq!(self.listing(), before, "a dry run must not change the tree");
+        assert_eq!(self.trash_count(), 0);
+        out.lines()
+            .filter(|line| line.starts_with("would trash"))
+            .map(|line| line.split("~/").nth(1).unwrap().to_string())
+            .collect()
+    }
+
+    fn write(&self, rel: &str) {
+        let path = self.home().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![b'x'; 5000]).unwrap();
     }
 
     /// Exactly `gone` (and what is inside them) is missing; every other fixture file is intact.
@@ -291,7 +322,7 @@ fn junk_lists_library_candidates_and_nothing_in_projects_or_documents() {
         "cleanup: move to Trash",
         "cleanup: managed by `npm cache clean --force` (not run by this version)",
         "Totals by risk:",
-        &format!("would move {} item(s)", env.selected(false).len()),
+        &format!("would move {} item(s)", env.selected(&["low"]).len()),
     ] {
         assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
     }
@@ -327,8 +358,8 @@ fn junk_json_is_one_object_per_candidate() {
 fn clean_default_is_a_dry_run_and_leaves_the_tree_unchanged() {
     let env = Env::new();
     let before = env.listing();
-    let low = env.selected(false).len();
-    let all = env.selected(true).len();
+    let low = env.selected(&["low"]).len();
+    let all = env.selected(&["low", "medium"]).len();
     assert!(low >= 2 && all > low, "{low} {all}");
 
     let (ok, out) = env.run(&["clean"], "");
@@ -358,7 +389,7 @@ fn clean_default_is_a_dry_run_and_leaves_the_tree_unchanged() {
 fn clean_execute_without_typing_yes_changes_nothing() {
     let env = Env::new();
     let before = env.listing();
-    let all = env.selected(true).len();
+    let all = env.selected(&["low", "medium"]).len();
     for answer in ["", "\n", "no\n", "y\n", "YES\n", "yes please\n"] {
         let (ok, out) = env.run(&["clean", "--include-medium", "--execute"], answer);
         assert!(ok);
@@ -385,7 +416,7 @@ fn yes_flag_requires_execute() {
 #[test]
 fn clean_execute_trashes_only_low_risk_trashable_items() {
     let env = Env::new();
-    let expected = env.selected(false);
+    let expected = env.selected(&["low"]);
     let (ok, out) = env.run(&["clean", "--execute"], "yes\n");
     assert!(ok, "{out}");
     let n = expected.len();
@@ -415,7 +446,7 @@ fn clean_execute_trashes_only_low_risk_trashable_items() {
 #[test]
 fn clean_execute_include_medium_also_trashes_derived_data_but_not_managed_items() {
     let env = Env::new();
-    let expected = env.selected(true);
+    let expected = env.selected(&["low", "medium"]);
     let (ok, out) = env.run(&["clean", "--include-medium", "--execute", "--yes"], "");
     assert!(ok, "{out}");
     assert!(!out.contains("Type `yes`"), "{out}");
@@ -437,7 +468,7 @@ fn clean_execute_reports_failures_and_returns_failure() {
     let mut env = Env::new();
     env.platform.fail_trash = true;
     let before = env.listing();
-    let n = env.selected(false).len();
+    let n = env.selected(&["low"]).len();
     let (ok, out) = env.run(&["clean", "--execute", "--yes"], "");
     assert!(!ok, "a failed item must make the run fail:\n{out}");
     assert_eq!(out.matches("FAILED").count(), n, "{out}");
@@ -455,7 +486,7 @@ fn history_lists_dry_run_and_execute_newest_first() {
     let (_, empty) = env.run(&["history"], "");
     assert!(empty.contains("No cleanup runs recorded"), "{empty}");
 
-    let n = env.selected(false).len();
+    let n = env.selected(&["low"]).len();
     env.run(&["clean"], "");
     env.run(&["clean", "--execute"], "yes\n");
     let (ok, out) = env.run(&["history"], "");
@@ -473,4 +504,263 @@ fn history_lists_dry_run_and_execute_newest_first() {
     // TIME column looks like 2026-12-05 10:11:12
     let time = &rows[0][..19];
     assert!(time.starts_with("20") && time.as_bytes()[10] == b' ', "{out}");
+}
+
+fn sorted(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort();
+    paths
+}
+
+fn parse_error(args: &[&str]) -> String {
+    Cli::try_parse_from([&["shift-out"], args].concat())
+        .expect_err("should not parse")
+        .to_string()
+}
+
+#[test]
+fn help_lists_every_command_the_globals_and_examples() {
+    let help = parse_error(&["--help"]);
+    for expected in [
+        "scan ",
+        "junk ",
+        "clean ",
+        "history ",
+        "--home <DIR>",
+        "--db <FILE>",
+        "EXAMPLES:",
+        "shift-out clean ~/Library --risk low,medium --min-size 1GB --execute",
+    ] {
+        assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+    }
+    // Each command has a one-line description next to its name.
+    for command in ["scan", "junk", "clean", "history"] {
+        let line = help
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{command} ")))
+            .unwrap();
+        assert!(line.trim().len() > command.len() + 10, "{line}");
+    }
+
+    for command in ["clean", "junk"] {
+        let help = parse_error(&[command, "--help"]);
+        for expected in ["--risk <LEVELS>", "--min-size <SIZE>", "--rule <ID>", "low, medium, high", "KB, MB, GB or TB", "[default:", "--home <DIR>", "--db <FILE>"] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+        }
+    }
+    let clean = parse_error(&["clean", "--help"]);
+    for expected in ["--include-medium", "--execute", "--yes", "[default: low]"] {
+        assert!(clean.contains(expected), "missing {expected:?} in:\n{clean}");
+    }
+    assert!(parse_error(&["junk", "--help"]).contains("--json"));
+    let scan = parse_error(&["scan", "--help"]);
+    assert!(scan.contains("--top <N>") && scan.contains("[default: 20]"), "{scan}");
+}
+
+#[test]
+fn risk_and_min_size_values_are_validated() {
+    for command in ["clean", "junk"] {
+        for risk in ["protected", "bogus", "low,protected", "LOW", ""] {
+            let err = parse_error(&[command, "--risk", risk]);
+            assert!(err.contains("accepted levels are low, medium, high"), "{err}");
+        }
+        for size in ["lots", "1XB", "1GiB", "1.5"] {
+            let err = parse_error(&[command, "--min-size", size]);
+            assert!(err.contains("is not a size"), "{err}");
+        }
+        for size in ["500MB", "1.5gb", "1024"] {
+            Cli::try_parse_from(["shift-out", command, "--min-size", size]).unwrap();
+        }
+        Cli::try_parse_from(["shift-out", command, "--risk", "low,medium,high"]).unwrap();
+    }
+    let err = parse_error(&["clean", "--risk", "low", "--include-medium"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+}
+
+#[test]
+fn clean_risk_selects_exactly_those_levels() {
+    let env = Env::new();
+    let low = sorted(env.selected(&["low"]));
+    let medium = sorted(env.selected(&["medium"]));
+    let both = sorted(env.selected(&["low", "medium"]));
+    assert!(!low.is_empty() && !medium.is_empty());
+    assert_eq!(medium, ["Library/Developer/Xcode/DerivedData"]);
+
+    assert_eq!(sorted(env.dry_run(&[])), low);
+    assert_eq!(sorted(env.dry_run(&["--risk", "low"])), low);
+    assert_eq!(sorted(env.dry_run(&["--risk", "medium"])), medium);
+    assert_eq!(sorted(env.dry_run(&["--risk", "low,medium"])), both);
+    assert_eq!(sorted(env.dry_run(&["--risk", "medium,low"])), both);
+    assert_eq!(sorted(env.dry_run(&["--include-medium"])), both);
+
+    // The filters are echoed at the top; logs (medium, not regenerable) and the npm cache
+    // (medium, managed) match but are only counted.
+    let (_, out) = env.run(&["clean", "--risk", "medium"], "");
+    assert!(
+        out.starts_with("Filters: risk = medium; min size = none; rules = any\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("2 matching item(s) are not cleaned automatically (managed / inspect only / not regenerable)"),
+        "{out}"
+    );
+    assert!(!out.contains("HIGH"), "{out}");
+    let (_, out) = env.run(&["clean"], "");
+    assert!(out.starts_with("Filters: risk = low; min size = none; rules = any\n"), "{out}");
+    assert!(!out.contains("matching item(s)"), "{out}");
+}
+
+#[test]
+fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
+    let env = Env::new();
+    // Built-in high-risk rules: both inspect only.
+    env.write("Library/Application Support/MobileSync/Backup/device/Manifest.db");
+    env.write("Library/Developer/Xcode/Archives/2026/App.xcarchive/Info.plist");
+    let high = env.junk_json(&["--risk", "high"]);
+    assert_eq!(high.len(), 2);
+    assert!(high.iter().all(|c| c.risk == "high" && c.strategy == "inspect_only"));
+
+    assert!(env.dry_run(&["--risk", "high"]).is_empty());
+    let (_, out) = env.run(&["clean", "--risk", "high"], "");
+    assert_eq!(out.matches("WARNING: HIGH RISK items are included (--risk high)").count(), 2, "{out}");
+    assert!(out.contains("Filters: risk = high;"), "{out}");
+    assert!(out.contains("2 matching item(s) are not cleaned automatically"), "{out}");
+
+    // With something to confirm, the warning is right above the prompt.
+    let before = env.listing();
+    let (ok, out) = env.run(&["clean", "--risk", "low,high", "--execute"], "no\n");
+    assert!(ok);
+    let prompt = out.find("Type `yes`").expect("prompt shown");
+    let warning = out.rfind("WARNING: HIGH RISK items are included").unwrap();
+    assert!(warning < prompt && out[warning..prompt].lines().count() <= 3, "{out}");
+    assert!(out.starts_with("Filters: risk = low,high;"), "{out}");
+    assert_eq!(env.listing(), before);
+
+    let expected = env.selected(&["low", "high"]);
+    assert_eq!(sorted(expected.clone()), sorted(env.selected(&["low"])));
+    let (ok, out) = env.run(&["clean", "--risk", "low,high", "--execute", "--yes"], "");
+    assert!(ok, "{out}");
+    env.assert_only_gone(&expected);
+    assert!(env.exists("Library/Application Support/MobileSync/Backup/device/Manifest.db"));
+    assert!(env.exists("Library/Developer/Xcode/Archives/2026/App.xcarchive/Info.plist"));
+    assert!(env.exists("Library/Logs/x/app.log"));
+}
+
+#[test]
+fn min_size_includes_an_item_of_exactly_that_size() {
+    let env = Env::new();
+    let all = env.candidates();
+    let cache = all.iter().find(|c| c.path == "Library/Caches/com.example.b").unwrap();
+    let size = cache.bytes;
+    assert!(all.iter().any(|c| c.bytes < size) && size > 0);
+
+    let at = size.to_string();
+    let above = (size + 1).to_string();
+    let expect = |min: u64| -> Vec<String> {
+        sorted(all.iter().filter(|c| c.bytes >= min).map(|c| c.path.clone()).collect())
+    };
+    let paths = |cands: Vec<Cand>| sorted(cands.into_iter().map(|c| c.path).collect());
+
+    let listed = paths(env.junk_json(&["--min-size", &at]));
+    assert_eq!(listed, expect(size));
+    assert!(listed.contains(&cache.path) && listed.len() < all.len());
+    let listed = paths(env.junk_json(&["--min-size", &above]));
+    assert_eq!(listed, expect(size + 1));
+    assert!(!listed.contains(&cache.path));
+
+    assert!(env.dry_run(&["--min-size", &at]).contains(&cache.path));
+    assert!(!env.dry_run(&["--min-size", &above]).contains(&cache.path));
+    // Units: every fixture is far below 1 KB * 1000.
+    assert!(env.dry_run(&["--min-size", "1MB"]).is_empty());
+    assert_eq!(sorted(env.dry_run(&["--min-size", "0.001kb"])), sorted(env.selected(&["low"])));
+    let (_, out) = env.run(&["clean", "--min-size", "1.5gb"], "");
+    assert!(out.starts_with("Filters: risk = low; min size = 1.5 GB; rules = any\n"), "{out}");
+    assert!(out.contains("Nothing to clean"), "{out}");
+}
+
+#[test]
+fn rule_filters_junk_and_clean_and_is_repeatable() {
+    let env = Env::new();
+    let one = env.junk_json(&["--rule", "app-caches"]);
+    assert_eq!(one.len(), 2);
+    assert!(one.iter().all(|c| c.rule_id == "app-caches"));
+    let two = env.junk_json(&["--rule", "app-caches", "--rule", "xcode-derived-data"]);
+    assert_eq!(two.len(), 3);
+    assert!(two.iter().any(|c| c.rule_id == "xcode-derived-data"));
+
+    // All three filters together, in the table and in JSON.
+    let combined = ["--rule", "app-caches", "--rule", "npm-cache", "--risk", "medium", "--min-size", "1"];
+    let json = env.junk_json(&combined);
+    assert_eq!(json.len(), 1);
+    assert_eq!(json[0].path, ".npm/_cacache");
+    let (_, out) = env.run(&[&["junk"], &combined[..]].concat(), "");
+    assert!(
+        out.starts_with("Filters: risk = medium; min size = 1 B; rules = app-caches,npm-cache\n"),
+        "{out}"
+    );
+    assert!(out.contains("~/.npm/_cacache") && !out.contains("com.example"), "{out}");
+    assert!(!out.contains("would move"), "{out}");
+    let (_, out) = env.run(&["junk", "--risk", "high"], "");
+    assert!(out.contains("No junk candidates found"), "{out}");
+
+    let caches = ["Library/Caches/com.example.a", "Library/Caches/com.example.b"].map(String::from);
+    assert_eq!(sorted(env.dry_run(&["--rule", "app-caches"])), caches);
+    // The rule is medium risk, the default risk is low: nothing, and it says which filters applied.
+    assert!(env.dry_run(&["--rule", "xcode-derived-data"]).is_empty());
+    let (_, out) = env.run(&["clean", "--rule", "xcode-derived-data"], "");
+    assert!(
+        out.starts_with("Filters: risk = low; min size = none; rules = xcode-derived-data\n"),
+        "{out}"
+    );
+    assert_eq!(
+        sorted(env.dry_run(&["--rule", "xcode-derived-data", "--rule", "app-caches", "--risk", "low,medium"])),
+        [&caches[..], &["Library/Developer/Xcode/DerivedData".to_string()]].concat()
+    );
+}
+
+#[test]
+fn unknown_rule_id_is_an_error_and_trashes_nothing() {
+    let env = Env::new();
+    let before = env.listing();
+    for args in [
+        &["clean", "--rule", "app-cache", "--execute", "--yes"][..],
+        &["clean", "--rule", "app-caches", "--rule", "nope", "--execute", "--yes"],
+        &["clean", "--rule", "nope"],
+        &["junk", "--rule", "nope"],
+        &["junk", "--json", "--rule", "nope"],
+    ] {
+        let err = env.run_with_home(&env.home(), args, "").unwrap_err();
+        assert!(err.contains("unknown rule id `"), "{err}");
+        assert!(err.contains("nothing was selected for it"), "{err}");
+        assert!(err.contains("app-caches"), "known ids are listed: {err}");
+    }
+    assert_eq!(env.listing(), before);
+    assert_eq!(env.trash_count(), 0);
+    let (_, history) = env.run(&["history"], "");
+    assert!(history.contains("No cleanup runs recorded"), "{history}");
+}
+
+#[test]
+fn clean_execute_with_filters_trashes_exactly_the_selected_set() {
+    let env = Env::new();
+    let derived = env
+        .candidates()
+        .into_iter()
+        .find(|c| c.rule_id == "xcode-derived-data")
+        .unwrap();
+    let min = derived.bytes.to_string();
+    let args = ["--risk", "low,medium", "--rule", "xcode-derived-data", "--rule", "app-caches", "--min-size", &min];
+    let expected = env.dry_run(&args);
+    assert!(expected.contains(&derived.path));
+    assert!(expected.len() < env.selected(&["low", "medium"]).len(), "{expected:?}");
+    assert!(!expected.contains(&"Library/Caches/com.example.a".to_string()), "{expected:?}");
+
+    let (ok, out) = env.run(&[&["clean"], &args[..], &["--execute", "--yes"]].concat(), "");
+    assert!(ok, "{out}");
+    assert!(out.starts_with(&format!(
+        "Filters: risk = low,medium; min size = {}; rules = xcode-derived-data,app-caches\n",
+        out.split("min size = ").nth(1).unwrap().split(';').next().unwrap()
+    )), "{out}");
+    assert!(!out.contains("Type `yes`"), "{out}");
+    assert!(out.contains(&format!("moved to the Trash, {} item(s)", expected.len())), "{out}");
+    env.assert_only_gone(&expected);
 }
