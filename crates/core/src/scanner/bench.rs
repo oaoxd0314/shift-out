@@ -1,0 +1,155 @@
+//! The scanner's fixed performance test. Every tree is generated in a tempdir under the
+//! system temp directory and removed when the test ends, also when it fails; nothing here
+//! reads a real user folder.
+//!
+//! One command runs all shapes, one after the other (release build):
+//!
+//! ```text
+//! cargo test -p shift-out-core --release -- --ignored --nocapture --test-threads=1 scanner_bench
+//! ```
+//!
+//! Each shape prints min / median / max over its runs, entries per second at the median, and
+//! the peak resident memory of the process so far. The peak is a high-water mark of the whole
+//! test process: for a figure that belongs to one shape, run that shape alone
+//! (`... scanner_bench_flat`, `scanner_bench_deep`, `scanner_bench_large`).
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// 200 directories of 1,000 empty files: 200,201 entries, two levels.
+fn generate_flat(root: &Path) -> usize {
+    for dir in 0..200 {
+        let dir_path = root.join(format!("dir-{dir:03}"));
+        fs::create_dir(&dir_path).unwrap();
+        for file in 0..1000 {
+            File::create(dir_path.join(format!("file-{file:04}"))).unwrap();
+        }
+    }
+    1 + 200 + 200 * 1000
+}
+
+const DEEP_LEVELS: u32 = 9;
+const DEEP_FILES_PER_DIR: usize = 4;
+/// Entries of one `top-*` tree: 2^10 - 1 directories, each with 4 files.
+const DEEP_ENTRIES_PER_TOP: usize = 1023 * (1 + DEEP_FILES_PER_DIR);
+
+fn generate_deep_dir(dir: &Path, levels_below: u32) {
+    fs::create_dir(dir).unwrap();
+    for file in 0..DEEP_FILES_PER_DIR {
+        let mut handle = File::create(dir.join(format!("file-{file}.dat"))).unwrap();
+        // Every second file has content, so allocated sizes are not all zero.
+        if file % 2 == 0 {
+            handle.write_all(&[7u8; 100]).unwrap();
+        }
+    }
+    if levels_below > 0 {
+        for sub in 0..2 {
+            generate_deep_dir(&dir.join(format!("sub-{sub}")), levels_below - 1);
+        }
+    }
+}
+
+/// `tops` directories under the root, each a binary tree of directories 10 levels deep with
+/// 4 small files in every directory: many small directories, files up to 11 levels below the
+/// root. Generated on several threads; the result does not depend on that.
+fn generate_deep(root: &Path, tops: usize) -> usize {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let top = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if top >= tops {
+                        break;
+                    }
+                    generate_deep_dir(&root.join(format!("top-{top:03}")), DEEP_LEVELS);
+                }
+            });
+        }
+    });
+    1 + tops * DEEP_ENTRIES_PER_TOP
+}
+
+/// Peak resident memory of this process so far, if the system reports it.
+fn peak_rss_bytes() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `getrusage` fills the struct it is given and reads nothing else; the value is
+    // only used after the call reports success.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    let max = u64::try_from(usage.ru_maxrss).ok()?;
+    // Bytes on macOS, kibibytes elsewhere.
+    Some(if cfg!(target_os = "macos") {
+        max
+    } else {
+        max * 1024
+    })
+}
+
+fn measure(shape: &str, root: &Path, entries: usize, runs: usize) {
+    let mut times: Vec<Duration> = Vec::new();
+    for _ in 0..runs {
+        let started = Instant::now();
+        let result = scan(
+            root,
+            &ScanOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        times.push(started.elapsed());
+        assert!(result.complete);
+        assert_eq!(result.tree.nodes.len(), entries);
+    }
+    times.sort();
+    let median = times[runs / 2];
+    let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let peak = peak_rss_bytes().map_or("unknown".to_string(), |bytes| {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    });
+    eprintln!(
+        "scanner_bench {shape}: {entries} entries, {runs} runs: min {:.1} ms, median {:.1} ms, \
+         max {:.1} ms; {:.0} entries/s at the median; peak RSS so far {peak}; {cores} cores",
+        times[0].as_secs_f64() * 1000.0,
+        median.as_secs_f64() * 1000.0,
+        times[runs - 1].as_secs_f64() * 1000.0,
+        entries as f64 / median.as_secs_f64(),
+    );
+}
+
+#[test]
+#[ignore = "benchmark: generates 200,201 entries in a tempdir; run in a release build"]
+fn scanner_bench_flat_200k() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entries = generate_flat(tmp.path());
+    measure("flat", tmp.path(), entries, 7);
+}
+
+#[test]
+#[ignore = "benchmark: generates 204,601 entries in a tempdir; run in a release build"]
+fn scanner_bench_deep_200k() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entries = generate_deep(tmp.path(), 40);
+    assert_eq!(entries, 204_601);
+    measure("deep", tmp.path(), entries, 7);
+}
+
+#[test]
+#[ignore = "benchmark: generates 1,002,541 entries in a tempdir; run in a release build"]
+fn scanner_bench_large_1m() {
+    let tmp = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let entries = generate_deep(tmp.path(), 196);
+    assert_eq!(entries, 1_002_541);
+    eprintln!("scanner_bench large: generated in {:?}", started.elapsed());
+    measure("large", tmp.path(), entries, 5);
+}

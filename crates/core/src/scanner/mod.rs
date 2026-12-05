@@ -11,6 +11,8 @@ use crate::model::{
 };
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);

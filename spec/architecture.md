@@ -120,6 +120,32 @@ pub fn scan(
 
 實測（2026-12-05，release build，一台機器）：掃描 `~/Library/Caches`（220 萬筆、44.6 GiB）87 秒，allocated 總和與 `du -sk` 完全相同；`junk ~/Library` 的 peak RSS 約 486 MB。
 
+### Scanner 的效能測試
+
+固定的效能測試在 `crates/core/src/scanner/bench.rs`，是一組 `#[ignore]` 的測試，名稱都以 `scanner_bench` 開頭。每一個都在系統暫存目錄下的 tempdir 產生檔案樹，測試結束（包含失敗）時刪除；不掃描任何真實的使用者資料夾。一個指令跑完全部：
+
+```sh
+cargo test -p shift-out-core --release -- --ignored --nocapture --test-threads=1 scanner_bench
+```
+
+| 形狀 | 測試 | 內容 | 項目數 | 每次執行的掃描次數 |
+|---|---|---|---|---|
+| flat | `scanner_bench_flat_200k` | 200 個目錄，各 1,000 個空檔 | 200,201 | 7 |
+| deep | `scanner_bench_deep_200k` | 40 棵 10 層的二元目錄樹，每個目錄 4 個小檔（其中 2 個有 100 bytes 內容），檔案最深在 root 底下第 11 層 | 204,601 | 7 |
+| large | `scanner_bench_large_1m` | 與 deep 相同的形狀，196 棵 | 1,002,541 | 5 |
+
+每個形狀印出最小、中位數、最大的掃描時間，以中位數換算的每秒項目數，以及 process 到目前為止的 peak RSS（`getrusage`）。Peak RSS 是整個測試 process 的最高值，要取得單一形狀的數字就單獨跑那一個測試（例如把指令最後的 `scanner_bench` 換成 `scanner_bench_deep`）。large 產生檔案樹約需 1 分鐘、佔用約 2 GB。
+
+Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器上同時有其他 process 在執行）。這是單執行緒、每個項目一次 `symlink_metadata` 的走訪。每個形狀單獨執行數次，表中的範圍是各次執行的中位數，括號內是所有掃描的最小與最大值：
+
+| 形狀 | 項目數 | 執行次數 × 掃描次數 | 中位數 | 最小–最大 | 每秒項目數 | Peak RSS |
+|---|---|---|---|---|---|---|
+| flat | 200,201 | 4 × 7 | 487–518 ms | 479–547 ms | 約 386,000–411,000 | 103–144 MiB |
+| deep | 204,601 | 3 × 7 | 2,427–2,497 ms | 2,375–2,744 ms | 約 82,000–84,000 | 54–69 MiB |
+| large | 1,002,541 | 2 × 5 | 49.6–52.8 s | 49.2–55.2 s | 約 19,000–20,000 | 148 MiB |
+
+三個形狀的每秒項目數相差 20 倍。flat 的 20 萬個項目都在 kernel 的 vnode cache 裡（這台機器的 `kern.maxvnodes` 是 263,168）；deep 的路徑較長、目錄較多；large 的項目數超過 vnode cache 的上限，每個項目的 metadata 都要重新從檔案系統讀出來，速度與上面真實資料夾的實測（每秒約 25,000 個項目）相近。
+
 ## 容量的三種定義
 
 | 名稱 | 意義 |
