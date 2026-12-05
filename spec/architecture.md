@@ -116,7 +116,8 @@ pub fn scan(
 - 預設不跨越 volume：device ID 與根目錄不同的目錄只記錄成一個節點，不往下走。`ScanOptions.cross_volumes` 設為 true 才會進去；兩個 client 都用預設值。
 - 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size（`st_blocks × 512`）包含目錄自己的 block，所以總和與 `du` 一致。
 - 走訪順序固定，與檔案系統列出目錄內容的順序、thread 完成的先後都無關：每個目錄的項目先依名稱排序（逐 byte 比較，由 reader 做）才成為節點；目錄一層一層建，同一層的目錄依 id 順序，全部建完才建下一層；builder 嚴格照這個順序取用各目錄的結果，先讀完的目錄要等排在它前面的目錄建完。所以 id 先依深度、再依路徑（逐個 component 比較）遞增，同一棵檔案樹每次掃描得到的節點 id、子節點順序與容量都相同，同一個目錄的子節點 id 連續。代價有三個：每個目錄一次排序；隊首的目錄讀得慢時，其他 reader 最多只能超前到下面的上限就要等它；逐層走訪的待讀佇列是樹最寬的一層，而不是深度。
-- Reader 超前 builder 的量有上限（backpressure）：交給 reader 而還沒建進樹裡的目錄最多 256 個；已讀完、還在等的項目達到 131,072 個時不發出下一個目錄。所以等待中的資料最多是 131,071 個項目加上當時已交出去的目錄（最多 256 個）的內容，不隨樹的大小成長。每個 reader 同一時間只開啟一個目錄，所以同時開啟的目錄數不超過 thread 數。
+- Reader 超前 builder 的量有上限（backpressure），不隨樹的大小成長：交給 reader 而還沒建進樹裡的目錄最多 256 個；已讀完還在等的項目，或排在 builder 下一個要用的目錄後面、已交出去的目錄預期的項目數，達到 131,072 個時不發出下一個目錄。預期的項目數來自目錄的 link 數（APFS 與 HFS+ 上是項目數加 2），所以在 APFS 上等待中的資料最多是 131,071 個項目加上兩個目錄的內容（builder 正在等的那個，以及跨過上限的那個）；link 數不反映項目數的檔案系統上，是 131,071 個項目加上當時已交出去的目錄（最多 256 個）的內容。Builder 正在等的那個目錄不算超前，所以一個很大的目錄不會讓其他 reader 閒著。每個 reader 同一時間只開啟一個目錄，所以同時開啟的目錄數不超過 thread 數。
+- 每個項目的成本：名稱由 reader 配置一次，直接移進節點，不複製；完整路徑只在需要的地方組出來（reader 每個目錄用一個路徑 buffer，查每個項目時把名稱接上去再拿掉；builder 的待讀佇列只存 node id，只在把目錄交給 reader、記錄錯誤、回報進度時組路徑）；進度間隔的時鐘每 256 個項目讀一次。
 - Hard link：link 數大於 1 的檔案（目錄除外）以 device ID + inode 辨認，整棵樹只算一次，算在 id 最小的那個名稱：最淺的名稱；深度相同時取路徑排序在前的。其餘名稱的容量是 0。這條規則只看檔案樹的內容，所以容量算在哪個名稱不會因為掃描而改變，總和仍與 `du` 一致。每個這樣的檔案記在 `FileTree::hard_links`：檔案系統回報的 link 數，以及掃描看到的名稱。link 數比看到的名稱多，表示還有名稱在掃描範圍之外。
 - 單一項目或目錄讀取失敗不中止掃描：錯誤記在 `errors`（路徑、是權限不足還是其他錯誤、訊息），讀不到的目錄的 `scan_status` 標成 `PermissionDenied` 或 `Error`，`complete` 變成 false。掃描途中消失的項目直接略過。
 - 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。Callback 只在呼叫 `scan` 的 thread 上被呼叫；builder 在等一個讀得慢的目錄時也照同樣的間隔回報。
@@ -137,9 +138,9 @@ cargo test -p shift-out-core --release -- --ignored --nocapture --test-threads=1
 |---|---|---|---|---|
 | flat | `scanner_bench_flat_200k` | 200 個目錄，各 1,000 個空檔 | 200,201 | 7 |
 | deep | `scanner_bench_deep_200k` | 40 棵 10 層的二元目錄樹，每個目錄 4 個小檔（其中 2 個有 100 bytes 內容），檔案最深在 root 底下第 11 層 | 204,601 | 7 |
-| large | `scanner_bench_large_1m` | 與 deep 相同的形狀，196 棵 | 1,002,541 | 5 |
+| large | `scanner_bench_large_500k` | 與 deep 相同的形狀，98 棵 | 501,271 | 3 |
 
-每個形狀印出最小、中位數、最大的掃描時間，以中位數換算的每秒項目數，以及 process 到目前為止的 peak RSS（`getrusage`）。Peak RSS 是整個測試 process 的最高值，要取得單一形狀的數字就單獨跑那一個測試（例如把指令最後的 `scanner_bench` 換成 `scanner_bench_deep`）。large 產生檔案樹約需 1 分鐘、佔用約 2 GB。
+每個形狀印出最小、中位數、最大的掃描時間，以中位數換算的每秒項目數，以及 process 到目前為止的 peak RSS（`getrusage`）。Peak RSS 是整個測試 process 的最高值，要取得單一形狀的數字就單獨跑那一個測試（例如把指令最後的 `scanner_bench` 換成 `scanner_bench_deep`）。large 的項目數約是這台機器 vnode cache 上限的兩倍；產生檔案樹約需 30 秒、佔用約 1 GB，用預設的 thread 數整個測試約 2 分鐘，大部分是建立與刪除檔案。下面各表的 large 是用 196 棵（1,002,541 個項目、每次執行 5 次掃描）量的，那個大小每次執行要 10 分鐘左右，所以測試本身用一半的大小。
 
 Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器上同時有其他 process 在執行）。這是單執行緒、每個項目一次 `symlink_metadata` 的走訪。每個形狀單獨執行數次，表中的範圍是各次執行的中位數，括號內是所有掃描的最小與最大值：
 
@@ -153,18 +154,27 @@ Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器�
 
 三個形狀的每秒項目數相差 20 倍。flat 的 20 萬個項目都在 kernel 的 vnode cache 裡（這台機器的 `kern.maxvnodes` 是 263,168）；deep 的路徑較長、目錄較多；large 的項目數超過 vnode cache 的上限，每個項目的 metadata 都要重新從檔案系統讀出來，速度與上面真實資料夾的實測（每秒約 25,000 個項目）相近。
 
-多個 reader thread（同一台機器、同一天、release build；每格是一次執行的中位數，flat 與 deep 各 7 次掃描，large 5 次；1 個 thread 是一個 reader 加上 builder）：
+多個 reader thread 與每個項目的成本（同一台機器、同一天、release build）。每格是一次執行的中位數：flat 與 deep 每次執行 7 次掃描，large（1,002,541 個項目）5 次；每格只執行一次，沒有重複，機器上同時有其他 process。1 個 thread 是一個 reader 加上 builder。「多 thread」那一列是只加入多個 reader 的版本，「最終」是再加上每個項目成本的修改與依預期項目數的 backpressure；空格表示沒有量。
 
-| 形狀 | Baseline（單執行緒） | 1 | 2 | 4 | 8 | 11 |
-|---|---|---|---|---|---|---|
-| flat（200,201） | 487–518 ms | 489 ms | 316 ms | 175 ms | 200 ms | 201 ms |
-| deep（204,601） | 2,427–2,497 ms | 2,710 ms | 1,453 ms | 886 ms | 825 ms | 845 ms |
-| large（1,002,541） | 49.6–52.8 s | 58.5 s | 31.1 s | 16.8 s | 10.3 s | 8.9 s |
+| 形狀 | 版本 | 1 | 2 | 4 | 8 | 11 | 16 |
+|---|---|---|---|---|---|---|---|
+| flat（200,201） | Baseline | 487–518 ms | | | | | |
+| | 多 thread | 489 ms | 316 ms | 175 ms | 200 ms | 201 ms | |
+| | 最終 | 456 ms | 298 ms | 171 ms | 197 ms | 197 ms | 199 ms |
+| deep（204,601） | Baseline | 2,427–2,497 ms | | | | | |
+| | 多 thread | 2,710 ms | 1,453 ms | 886 ms | 825 ms | 845 ms | |
+| | 最終 | 2,683 ms | 1,406 ms | 861 ms | 790 ms | 823 ms | 838 ms |
+| large（1,002,541） | Baseline | 49.6–52.8 s | | | | | |
+| | 多 thread | 58.5 s | 31.1 s | 16.8 s | 10.3 s | 8.9 s | |
+| | 最終 | 56.4 s | 31.1 s | 15.8 s | 10.5 s（＊） | 9.8 s | 9.3 s |
 
-- 預設的 thread 數是可用的核心數（這台機器 11），最多 16。依據是 large：項目數超過 vnode cache 的樹（home 目錄就是這種）每加一個 thread 都變快，11 個 thread 是 baseline 的 5.6 倍；16 以上沒有量過，所以設上限。
-- 項目都在 cache 裡的小樹（flat、deep）在 4 到 8 個 thread 最快，用全部核心只慢一點（flat 201 ms 對 175 ms），而這種掃描本來就不到一秒。
+（＊）這一格量的是還沒有依預期項目數 backpressure 的程式；最終版本這一格的執行被中止，沒有數字。large 的 11 與 16 個 thread 在另外兩次執行是 9.0 s 與 7.9 s，24 與 32 個 thread 各量過一次是 8.0 s 與 7.8 s：11 個以上的差距在各次執行的變動範圍內。large 的 501,271 個項目版本（現在測試用的大小）用 11 個 thread 量過一次：3 次掃描的中位數 4.9 s。
+
+- 預設的 thread 數是可用的核心數（這台機器 11），最多 16。依據是 large：項目數超過 vnode cache 的樹（home 目錄就是這種）到核心數為止每加 thread 都變快，11 個 thread 約是 baseline 的 5 到 5.6 倍；超過核心數之後的差距不穩定，所以不超過核心數，16 是沒有量過更多核心的機器時的上限。
+- 項目都在 cache 裡的小樹（flat、deep）在 4 到 8 個 thread 最快，用全部核心只慢一點（flat 197 ms 對 171 ms），而這種掃描本來就不到一秒。
 - 1 個 reader 比 baseline 慢（deep 約 10%、large 約 15%）：逐層走訪讓連續讀到的目錄彼此不相鄰，加上排序與 thread 之間的傳遞。
-- Peak RSS 隨 thread 數增加：large 在同一個 process 依序量 1、2、4、8、11 個 thread 時，最高值從 186 MiB 升到 223 MiB（baseline 148 MiB）。
+- 每個項目成本的修改對時間的影響在量測的變動範圍內（flat 1 個 thread 489 ms 對 456 ms）：時間主要花在 system call。配置次數以計數的 allocator 量過一次（1 個 reader；allocator 只用於量測，不在 repository 裡）：flat 每個項目 4.006 次降到 2.007 次，deep（8,185 個目錄、40,921 個項目）5.214 次降到 3.414 次。每個檔案項目剩下的 2 次，一次是節點裡的名稱，一次在 `std::fs::ReadDir` 內部（它自己保存一份名稱），scanner 自己的迴圈是每個檔案項目 1 次；目錄另外每個約 7 次（開啟目錄、路徑、子節點清單、結果的 `Vec`）。
+- Peak RSS 是整個 process 的最高值，各次執行之間變動很大（flat 在不同執行是 103 到 324 MiB）。large 依序量 1、2、4、8、11 個 thread 時：只加入多個 reader 的版本從 186 MiB 升到 223 MiB，最終版本從 147 MiB 升到 189 MiB（baseline 148 MiB）。
 
 ## 容量的三種定義
 
@@ -232,7 +242,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - **清理（`prune`）**：`prune(dir)` 刪除存檔目錄裡用不到的檔案並回傳刪掉的數量：記錄的根目錄已經不存在的存檔、格式版本不同的存檔、存檔中斷留下的暫存檔（`*.tmp`）。只處理檔名是 `*.scan` 或 `*.tmp`、開頭是 magic 的一般檔案；其他檔案、symlink、子目錄、header 讀不出來的檔、無法確認根目錄是否存在的存檔都不動。根目錄在沒掛上的外接磁碟時也算不存在。不能與同一個目錄的 `save` 同時執行。
 - **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`run_cleanup`、`forget_saved_scan` 或 `forget_saved_scan_after` 在真正清除時刪除；`save_scan_after_cleanup` 在清除結束後存回清除後的掃描結果，它的 `scanned_at` 是原本那次掃描的時間。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由這些函式回傳訊息（`run_cleanup` 放在 `CleanupRun.saved_scan_error`）；兩者都只顯示訊息，不影響這次的掃描結果。
 
-實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 145–159 ms、載入約 142 ms、檔案 55.9 MB（每個節點約 56 bytes）；其中 checksum 約佔存檔與載入各 60 ms。
+實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 145–159 ms、載入約 142 ms、檔案 55.9 MB（每個節點約 56 bytes）；其中 checksum 約佔存檔與載入各 60 ms。版本 3 的格式（hard link 表是空的，多 1 byte）量過一次：存檔 166 ms、載入 183 ms、檔案 55.9 MB。
 
 ## Desktop 的結構
 

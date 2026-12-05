@@ -986,6 +986,16 @@ fn scanner_reads_ahead_of_the_builder_only_within_its_bounds() {
             ahead.entries <= most.max(300),
             "limit {entries} entries, {dirs} dirs: {ahead:?}"
         );
+        // Where a directory's link count tells its size in advance (APFS), the limit holds
+        // without counting the directories handed out: what waits is below the limit plus
+        // the directory the builder needs next and the one that crossed the limit.
+        if cfg!(target_os = "macos") {
+            let most = (entries - 1) + 2 * FILES;
+            assert!(
+                ahead.entries <= most.max(300),
+                "limit {entries} entries: {ahead:?}"
+            );
+        }
     }
 }
 
@@ -1004,4 +1014,68 @@ fn scanner_default_thread_count_is_the_number_of_cores_up_to_sixteen() {
     let single = run_threads(&file, 4);
     assert!(single.complete);
     assert_eq!(single.tree.nodes.len(), 1);
+}
+
+#[test]
+fn scanner_progress_names_a_directory_of_the_tree_and_reads_the_clock_once_per_256_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    many_small_dirs(root, 40, 100);
+    fs::create_dir_all(root.join("dir-0007/a/b/c")).unwrap();
+    write(&root.join("dir-0007/a/b/c/file"), 5000);
+    let opts = ScanOptions {
+        threads: 4,
+        ..ScanOptions::default()
+    };
+    // With no interval to wait for, every look at the clock is a report.
+    let tuning = Tuning {
+        progress_interval: Duration::ZERO,
+        ..Tuning::default()
+    };
+    let mut reports = Vec::new();
+    let mut on_progress = |progress: ScanProgress| reports.push(progress);
+    let (result, _) = scan_with(
+        root,
+        &opts,
+        &AtomicBool::new(false),
+        &mut on_progress,
+        tuning,
+    );
+    assert!(result.complete);
+    let entries = result.tree.nodes.len();
+    assert_eq!(entries, 1 + 40 + 40 * 100 + 4);
+
+    for pair in reports.windows(2) {
+        assert!(pair[0].scanned_entries <= pair[1].scanned_entries);
+        assert!(pair[0].scanned_bytes <= pair[1].scanned_bytes);
+    }
+    for report in &reports {
+        let dir = result.tree.find(&report.current_dir);
+        let dir = dir.unwrap_or_else(|| panic!("{:?} is not in the tree", report.current_dir));
+        assert_eq!(result.tree.node(dir).kind, FileKind::Directory);
+    }
+    let last = reports.last().unwrap();
+    assert_eq!(last.scanned_entries, entries as u64);
+    assert_eq!(
+        last.scanned_bytes,
+        result.tree.node(result.tree.root_id).allocated_size
+    );
+    // The deepest directory is the last one built, so the closing report names it.
+    assert_eq!(last.current_dir, root.join("dir-0007/a/b/c"));
+
+    // While building: one report for the first entry and one per 256 entries after it. Then
+    // the closing one. A report made while waiting for a reader repeats the count before it
+    // (or is the root alone, before anything is built), so counting the distinct counts
+    // above 1 leaves those out.
+    let mut counts: Vec<u64> = reports.iter().map(|r| r.scanned_entries).collect();
+    counts.dedup();
+    counts.retain(|&count| count > 1);
+    let while_building = (entries - 1).div_ceil(CLOCK_INTERVAL as usize);
+    assert_eq!(
+        counts.len(),
+        while_building + 1,
+        "{counts:?} for {entries} entries"
+    );
+    assert_eq!(counts[0], 2);
+    assert_eq!(counts[1], 2 + u64::from(CLOCK_INTERVAL));
 }

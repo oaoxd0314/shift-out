@@ -166,13 +166,18 @@ fn scanner_bench_deep_200k() {
     measure("deep", tmp.path(), entries, 7);
 }
 
+/// Half a million entries: about twice what the kernel's cache of file metadata holds on the
+/// machine this was sized on (`kern.maxvnodes` 263,168), so this shape measures the scan of a
+/// tree that does not fit that cache, as a home directory does not. The tree is generated
+/// once and scanned for every thread count; with the default thread count the whole test
+/// takes about two minutes there, most of it creating and deleting the files.
 #[test]
-#[ignore = "benchmark: generates 1,002,541 entries in a tempdir; run in a release build"]
-fn scanner_bench_large_1m() {
+#[ignore = "benchmark: generates 501,271 entries in a tempdir; run in a release build"]
+fn scanner_bench_large_500k() {
     let tmp = tempfile::tempdir().unwrap();
     let started = Instant::now();
-    let entries = generate_deep(tmp.path(), 196);
-    assert_eq!(entries, 1_002_541);
+    let entries = generate_deep(tmp.path(), 98);
+    assert_eq!(entries, 501_271);
     eprintln!("scanner_bench large: generated in {:?}", started.elapsed());
-    measure("large", tmp.path(), entries, 5);
+    measure("large", tmp.path(), entries, 3);
 }
