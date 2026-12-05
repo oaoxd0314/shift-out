@@ -208,6 +208,7 @@ mod tests {
             dir.path().join("db"),
             result,
             candidates,
+            crate::rules::Rules::load(dir.path().join("rules.local.toml")),
         )
     }
 

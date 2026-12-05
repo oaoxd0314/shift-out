@@ -1,6 +1,6 @@
 //! shift-out desktop: scan, inspect junk, review and run a cleanup, show history.
 //! Rendering only lives in this file and the `*_view` modules; the logic is in
-//! `session`, `explore`, `sunburst` and `categories`.
+//! `session`, `rules`, `explore`, `sunburst` and `categories`.
 
 mod analyzer_view;
 mod categories;
@@ -9,7 +9,9 @@ mod format;
 mod history_view;
 mod junk_view;
 mod quick_select;
+mod rules;
 mod session;
+mod settings_view;
 mod sunburst;
 mod ui;
 
@@ -23,6 +25,7 @@ use gpui::{
     AnyElement, App, Application, Bounds, Context, PathPromptOptions, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size,
 };
+use shift_out_core::detector::UserRules;
 use shift_out_core::model::{NodeId, ScanProgress};
 use shift_out_core::platform::macos::MacOs;
 use shift_out_core::platform::{DiskUsage, Platform};
@@ -31,6 +34,7 @@ use shift_out_core::storage::HistoryEntry;
 
 use explore::DirView;
 use format::human;
+use rules::Rules;
 use session::{Opened, Session};
 use ui::Button;
 
@@ -39,6 +43,7 @@ enum View {
     Analyzer,
     Junk,
     History,
+    Settings,
 }
 
 struct Running {
@@ -74,6 +79,9 @@ struct ShiftOut {
     /// Junk Inspector: size filter on the candidate rows. Never changes the selection.
     junk_filter: quick_select::SizeFilter,
     history: Vec<HistoryEntry>,
+    /// The user's rules file as Settings shows it before there is a scan. A session reads
+    /// the file itself and carries its own.
+    rules: Rules,
     message: Option<String>,
 }
 
@@ -86,6 +94,7 @@ impl ShiftOut {
             cache_dir: data.join("scan-cache"),
             loading: None,
             usage: MacOs.disk_usage(&home).ok(),
+            rules: Rules::load(UserRules::default_path(&home)),
             root: home.clone(),
             home,
             view: View::Analyzer,
@@ -113,10 +122,11 @@ impl ShiftOut {
         let generation = self.generation;
         self.loading = Some(generation);
         let (home, db, cache_dir) = (self.home.clone(), self.db.clone(), self.cache_dir.clone());
+        let rules_path = self.rules.path.clone();
         let task_root = root.clone();
         let load = cx
             .background_executor()
-            .spawn(async move { session::open(home, task_root, db, cache_dir) });
+            .spawn(async move { session::open(home, task_root, db, cache_dir, rules_path) });
         cx.spawn(async move |this, cx| {
             let opened = load.await;
             this.update(cx, |this, cx| {
@@ -164,15 +174,16 @@ impl ShiftOut {
 
         // The scan, saving it for the next launch and junk detection run on the thread pool.
         let (home, db, cache_dir) = (self.home.clone(), self.db.clone(), self.cache_dir.clone());
+        let rules_path = self.rules.path.clone();
         let scan = cx.background_executor().spawn(async move {
             let mut on_progress = |p: ScanProgress| *progress.lock().unwrap() = Some(p);
             let result = scanner::scan(&root, &ScanOptions::default(), &cancel, &mut on_progress);
             let cancelled = cancel.load(Ordering::Relaxed);
-            session::scanned(home, root, db, cache_dir, result, cancelled)
+            session::scanned(home, root, db, cache_dir, rules_path, result, cancelled)
         });
         cx.spawn(async move |this, cx| {
-            let outcome = scan.await;
-            this.update(cx, |this, cx| this.finish_scan(generation, outcome, cx))
+            let session = scan.await;
+            this.update(cx, |this, cx| this.finish_scan(generation, session, cx))
                 .ok();
         })
         .detach();
@@ -208,12 +219,7 @@ impl ShiftOut {
         }
     }
 
-    fn finish_scan(
-        &mut self,
-        generation: u64,
-        outcome: Result<Session, String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_scan(&mut self, generation: u64, session: Session, cx: &mut Context<Self>) {
         if self
             .running
             .as_ref()
@@ -222,10 +228,7 @@ impl ShiftOut {
             return;
         }
         self.running = None;
-        match outcome {
-            Ok(session) => self.show_session(session),
-            Err(err) => self.message = Some(format!("Scan failed: {err}")),
-        }
+        self.show_session(session);
         cx.notify();
     }
 
@@ -349,6 +352,7 @@ impl ShiftOut {
             .child(item("nav-junk", "Junk Inspector", View::Junk, cx))
             .child(div().my_2().h(px(1.)).bg(rgb(ui::BORDER)))
             .child(item("nav-history", "History", View::History, cx))
+            .child(item("nav-settings", "Settings", View::Settings, cx))
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -501,6 +505,7 @@ impl Render for ShiftOut {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match (self.view, &self.running) {
             (View::History, _) => self.history_view(cx),
+            (View::Settings, _) => self.settings_view(cx),
             (_, Some(running)) => self.progress_panel(running),
             (_, None) if self.loading.is_some() => {
                 ui::empty_state("Loading the saved scan…").into_any_element()
