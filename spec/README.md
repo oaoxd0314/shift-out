@@ -36,11 +36,13 @@ _更新於 2026-12-05_
 
     git tag v0.1.0 && git push origin v0.1.0
 
-`.github/workflows/release.yml` 會跑測試、build CLI（arm64）並建立 GitHub Release。最新版的固定下載網址：
+`.github/workflows/release.yml` 會跑測試、build 桌面版（arm64）、組成 `Shift Out.app`、打包成 dmg 並建立 GitHub Release。Release 只有一個 dmg 與它的 sha256 檔，不另外發 CLI。最新版的固定下載網址：
 
-    https://github.com/oaoxd0314/shift-out/releases/latest/download/shift-out-aarch64-apple-darwin.tar.gz
+    https://github.com/oaoxd0314/shift-out/releases/latest/download/shift-out-aarch64-apple-darwin.dmg
 
-手動觸發這個 workflow（workflow_dispatch）只會 build 與打包，不會發佈。目前只發 CLI；Homebrew tap 與桌面版見 [roadmap.md](roadmap.md) 的「發佈」。
+手動觸發這個 workflow（workflow_dispatch）只會 build 與打包（結果在該次 run 的 artifact），不會發佈。
+
+dmg 只有 ad-hoc 簽章，沒有 Developer ID 簽章，也沒有 notarization，所以第一次開啟會被 Gatekeeper 擋下。使用者要到 System Settings > Privacy & Security 按「Open Anyway」放行一次。App 也沒有 icon。Homebrew tap、Intel 版與正式簽章見 [roadmap.md](roadmap.md) 的「發佈」。
 
 ## 已定案的決策
 

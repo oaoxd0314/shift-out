@@ -77,10 +77,10 @@
 
 ## 發佈
 
-- [x] Release workflow：push `v*` tag 後由 GitHub Actions 測試、build CLI（arm64）、建立 GitHub Release 並附上 tarball 與 sha256
-- [ ] Homebrew tap（`brew install` / `brew upgrade`），release 後自動更新 formula
+- [x] Release workflow：push `v*` tag 後由 GitHub Actions 測試、build 桌面版（arm64）、組成 `Shift Out.app`、ad-hoc 簽章、打包成 `shift-out-aarch64-apple-darwin.dmg`，建立 GitHub Release 並附上 dmg 與 sha256（唯一的 release asset，不發 CLI）
+- [ ] Developer ID 簽章與 notarization（目前只有 ad-hoc 簽章、未 notarize，第一次開啟會被 Gatekeeper 擋下，要到 System Settings > Privacy & Security 放行）
+- [ ] Homebrew tap（`brew install` / `brew upgrade`），release 後自動更新
 - [ ] Intel（`x86_64-apple-darwin`）或 universal binary
-- [ ] 桌面版的 `.app` 打包、Developer ID 簽章與 notarization
 
 ## MVP 驗收條件
 
