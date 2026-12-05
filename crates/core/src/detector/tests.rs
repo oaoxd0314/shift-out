@@ -1741,3 +1741,146 @@ fn detector_user_list_reports_default_and_effective_risk() {
             .all(|info| info.risk == info.default_risk)
     );
 }
+
+#[test]
+fn detector_absolute_target_in_a_forbidden_location_yields_nothing() {
+    let t = tree(&[
+        ("/Users/tester/Documents/Work/cache/x", 100),
+        ("/Users/tester/Desktop/y", 50),
+        ("/Users/tester/Library/Caches/app/x", 10),
+        ("/Users/other/Documents/z", 7),
+    ]);
+    let home = Path::new(HOME);
+
+    // Loading accepts all of these: home is not known yet, so only the `~` form is checked there.
+    for (target, children_of) in [
+        (r#"path = "/Users/tester/Documents""#, false),
+        (r#"path = "/Users/tester/Documents/Work/cache""#, false),
+        (r#"path = "/Users/tester/Desktop/y""#, false),
+        (r#"children_of = "/Users/tester/Documents""#, true),
+        (r#"children_of = "/Users/tester/Documents/Work""#, true),
+        (r#"children_of = "/Users/tester/Desktop""#, true),
+        (r#"path = "/Users/tester""#, false),
+        (r#"children_of = "/Users/tester""#, true),
+        (r#"children_of = "/Users/tester/Library""#, true),
+    ] {
+        let rules = parse(&rule("absolute", target, "low", "move_to_trash")).unwrap();
+        let written = match &rules.rules[0].target {
+            Match::Path(path) => path,
+            Match::ChildrenOf { dir, .. } => dir,
+        };
+        assert!(
+            is_forbidden_target(Path::new(written), children_of, home),
+            "{target}"
+        );
+        assert_eq!(paths(&run(&t, &rules)), [] as [&str; 0], "{target}");
+    }
+
+    // Any other spelling of the same location is forbidden too.
+    for path in [
+        "/users/TESTER",
+        "/users/tester/documents",
+        "/USERS/TESTER/DOCUMENTS/Work/cache",
+        "/Users/tester/dEsKtOp/y",
+        "/Users/tester/downloads",
+        "/Users/tester/PICTURES/a",
+        "/Users/tester/movies/a",
+        "/Users/tester/MUSIC",
+    ] {
+        assert!(is_forbidden_target(Path::new(path), false, home), "{path}");
+    }
+    assert!(is_forbidden_target(
+        Path::new("/users/tester/LIBRARY"),
+        true,
+        home
+    ));
+
+    // A rule that reaches into home from above yields nothing at home or in a personal folder.
+    let reaching = |target: &str| {
+        let rules = parse(&rule("reaching", target, "low", "move_to_trash")).unwrap();
+        run(&t, &rules)
+            .into_iter()
+            .map(|c| c.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        reaching(r#"children_of = "/Users""#),
+        [Path::new("/Users/other")]
+    );
+    assert_eq!(
+        reaching("children_of = \"/Users\"\nsubpath = \"Documents/Work\""),
+        [] as [&Path; 0]
+    );
+    assert_eq!(
+        reaching("children_of = \"/Users\"\nsubpath = \"Library/Caches\""),
+        [Path::new("/Users/tester/Library/Caches")]
+    );
+
+    // Absolute targets elsewhere work as they did, including what loading allows in home.
+    for (target, expected) in [
+        (
+            r#"path = "/Users/tester/Library/Caches/app""#,
+            "/Users/tester/Library/Caches/app",
+        ),
+        (
+            r#"children_of = "/Users/tester/Library/Caches""#,
+            "/Users/tester/Library/Caches/app",
+        ),
+        (r#"path = "/Users/tester/Library""#, "/Users/tester/Library"),
+        (r#"path = "~/Library""#, "/Users/tester/Library"),
+        // Someone else's home: the list follows `home` only.
+        (
+            r#"path = "/Users/other/Documents/z""#,
+            "/Users/other/Documents/z",
+        ),
+    ] {
+        let rules = parse(&rule("fine", target, "low", "move_to_trash")).unwrap();
+        assert_eq!(paths(&run(&t, &rules)), [expected], "{target}");
+    }
+}
+
+#[test]
+fn detector_forbidden_location_is_recognised_through_symlinked_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_home = dir.path().canonicalize().unwrap().join("real/home");
+    std::fs::create_dir_all(real_home.join("Documents/Work")).unwrap();
+    std::fs::create_dir_all(real_home.join("Library/Caches/app")).unwrap();
+    let link_home = dir.path().join("link");
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+    // A symlink outside home that leads into a personal folder.
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(real_home.join("Documents"), &alias).unwrap();
+    let (real, link) = (real_home.to_str().unwrap(), link_home.to_str().unwrap());
+    let alias = alias.to_str().unwrap();
+
+    // The rule spells home one way, `detect` is given the other.
+    for (written, given) in [(real, link), (link, real)] {
+        let t = tree(&[
+            (&format!("{written}/Documents/Work/x"), 100),
+            (&format!("{written}/Library/Caches/app/x"), 10),
+            (&format!("{alias}/Work/x"), 5),
+        ]);
+        let found = |target: String| {
+            let rules = parse(&rule("absolute", &target, "low", "move_to_trash")).unwrap();
+            let found = detect(&t, &rules, Path::new(given));
+            paths(&found)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for target in [
+            format!(r#"path = "{written}/Documents/Work""#),
+            format!(r#"children_of = "{written}/Documents""#),
+            format!(r#"path = "{written}""#),
+            format!(r#"children_of = "{written}/Library""#),
+            format!(r#"path = "{alias}/Work""#),
+            format!(r#"children_of = "{alias}""#),
+        ] {
+            assert_eq!(found(target.clone()), [] as [&str; 0], "{target}");
+        }
+        assert_eq!(
+            found(format!(r#"path = "{written}/Library/Caches/app""#)),
+            [format!("{written}/Library/Caches/app")]
+        );
+    }
+}
