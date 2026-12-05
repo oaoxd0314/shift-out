@@ -1,0 +1,169 @@
+[English](README.md) | [繁體中文](README.zh-TW.md)
+
+# shift-out
+
+找出並清掉佔滿 macOS System Data 的東西。shift-out 掃描你的 home 目錄，列出可以重新產生的快取、紀錄檔與開發工具資料，動手前會先告訴你每一項的理由、風險與副作用。它有 CLI（`shift-out`）與桌面版（`Shift Out.app`）兩個介面，共用同一套引擎。
+
+## 重點
+
+- 預設是 dry run，在你確認前什麼都不會變。
+- 清除是把項目移到垃圾桶，清空垃圾桶之後空間才會釋放。
+- 不碰專案資料夾（`node_modules`、`target`、build output），也不碰 `~/Documents`、`~/Desktop`、`~/Downloads`、`~/Pictures`、`~/Movies`、`~/Music`。
+- 需要用工具自己的指令清理的項目（Docker、pnpm store、模擬器）只會列出來並附上該執行的指令，不會被清除。
+- 全部在本機執行，路徑與掃描結果都不會離開你的 Mac。
+
+## 安裝
+
+需要 Apple Silicon 的 Mac。
+
+```sh
+brew install oaoxd0314/tap/shift-out          # CLI
+brew install --cask oaoxd0314/tap/shift-out   # desktop app
+```
+
+也可以下載 dmg：[直接下載](https://github.com/oaoxd0314/shift-out/releases/latest/download/shift-out-aarch64-apple-darwin.dmg)，或到[最新版本頁面](https://github.com/oaoxd0314/shift-out/releases/latest)挑選。dmg 裡的 App 同時附有 CLI，位置在 `Shift Out.app/Contents/MacOS/shift-out`。
+
+App 是 ad-hoc 簽署，沒有經過 notarization，所以 macOS 會擋下第一次開啟。先開一次，再到 System Settings > Privacy & Security（系統設定 > 隱私權與安全性）按 Open Anyway（強制打開）。用 Homebrew 安裝的 CLI 不需要這個步驟。
+
+## CLI
+
+```sh
+shift-out scan ~/Library --top 10                                      # where the space goes
+shift-out junk ~/Library --risk low,medium --min-size 500MB            # list candidates
+shift-out clean ~/Library --risk low,medium --min-size 1GB             # dry run
+shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and clean, asks for `yes`
+shift-out history                                                      # past cleanup runs
+```
+
+`scan` 與 `junk` 是唯讀的，`clean` 沒有 `--execute` 就是 dry run。路徑預設是 home 目錄，`clean` 不會動到它以外的任何東西。完整清單請看 `shift-out --help` 與 `shift-out <COMMAND> --help`，裡面也有全域旗標 `--home`、`--db`、`--rules`。
+
+| 旗標 | 適用指令 | 意思 | 預設 |
+|---|---|---|---|
+| `--top <N>` | `scan` | 列出幾個最大的項目 | 20 |
+| `--json` | `junk` | 改印 JSON | 關 |
+| `--risk <LEVELS>` | `junk`、`clean` | 逗號分隔：`low`、`medium`、`high` | `junk`：全部等級；`clean`：`low` |
+| `--min-size <SIZE>` | `junk`、`clean` | bytes，或數字加 `KB`、`MB`、`GB`、`TB`（十進位，例如 `1.5GB`） | 不限 |
+| `--rule <ID>` | `junk`、`clean` | 只要這個規則 id，可重複指定 | 全部規則 |
+| `--execute` | `clean` | 輸入 `yes` 之後把項目移到垃圾桶 | dry run |
+| `--yes` | `clean` | 搭配 `--execute`：跳過確認，給 script 用 | 關 |
+
+## 規則檔
+
+`~/Library/Application Support/shift-out/rules.local.toml` 的內容套用在內建規則之上。它可以改內建規則的風險、讓某個路徑不被列為候選項目、加入你自己的規則。
+
+```toml
+# Change the risk of a built-in rule: low | medium | high | protected
+[[override]]
+rule = "pnpm-cache"
+risk = "high"
+
+# Never list this path, or anything under it
+[[ignore]]
+path = "~/Library/Caches/JetBrains"
+
+# Your own rule
+[[rule]]
+id = "my-tool-cache"
+name = "My Tool Cache"
+category = "cache"
+enabled = true
+[rule.match]
+path = "~/.mytool/cache"
+[rule.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Cache of my own tool"
+side_effect = "Rebuilt on next run"
+[rule.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+```
+
+```sh
+shift-out rules                                       # every rule with its default and effective risk, then the ignored paths
+shift-out rules set-risk pnpm-cache high              # override the risk of one rule
+shift-out rules reset pnpm-cache                      # back to the default risk
+shift-out rules ignore ~/Library/Caches/JetBrains     # never list this path
+shift-out rules unignore ~/Library/Caches/JetBrains
+shift-out rules path                                  # print the location of the file
+```
+
+- 自訂規則（`[[rule]]`）要自己編輯檔案。`rules` 指令會重寫整個檔案，檔案裡的註解可能消失。
+- 預設風險是 `protected` 的內建規則不能被 override。自訂規則的目標不能是 `/`、home 目錄，或「重點」列出的六個使用者資料夾。
+- 檔案格式有錯時，`junk` 與 `clean` 會報錯結束，App 會停用候選項目與清除，修好檔案才恢復。
+
+## 桌面版
+
+Sidebar 有四個畫面：Disk Analyzer、Junk Inspector、History、Settings。
+
+1. 按 Scan Home，或按 Choose Folder… 選別的資料夾。掃描只讀取，不改任何東西。結果會存下來，下次啟動直接載入；要更新就按 Rescan。
+2. Disk Analyzer 顯示各類別的用量、旭日圖與目前資料夾的內容。點圖上的區塊或資料夾往下看。這個畫面不能刪任何東西。
+3. Junk Inspector 列出候選項目的 SIZE、RISK、RULE、PATH。點一列可以看到 Why 與 Side effect。勾選想清的項目，或用 Select chip（Low、Medium）與 Size chip（All、≥ 1 GB、≥ 100 MB）。Never clean this 會把該路徑加進 ignore 清單。
+4. 按 Review Cleanup 看勾選項目的 dry run，再按 Move N items to Trash 確認。整個 App 只有這個按鈕會移動東西。
+5. History 列出過去的紀錄。Settings 編輯規則檔：把規則設成 Default、Low、Medium、High 或 Protected，用 Remove 移除 ignore 的路徑，手動改過檔案之後按 Reload。
+
+## 安全
+
+- 每個項目在移動前都會再檢查一次：還存在、是同一個檔案、仍在掃描的資料夾內、不是 symlink。任何一項不符就跳過並回報。
+- 寫死的 denylist 不能被任何規則覆蓋：`/`、`/Users`、`/System`、`/usr`、`/bin`、`/sbin`、`/Applications`、home 目錄本身、`~/Library` 本身，以及「重點」列出的六個使用者資料夾。
+- 規則是宣告式的。規則檔不能執行指令，shift-out 也不會要求 root。
+- `clean` 不會選到 protected 的項目、無法重新產生的項目，以及清除方式不是移到垃圾桶的項目。
+
+## 架構
+
+```mermaid
+flowchart TD
+    subgraph Presentation
+        Desktop["GPUI Desktop"]
+        CLI["Rust CLI"]
+    end
+
+    App["Application Layer<br/>Session · State · Workflow Orchestration"]
+
+    subgraph Core["Core Engine"]
+        Scanner["File System Scanner<br/>Traversal · Metadata · Aggregation"]
+        Index["Shared File System Index<br/>Arena-based File Tree"]
+        Analyzer["Disk Analyzer<br/>Space Accounting"]
+        Detector["Junk Detector<br/>Rule Engine"]
+        Cleaner["Cleanup Engine<br/>Plan · Validate · Execute · Verify"]
+
+        Scanner --> Index
+        Index --> Analyzer
+        Index --> Detector
+        Analyzer --> Cleaner
+        Detector --> Cleaner
+    end
+
+    Platform["Platform Layer<br/>POSIX / macOS FFI"]
+    Persistence["Persistence<br/>SQLite / TOML"]
+    OS["macOS / APFS<br/>File System · Disk I/O · Permissions"]
+
+    Desktop <--> App
+    CLI <--> App
+    App <--> Core
+    Core <--> Platform
+    Core <--> Persistence
+    Platform <--> OS
+```
+
+設計與決策都在 [`spec/`](spec/README.md)，以繁體中文撰寫。
+
+## Roadmap
+
+大方向寫在 [`spec/roadmap.md`](spec/roadmap.md)。實作項目在 [GitHub issues](https://github.com/oaoxd0314/shift-out/issues) 追蹤，問題回報與功能建議也請開在那裡。
+
+## 開發
+
+```sh
+cargo run --release -p shift-out-cli -- --help
+cargo run --release -p shift-out-desktop
+cargo test -p shift-out-core -- cleaner storage detector scanner model   # keep the filter: the `platform` tests move files into the real Trash
+cargo test -p shift-out-cli
+cargo test -p shift-out-desktop
+```
+
+發版時先改 `Cargo.toml` 的 `version`，執行 `cargo update --workspace`，commit，再執行 `git tag vX.Y.Z && git push origin vX.Y.Z`。CI 會發佈 GitHub Release 並更新 Homebrew tap。
+
+## 授權
+
+[MIT](LICENSE)。作者 Chris Wang。
