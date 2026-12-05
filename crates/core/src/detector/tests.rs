@@ -154,7 +154,11 @@ fn fake_machine() -> FileTree {
             "/Users/tester/Library/Caches/pypoetry/virtualenvs/proj-py3.12/bin/python",
             62,
         ),
-        ("/Users/tester/Library/Caches/pypoetry/cache/a", 5),
+        (
+            "/Users/tester/Library/Caches/pypoetry/cache/repositories/a",
+            5,
+        ),
+        ("/Users/tester/Library/Caches/pypoetry/artifacts/a", 6),
         ("/Users/tester/Library/Caches/Homebrew/downloads/a", 63),
         ("/Users/tester/Library/Caches/go-build/00/a", 64),
         ("/Users/tester/Library/Caches/Yarn/v6/a", 65),
@@ -168,6 +172,19 @@ fn fake_machine() -> FileTree {
         ("/Users/tester/.ollama/models/blobs/sha256-a", 72),
         ("/Users/tester/.android/avd/Pixel.avd/userdata.img", 73),
         ("/Users/tester/.android/cache/a", 74),
+        ("/Users/tester/.npm/_npx/abc/node_modules/a", 85),
+        ("/Users/tester/.npm/_logs/a.log", 9000),
+        ("/Users/tester/.cache/uv/archive-v0/a", 86),
+        ("/Users/tester/.cache/puppeteer/chrome/a", 87),
+        ("/Users/tester/.cache/some-tool/browser-profile/a", 9000),
+        ("/Users/tester/.lmstudio/models/publisher/model/a.gguf", 88),
+        ("/Users/tester/.lmstudio/conversations/a.json", 9000),
+        ("/Users/tester/.lmstudio/extensions/backends/a", 9000),
+        ("/Users/tester/.local/bin/tool", 9000),
+        ("/Users/tester/.local/share/uv/python/a", 9000),
+        ("/Users/tester/.local/state/tool/history", 9000),
+        ("/Users/tester/.config/tool/config.toml", 9000),
+        ("/Users/tester/.ssh/id_ed25519", 9000),
         (
             "/Users/tester/Library/Developer/CoreSimulator/Caches/dyld/a",
             75,
@@ -357,6 +374,31 @@ fn detector_never_targets_project_or_user_folders() {
         for forbidden in ["code", "Documents", "Desktop", "Downloads"] {
             assert_ne!(top, forbidden, "{}", candidate.path.display());
         }
+        // Dot-directories that mix caches with data, tools or credentials are never
+        // candidates themselves, and nothing in the ones without a cache is.
+        for mixed in [
+            ".cache",
+            ".local",
+            ".config",
+            ".ssh",
+            ".gnupg",
+            ".npm",
+            ".lmstudio",
+        ] {
+            assert_ne!(rel, Path::new(mixed), "{}", candidate.path.display());
+        }
+        for untouched in [".local/bin", ".local/state", ".config", ".ssh", ".gnupg"] {
+            assert!(!rel.starts_with(untouched), "{}", candidate.path.display());
+        }
+    }
+    for id in [
+        "poetry-cache",
+        "npm-npx-cache",
+        "uv-cache",
+        "puppeteer-browsers",
+        "lmstudio-models",
+    ] {
+        assert!(found.iter().any(|c| c.rule_id == id), "{id} did not fire");
     }
     println!("candidate paths: {:#?}", paths(&found));
 }
@@ -405,12 +447,17 @@ fn detector_builtin_nested_candidates_resolve_sensibly() {
         "core-simulator-caches"
     );
 
-    // Poetry environments (High, inspect only) displace the generic cache-folder candidate.
+    // Poetry: the folder itself is never a candidate; its cache folders and its
+    // environments (High, inspect only) are listed separately.
     let poetry = "/Users/tester/Library/Caches/pypoetry";
     assert!(at(poetry).is_none());
     assert_eq!(
         at(&format!("{poetry}/virtualenvs")).unwrap().risk,
         RiskLevel::High
+    );
+    assert_eq!(
+        at(&format!("{poetry}/cache")).unwrap().rule_id,
+        "poetry-cache"
     );
 
     // Specific Low rules name their folder; the generic rule excludes them.
@@ -679,6 +726,38 @@ fn detector_rejects_forbidden_targets_at_load() {
         r#"path = "~/Movies""#,
         r#"path = "~/Music/Music""#,
         r#"path = "~/Library/../Documents""#,
+    ] {
+        let result = parse(&rule("bad-rule", target, "low", "move_to_trash"));
+        assert!(
+            matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
+            "{target} was not rejected: {result:?}"
+        );
+    }
+    // macOS volumes are case-insensitive by default: every other spelling is rejected too.
+    for dir in FORBIDDEN_HOME_DIRS {
+        let lower = dir.to_lowercase();
+        let upper = dir.to_uppercase();
+        let mixed = format!("{}{}", &lower[..1], &upper[1..]);
+        for name in [lower, upper, mixed] {
+            for target in [
+                format!(r#"path = "~/{name}""#),
+                format!(r#"path = "~/{name}/x/cache""#),
+                format!(r#"children_of = "~/{name}""#),
+                format!(r#"children_of = "~/{name}/x""#),
+            ] {
+                let result = parse(&rule("bad-rule", &target, "low", "move_to_trash"));
+                assert!(
+                    matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
+                    "{target} was not rejected: {result:?}"
+                );
+                let user = load_user(&user_rule("bad-rule", &target, "low", "move_to_trash"));
+                assert!(user.is_err(), "{target} was accepted in the user file");
+            }
+        }
+    }
+    for target in [
+        r#"children_of = "~/library""#,
+        r#"children_of = "~/LIBRARY/""#,
     ] {
         let result = parse(&rule("bad-rule", target, "low", "move_to_trash"));
         assert!(
@@ -1270,6 +1349,236 @@ fn detector_user_ignore_drops_exact_descendant_and_ancestor_but_not_siblings() {
             ],
             "ignoring {ignored}"
         );
+    }
+}
+
+/// Candidates left after adding `ignored` to the built-in rules, with `home` as home.
+fn detect_ignoring(t: &FileTree, home: &Path, ignored: &str) -> Vec<String> {
+    let mut user = UserRules::default();
+    user.add_ignore(ignored).unwrap();
+    let (set, warnings) = RuleSet::builtin().unwrap().with_user(&user).unwrap();
+    assert!(warnings.is_empty());
+    let found = detect(t, &set, home);
+    paths(&found).into_iter().map(str::to_string).collect()
+}
+
+#[test]
+fn detector_user_ignore_matches_regardless_of_letter_case() {
+    // None of these paths exist on disk: this is the comparison of the written spelling.
+    let t = tree(&[
+        ("/Users/tester/Library/Caches/JetBrains/IntelliJ/index", 100),
+        ("/Users/tester/Library/Caches/JetBrainsToolbox/x", 40),
+        ("/Users/tester/Library/Caches/Ünïcode/x", 30),
+        ("/Users/tester/.cargo/registry/cache/a.crate", 10),
+    ]);
+    let ignoring = |ignored: &str| detect_ignoring(&t, Path::new(HOME), ignored);
+    let jetbrains = "/Users/tester/Library/Caches/JetBrains";
+    let toolbox = "/Users/tester/Library/Caches/JetBrainsToolbox";
+    let unicode = "/Users/tester/Library/Caches/Ünïcode";
+    let registry = "/Users/tester/.cargo/registry";
+
+    // Exact path in another case; the sibling sharing the prefix stays.
+    for ignored in [
+        "~/library/caches/jetbrains",
+        "~/LIBRARY/CACHES/JETBRAINS/",
+        "/users/TESTER/Library/Caches/jetBrains",
+    ] {
+        assert_eq!(ignoring(ignored), [toolbox, unicode, registry], "{ignored}");
+    }
+    // Non-ASCII letters fold too.
+    assert_eq!(
+        ignoring("~/Library/Caches/üNÏCODE"),
+        [jetbrains, toolbox, registry]
+    );
+    // A candidate inside the ignored path.
+    assert_eq!(ignoring("~/LIBRARY/caches"), [registry]);
+    // A candidate that is an ancestor of the ignored path.
+    for ignored in [
+        "~/.Cargo/Registry/Cache/A.crate",
+        "~/.CARGO/registry/src/not-scanned",
+    ] {
+        assert_eq!(
+            ignoring(ignored),
+            [jetbrains, toolbox, unicode],
+            "{ignored}"
+        );
+    }
+    // A different name is still a different path.
+    assert_eq!(
+        ignoring("~/Library/Caches/JetBrain"),
+        [jetbrains, toolbox, unicode, registry]
+    );
+}
+
+#[test]
+fn detector_user_ignore_matches_through_symlinked_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_home = dir.path().join("real/home");
+    std::fs::create_dir_all(real_home.join("Library/Caches/Example/data")).unwrap();
+    std::fs::create_dir_all(real_home.join("Library/Caches/Other")).unwrap();
+    std::fs::create_dir_all(real_home.join(".cargo/registry/cache")).unwrap();
+    let link_home = dir.path().join("link");
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+    let (real, link) = (real_home.to_str().unwrap(), link_home.to_str().unwrap());
+
+    for (scanned, written) in [(link, real), (real, link)] {
+        // The scan saw one spelling of home, the ignore entry is written with the other.
+        let t = tree(&[
+            (&format!("{scanned}/Library/Caches/Example/data"), 100),
+            (&format!("{scanned}/Library/Caches/Other"), 50),
+            (&format!("{scanned}/.cargo/registry/cache"), 10),
+        ]);
+        let ignoring = |ignored: &str| detect_ignoring(&t, Path::new(scanned), ignored);
+        let example = format!("{scanned}/Library/Caches/Example");
+        let other = format!("{scanned}/Library/Caches/Other");
+        let registry = format!("{scanned}/.cargo/registry");
+        assert_eq!(
+            ignoring("/nowhere/else"),
+            [example.as_str(), other.as_str(), registry.as_str()]
+        );
+
+        // Exact path, and the same in another letter case.
+        assert_eq!(
+            ignoring(&format!("{written}/Library/Caches/Example")),
+            [other.as_str(), registry.as_str()]
+        );
+        assert_eq!(
+            ignoring(&format!("{written}/LIBRARY/caches/EXAMPLE")),
+            [other.as_str(), registry.as_str()]
+        );
+        // Candidates inside the ignored path.
+        assert_eq!(
+            ignoring(&format!("{written}/Library/Caches")),
+            [registry.as_str()]
+        );
+        // A candidate that is an ancestor of the ignored path, which exists on disk...
+        assert_eq!(
+            ignoring(&format!("{written}/.cargo/registry/cache")),
+            [example.as_str(), other.as_str()]
+        );
+        // ...and of one that does not: the part that exists is still resolved.
+        assert_eq!(
+            ignoring(&format!("{written}/.cargo/registry/src/missing")),
+            [example.as_str(), other.as_str()]
+        );
+    }
+}
+
+#[test]
+fn detector_user_ignore_of_missing_path_falls_back_to_written_spelling() {
+    // Nothing here exists on disk, so nothing can be resolved.
+    let t = tree(&[
+        ("/no-such-root/home/Library/Caches/Example/data", 100),
+        ("/no-such-root/home/Library/Caches/Other/x", 50),
+    ]);
+    let ignoring = |ignored: &str| detect_ignoring(&t, Path::new("/no-such-root/home"), ignored);
+    let other = ["/no-such-root/home/Library/Caches/Other"];
+    assert_eq!(ignoring("~/Library/Caches/Example"), other);
+    assert_eq!(
+        ignoring("/no-such-root/home/Library/Caches/Example/data/deeper"),
+        other
+    );
+    assert_eq!(ignoring("/elsewhere/Library/Caches/Example").len(), 2);
+}
+
+#[test]
+fn detector_poetry_cache_and_virtualenvs_are_separate_candidates() {
+    let poetry = "/Users/tester/Library/Caches/pypoetry";
+    let t = tree(&[
+        (
+            &format!("{poetry}/artifacts/ab/cd/pkg-1.0-py3-none-any.whl"),
+            300,
+        ),
+        (&format!("{poetry}/cache/repositories/PyPI/_http/a"), 200),
+        (
+            &format!("{poetry}/virtualenvs/proj-AbCd-py3.12/bin/python"),
+            900,
+        ),
+    ]);
+    let found = run(&t, &RuleSet::builtin().unwrap());
+    assert_eq!(
+        paths(&found),
+        [
+            format!("{poetry}/virtualenvs"),
+            format!("{poetry}/artifacts"),
+            format!("{poetry}/cache"),
+        ]
+    );
+    let envs = &found[0];
+    assert_eq!(envs.rule_id, "poetry-virtualenvs");
+    assert_eq!(envs.risk, RiskLevel::High);
+    assert_eq!(envs.cleanup_strategy, CleanupStrategy::InspectOnly);
+    for cache in &found[1..] {
+        assert_eq!(cache.rule_id, "poetry-cache");
+        assert_eq!(cache.risk, RiskLevel::Low);
+        assert_eq!(cache.regenerability, Regenerability::Regenerable);
+        assert_eq!(cache.cleanup_strategy, CleanupStrategy::MoveToTrash);
+        // Nothing that can be trashed contains the environments.
+        assert!(!envs.path.starts_with(&cache.path));
+        assert!(!cache.path.to_str().unwrap().contains("virtualenvs"));
+    }
+
+    // Without environments the cache folders are still listed one by one, never `pypoetry`.
+    let t = tree(&[(&format!("{poetry}/cache/repositories/a"), 200)]);
+    let found = run(&t, &RuleSet::builtin().unwrap());
+    assert_eq!(paths(&found), [format!("{poetry}/cache")]);
+}
+
+#[test]
+fn detector_home_dot_directory_rules_match_only_their_target() {
+    // (rule id, target, risk, strategy, entries beside the target that must stay untouched)
+    let cases: [(&str, &str, RiskLevel, CleanupStrategy, &[&str]); 4] = [
+        (
+            "npm-npx-cache",
+            ".npm/_npx",
+            RiskLevel::Medium,
+            CleanupStrategy::MoveToTrash,
+            &[".npm/_logs/a.log", ".npm/_prebuilds/a", ".npmrc"],
+        ),
+        (
+            "uv-cache",
+            ".cache/uv",
+            RiskLevel::Medium,
+            CleanupStrategy::MoveToTrash,
+            &[
+                ".cache/uvx-other/a",
+                ".cache/some-tool/browser-profile/Cookies",
+                ".local/share/uv/python/cpython/bin/python",
+                ".local/share/uv/tools/tool/bin/tool",
+                ".local/bin/uv",
+            ],
+        ),
+        (
+            "puppeteer-browsers",
+            ".cache/puppeteer",
+            RiskLevel::Medium,
+            CleanupStrategy::MoveToTrash,
+            &[".cache/puppeteer-profile/a", ".cache/gh/a"],
+        ),
+        (
+            "lmstudio-models",
+            ".lmstudio/models",
+            RiskLevel::High,
+            CleanupStrategy::InspectOnly,
+            &[
+                ".lmstudio/conversations/a.json",
+                ".lmstudio/extensions/backends/a",
+                ".lmstudio/credentials/a",
+                ".lmstudio/bin/lms",
+            ],
+        ),
+    ];
+    let builtin = RuleSet::builtin().unwrap();
+    for (id, target, risk, strategy, beside) in cases {
+        let mut entries = vec![(format!("{HOME}/{target}/a/b"), 500)];
+        entries.extend(beside.iter().map(|path| (format!("{HOME}/{path}"), 9000)));
+        let entries: Vec<(&str, u64)> = entries.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        let found = run(&tree(&entries), &builtin);
+        assert_eq!(paths(&found), [format!("{HOME}/{target}")], "{id}");
+        assert_eq!(found[0].rule_id, id);
+        assert_eq!(found[0].risk, risk, "{id}");
+        assert_eq!(found[0].cleanup_strategy, strategy, "{id}");
+        assert_eq!(found[0].estimated_reclaimable_bytes, Some(500), "{id}");
     }
 }
 
