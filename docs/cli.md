@@ -187,7 +187,7 @@ Real run (with `--execute`):
 - With `--trash`, the items are moved to the Trash. No space is freed until you empty the Trash. `--trash` also applies to a dry run, which then reports what would be moved.
 - Each item is checked again right before it is removed. An item that is gone, that was replaced since the scan, or that resolves to a location outside `PATH` is skipped, and the result says why.
 - The output ends with the outcome of each item and a summary: selected, removed, skipped, failed, not executed, then the space freed (with `--trash`, a reminder that no space is freed yet) and the observed change in available space.
-- The run is recorded in the history database, and the saved scan of `PATH` is removed.
+- The run is recorded in the history database. The saved scan of `PATH` is replaced by one without the removed items; when an item failed, it is removed instead.
 
 Before the scan, `clean` prints the filters in effect, a line about your rules file when it holds anything, and a warning when `high` is among the risk levels.
 
@@ -390,7 +390,7 @@ Every scan that `scan`, `junk` and `clean` finish is saved in the scan cache dir
 
 `--saved-scan` uses the scan saved for exactly the directory being scanned, instead of reading the disk again. The output then starts with a line that says when that scan was taken. When there is no usable saved scan for the directory, the directory is scanned as usual. A saved scan has no age limit: it describes the disk as it was when the scan was taken, so run without `--saved-scan` to see the current state.
 
-A real cleanup (`clean --execute`) removes the saved scan of the directory it cleaned, so the next command scans again. With `--saved-scan --execute`, each item is still checked against the disk right before it is removed.
+A real cleanup (`clean --execute`) replaces the saved scan of the directory it cleaned with one that leaves out the removed items, without reading the disk again. When an item failed, the saved scan is removed, so the next command scans again. With `--saved-scan --execute`, each item is still checked against the disk right before it is removed.
 
 When `scan`, `junk` or `clean` starts, saved scans whose directory is gone are deleted from the scan cache directory.
 
