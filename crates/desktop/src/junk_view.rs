@@ -7,11 +7,12 @@ use shift_out_core::model::{CleanupReport, ItemOutcome};
 use shift_out_core::platform::Platform;
 use shift_out_core::platform::macos::MacOs;
 
-use crate::ShiftOut;
 use crate::format::{human, outcome_parts, regenerability_text, risk_label, strategy_text, tilde};
 use crate::quick_select::{self, ChipState, Item, SIZE_FILTERS};
 use crate::session::{self, Session, Stage};
+use crate::settings_view::rules_error_panel;
 use crate::ui::{self, Button};
+use crate::{ShiftOut, View};
 
 const ROW_HEIGHT: f32 = 30.0;
 const OUTCOME_ROW_HEIGHT: f32 = 46.0;
@@ -58,6 +59,18 @@ impl ShiftOut {
         cx.notify();
     }
 
+    /// "Never clean this": the candidate's path goes on the ignore list of the rules file.
+    fn never_clean(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session {
+            let saved = session.never_clean(index);
+            if saved.is_ok() {
+                self.focused = None;
+            }
+            self.message = saved.err();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn junk_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = &self.session else {
             return ui::empty_state(
@@ -73,6 +86,27 @@ impl ShiftOut {
             )
             .into_any_element();
         };
+        // Fail closed: with a broken rules file there are no candidates and nothing to review.
+        if let Some(error) = &session.rules.error {
+            return div()
+                .size_full()
+                .px_6()
+                .pb_4()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_3()
+                .child(rules_error_panel(error))
+                .child(
+                    ui::button("junk-settings", "Open Settings", Button::Secondary, true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.view = View::Settings;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element();
+        }
         let body = match &session.stage {
             Stage::List => self.candidate_list(session, cx),
             Stage::Review { report, .. } => self.review_screen(report, cx),
@@ -88,7 +122,8 @@ impl ShiftOut {
             .flex()
             .flex_col()
             .gap_2()
-            .child(body)
+            .children(session.rules.warnings.iter().cloned().map(ui::notice))
+            .child(div().flex_1().min_h(px(0.)).child(body))
             .into_any_element()
     }
 
@@ -161,7 +196,7 @@ impl ShiftOut {
                         .h_full(),
                     ),
             )
-            .child(self.detail_panel(session))
+            .child(self.detail_panel(session, cx))
             .child(
                 div()
                     .flex_none()
@@ -412,7 +447,7 @@ impl ShiftOut {
             .collect()
     }
 
-    fn detail_panel(&self, session: &Session) -> impl IntoElement {
+    fn detail_panel(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("junk-detail")
             .flex_none()
@@ -424,13 +459,18 @@ impl ShiftOut {
             .flex_col()
             .gap_1()
             .overflow_y_scroll();
-        let Some(candidate) = self.focused.and_then(|ix| session.candidates.get(ix)) else {
+        let focused = self
+            .focused
+            .and_then(|ix| session.candidates.get(ix).map(|candidate| (ix, candidate)));
+        let Some((index, candidate)) = focused else {
             return panel.child(
                 div()
                     .text_color(rgb(ui::MUTED))
                     .child("Select a row to see why it is listed and what cleaning it would do."),
             );
         };
+        // After a cleanup the list is out of date and is not detected again until the rescan.
+        let can_ignore = !session.is_stale();
         panel
             .child(div().child(tilde(&candidate.path, &session.home)))
             .children(
@@ -451,6 +491,24 @@ impl ShiftOut {
             .children(
                 session::blocked(candidate)
                     .map(|reason| detail_line("Not selectable", reason.to_string())),
+            )
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        ui::button("never-clean", "Never clean this", Button::Secondary, can_ignore)
+                            .when(can_ignore, |b| {
+                                b.on_click(
+                                    cx.listener(move |this, _, _, cx| this.never_clean(index, cx)),
+                                )
+                            }),
+                    )
+                    .child(div().text_color(rgb(ui::MUTED)).child(
+                        "Adds this path to the ignore list of the rules file. Remove it again in Settings.",
+                    )),
             )
     }
 

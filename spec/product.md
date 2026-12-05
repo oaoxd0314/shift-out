@@ -66,14 +66,21 @@ CLI（binary 名稱 `shift-out`）的指令：
 
 目前做出來的：
 
-- Sidebar 只有三項：Disk Analyzer、Junk Inspector、History。Duplicates、Developer、Applications、Settings 都還沒做。
+- Sidebar 有四項：Disk Analyzer、Junk Inspector，分隔線下方是 History、Settings。Duplicates、Developer、Applications 都還沒做。
 - Disk Analyzer：旭日圖、breadcrumb、目前目錄的子項目清單。只能看，不能刪。
 - Disk Analyzer 上方有一條類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段，接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），剩下是可用空間。下面的圖例列出顏色、類別名稱與大小；點圖例會在右側列出該類別最大的資料夾（最多 10 個），點資料夾會把旭日圖切到那裡，再點一次圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
   - 只算掃描範圍內的東西，而且 home 底下的 dot 目錄（`.npm`、`.cargo`、`.cache`…）算在 Developer；macOS 把它們算在 Documents。所以數字不會與 macOS 設定完全一致。
 - Junk Inspector 的流程：候選清單 → Review Cleanup（dry run）→ 明確確認 → 結果 → 重新掃描。真正的清除只能從確認按鈕觸發；清除後這次掃描視為過期，必須重新掃描才能再清。
   - 候選清單上方有快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium），顯示等級、可勾選的項目數與總大小，以及目前狀態（方框圖示加上文字 none / some / all selected）。點一下勾選該等級所有可勾選項目；已經全選時再點則全部取消。旁邊的 Clear 清空所有勾選。chip 只會動到原本就能勾選的項目。
   - 大小篩選 chip：All、≥ 1 GB、≥ 100 MB（十進位單位）。只決定清單顯示哪些列，不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filter」。
+  - 候選項目的詳細面板有「Never clean this」：把該項目的路徑加進使用者規則檔的 ignore 清單（home 底下的路徑存成 `~/...`，其他存絕對路徑），存檔後立刻重新辨識。
 - History：清除紀錄，dry run 也列出。
+- Settings：編輯使用者規則檔（`rules.local.toml`，見 [junk-detection.md](junk-detection.md)）。沒有文字輸入欄位。
+  - 顯示檔案路徑、「Reveal in Finder」（檔案還不存在時先建立一個空檔）與「Reload」（重新讀檔，給手動編輯之後用）。自訂 `[[rule]]` 只能手動編輯檔案。
+  - 規則清單：名稱、id、原本風險、有效風險，以及每條規則的風險選項 Default / Low / Medium / High / Protected（Default 是移除 override）。原本風險是 Protected 的規則沒有選項。使用者自訂的規則標示 user-defined。
+  - Ignore 清單，每一項有 Remove。
+  - 每次修改都先存檔，再用記憶體裡的檔案樹重新辨識（不重掃），並清空所有勾選、退出進行中的 Review。存檔失敗就顯示錯誤，狀態不變。
+- 桌面版每次辨識前（掃描完成、載入存檔、Settings 的修改與 Reload）都重新套用使用者規則檔。檔案壞掉或 `with_user` 回傳錯誤時 fail closed：Junk Inspector 與 Settings 顯示錯誤，沒有候選項目，Review 與清除都會被拒絕，也不能從 Settings 修改（避免蓋掉手寫的內容），修好檔案按 Reload 才恢復。警告（例如 override 指到不存在的 rule id）只顯示，不擋。
 - 掃描結果會存在本機（scan cache），下次啟動不用重掃：
   - 掃描完成（不含被取消的）就存檔，每個掃描根目錄一份，重掃會覆蓋。
   - 啟動時如果預設根目錄（home）有存檔就直接顯示，不掃描；沒有存檔時維持原本行為，等使用者按 Scan。用「Choose Folder…」選的資料夾有存檔也直接顯示，沒有才掃。

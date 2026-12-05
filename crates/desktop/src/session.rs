@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use shift_out_core::cleaner;
-use shift_out_core::detector::{self, RuleSet};
 use shift_out_core::model::{
     CleanupPlan, CleanupReport, CleanupStrategy, FileTree, ItemOutcome, JunkCandidate,
     Regenerability, RiskLevel,
@@ -14,6 +13,8 @@ use shift_out_core::platform::{DiskUsage, Platform};
 use shift_out_core::scanner::ScanResult;
 use shift_out_core::storage::History;
 use shift_out_core::storage::scan_cache::{self, CachedScan};
+
+use crate::rules::{self, Edit, Rules};
 
 pub const RISKS: [RiskLevel; 4] = [
     RiskLevel::Low,
@@ -61,6 +62,9 @@ pub struct Session {
     cache_dir: Option<PathBuf>,
     /// Set when the saved scan could not be written or deleted.
     pub cache_error: Option<String>,
+    /// The rules `candidates` were detected with. While they are blocked there are no
+    /// candidates and no cleanup.
+    pub rules: Rules,
 }
 
 /// What `open` found for a root that nobody explicitly asked to rescan.
@@ -71,9 +75,16 @@ pub enum Opened {
     NeedsScan,
 }
 
-/// Looks for a saved scan of `root`. Junk candidates are detected again from the saved tree,
-/// never stored. Reads a large file: call it off the main thread.
-pub fn open(home: PathBuf, root: PathBuf, db: PathBuf, cache_dir: PathBuf) -> Opened {
+/// Looks for a saved scan of `root`. Junk candidates are detected again from the saved tree
+/// with the rules file as it is now, never stored. Reads a large file: call it off the main
+/// thread.
+pub fn open(
+    home: PathBuf,
+    root: PathBuf,
+    db: PathBuf,
+    cache_dir: PathBuf,
+    rules_path: PathBuf,
+) -> Opened {
     let Ok(Some(cached)) = scan_cache::load(&cache_dir, &root) else {
         return Opened::NeedsScan;
     };
@@ -82,15 +93,11 @@ pub fn open(home: PathBuf, root: PathBuf, db: PathBuf, cache_dir: PathBuf) -> Op
         errors: cached.errors,
         complete: cached.complete,
     };
-    match Session::new(home, root, db, result) {
-        Ok(mut session) => {
-            session.scanned_at = cached.scanned_at;
-            session.from_cache = true;
-            session.cache_dir = Some(cache_dir);
-            Opened::Cached(Box::new(session))
-        }
-        Err(_) => Opened::NeedsScan,
-    }
+    let mut session = Session::new(home, root, db, result, rules_path);
+    session.scanned_at = cached.scanned_at;
+    session.from_cache = true;
+    session.cache_dir = Some(cache_dir);
+    Opened::Cached(Box::new(session))
 }
 
 /// The end of a scan, still off the main thread: saves it, replacing the saved scan of the
@@ -100,9 +107,10 @@ pub fn scanned(
     root: PathBuf,
     db: PathBuf,
     cache_dir: PathBuf,
+    rules_path: PathBuf,
     result: ScanResult,
     cancelled: bool,
-) -> Result<Session, String> {
+) -> Session {
     let cached = CachedScan {
         tree: result.tree,
         errors: result.errors,
@@ -120,11 +128,11 @@ pub fn scanned(
         errors: cached.errors,
         complete: cached.complete,
     };
-    let mut session = Session::new(home, root, db, result)?;
+    let mut session = Session::new(home, root, db, result, rules_path);
     session.scanned_at = cached.scanned_at;
     session.cache_dir = Some(cache_dir);
     session.cache_error = cache_error;
-    Ok(session)
+    session
 }
 
 pub fn bytes_of(candidate: &JunkCandidate) -> u64 {
@@ -158,16 +166,18 @@ fn checked_by_default(candidate: &JunkCandidate) -> bool {
 }
 
 impl Session {
-    /// Detects junk in `result` with the built-in rules, as the CLI does.
+    /// Detects junk in `result` with the built-in rules and the user's file at `rules_path`,
+    /// read now. Every session is built here, so the file is applied to every detection.
     pub fn new(
         home: PathBuf,
         root: PathBuf,
         db: PathBuf,
         result: ScanResult,
-    ) -> Result<Session, String> {
-        let rules = RuleSet::builtin().map_err(|err| err.to_string())?;
-        let candidates = detector::detect(&result.tree, &rules, &home);
-        Ok(Session::with_candidates(home, root, db, result, candidates))
+        rules_path: PathBuf,
+    ) -> Session {
+        let rules = Rules::load(rules_path);
+        let candidates = rules.detect(&result.tree, &home);
+        Session::with_candidates(home, root, db, result, candidates, rules)
     }
 
     pub fn with_candidates(
@@ -176,6 +186,7 @@ impl Session {
         db: PathBuf,
         result: ScanResult,
         mut candidates: Vec<JunkCandidate>,
+        rules: Rules,
     ) -> Session {
         candidates.sort_by_key(|candidate| std::cmp::Reverse(bytes_of(candidate)));
         let checked = candidates.iter().map(checked_by_default).collect();
@@ -193,6 +204,54 @@ impl Session {
             from_cache: false,
             cache_dir: None,
             cache_error: None,
+            rules,
+        }
+    }
+
+    /// Detects again in the tree already in memory, after the rules changed. The candidates
+    /// are different ones now, so nothing stays checked and a review in progress is dropped.
+    /// After a real cleanup the tree is out of date and is left alone until the rescan.
+    fn redetect(&mut self) {
+        if self.stale {
+            return;
+        }
+        self.candidates = self.rules.detect(&self.result.tree, &self.home);
+        self.candidates
+            .sort_by_key(|candidate| std::cmp::Reverse(bytes_of(candidate)));
+        self.checked = vec![false; self.candidates.len()];
+        self.stage = Stage::List;
+    }
+
+    /// Saves one change to the rules file, then detects again. Does not scan. If the change
+    /// cannot be saved, nothing changes.
+    pub fn edit_rules(&mut self, edit: &Edit) -> Result<(), String> {
+        self.rules.apply(edit)?;
+        self.redetect();
+        Ok(())
+    }
+
+    /// "Never clean this": puts the candidate's path on the ignore list.
+    pub fn never_clean(&mut self, index: usize) -> Result<(), String> {
+        let Some(candidate) = self.candidates.get(index) else {
+            return Ok(());
+        };
+        let path = rules::ignore_form(&candidate.path, &self.home);
+        self.edit_rules(&Edit::AddIgnore(path))
+    }
+
+    /// Reads the rules file again (it may have been edited by hand) and detects again.
+    pub fn reload_rules(&mut self) {
+        self.rules = Rules::load(self.rules.path.clone());
+        self.redetect();
+    }
+
+    /// Why nothing may be cleaned, when the rules could not be built.
+    fn rules_blocked(&self) -> Result<(), String> {
+        match &self.rules.error {
+            Some(error) => Err(format!(
+                "Cleaning is blocked until the rules file is fixed: {error}"
+            )),
+            None => Ok(()),
         }
     }
 
@@ -279,6 +338,7 @@ impl Session {
     /// The dry run: plans the checked candidates and asks the cleaner what it would do.
     /// Changes nothing on disk.
     pub fn review(&mut self, platform: &dyn Platform) -> Result<(), String> {
+        self.rules_blocked()?;
         if self.stale {
             return Err("This scan is out of date after the last cleanup. Rescan first.".into());
         }
@@ -305,6 +365,7 @@ impl Session {
     /// The real run of the plan that is under review. Only valid from the review stage, and
     /// only once per scan: afterwards the session is stale.
     pub fn confirm(&mut self, platform: &dyn Platform) -> Result<(), String> {
+        self.rules_blocked()?;
         if self.stale {
             return Err("This scan is out of date after the last cleanup. Rescan first.".into());
         }
