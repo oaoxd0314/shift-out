@@ -60,16 +60,16 @@ pub fn plan(tree: &FileTree, selected: &[JunkCandidate]) -> CleanupPlan {
             continue;
         }
         // A candidate that does not match the tree gets no identity, so `execute` skips it.
-        let node = tree.nodes.get(candidate.node_id as usize);
+        let node = tree.get(candidate.node_id);
         items.push(CleanupItem {
             path: candidate.path.clone(),
-            identity: node.and_then(|n| n.identity),
-            kind: node.map_or(FileKind::Other, |n| n.kind),
+            identity: node.and_then(|n| n.identity()),
+            kind: node.map_or(FileKind::Other, |n| n.kind()),
             strategy: candidate.cleanup_strategy,
             risk: candidate.risk,
             bytes: candidate
                 .estimated_reclaimable_bytes
-                .unwrap_or_else(|| node.map_or(0, |n| n.allocated_size)),
+                .unwrap_or_else(|| node.map_or(0, |n| n.allocated_size())),
         });
     }
 

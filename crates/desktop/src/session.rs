@@ -324,7 +324,7 @@ impl Session {
 
     /// Allocated bytes this scan saw.
     pub fn covered(&self) -> u64 {
-        self.tree().node(self.tree().root_id).allocated_size
+        self.tree().node(self.tree().root_id).allocated_size()
     }
 
     /// Used space on the volume that this scan did not see. Not junk: other folders,

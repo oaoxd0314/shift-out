@@ -64,37 +64,132 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 
 ## 資料模型
 
-檔案樹用 arena：所有節點放在一個 `Vec`，以 `NodeId` 互相參照，不用巢狀物件或共享指標。
+檔案樹用 arena：所有節點放在一個 `Vec`，以 `NodeId` 互相參照，不用巢狀物件或共享指標。`FileTree` 的儲存是私有的，`model.rs` 以外的程式只透過下面的方法讀寫。
 
 ```rust
 pub type NodeId = u32;
 
-pub struct FileNode {
-    pub id: NodeId,
-    pub parent_id: Option<NodeId>,
-    pub name: OsString,
-    pub kind: FileKind,              // File / Directory / Symlink / Other
+pub struct FileTree {
+    // 私有：nodes、names、devices（見「節點的儲存」）
+    pub root_id: NodeId,                      // 一定是 0
+    pub root_path: PathBuf,                   // root 的絕對路徑
+    pub hard_links: HardLinks,                // link 數大於 1 的檔案與它們在樹裡的名稱
+}
+
+impl FileTree {
+    pub fn node_count(&self) -> usize;                    // 不會是 0
+    pub fn node(&self, id: NodeId) -> NodeRef<'_>;        // 沒有這個節點就 panic
+    pub fn get(&self, id: NodeId) -> Option<NodeRef<'_>>;
+    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = NodeRef<'_>> + ExactSizeIterator;
+    pub fn children(&self, id: NodeId) -> std::ops::Range<NodeId>;
+    pub fn path_of(&self, id: NodeId) -> PathBuf;
+    pub fn find(&self, path: &Path) -> Option<NodeId>;
+    pub fn set_sizes(&mut self, id: NodeId, logical_size: u64, allocated_size: u64);
+    pub fn set_scan_status(&mut self, id: NodeId, status: ScanStatus);
+    pub fn check_hard_links(&self) -> Result<(), &'static str>;
+    pub fn heap_bytes(&self) -> usize;                    // 各個 buffer 的 capacity 加總
+}
+
+// 一個節點的 view（Copy）：樹的參照加上 id，每個方法讀樹的儲存。
+impl<'a> NodeRef<'a> {
+    pub fn id(self) -> NodeId;
+    pub fn parent_id(self) -> Option<NodeId>;             // 只有 root 是 None
+    pub fn name(self) -> &'a OsStr;
+    pub fn kind(self) -> FileKind;                        // File / Directory / Symlink / Other
+    pub fn logical_size(self) -> u64;
+    pub fn allocated_size(self) -> u64;
+    pub fn modified_at(self) -> Option<SystemTime>;
+    pub fn identity(self) -> Option<FileIdentity>;        // device_id + inode
+    pub fn scan_status(self) -> ScanStatus;               // Ok / PermissionDenied / Error
+    pub fn meta(self) -> NodeMeta;                        // 名稱與位置以外的全部欄位
+}
+
+pub struct NodeMeta {
+    pub kind: FileKind,
     pub logical_size: u64,
     pub allocated_size: u64,
     pub modified_at: Option<SystemTime>,
-    pub identity: Option<FileIdentity>,  // device_id + inode
-    pub scan_status: ScanStatus,     // Ok / PermissionDenied / Error
-}
-
-pub struct FileTree {
-    pub nodes: Vec<FileNode>,                 // nodes[id].id == id
-    pub root_id: NodeId,
-    pub root_path: PathBuf,                   // root 的絕對路徑
-    pub children_index: Vec<Vec<NodeId>>,     // children_index[id] = id 的子節點
-    pub hard_links: HardLinks,                // link 數大於 1 的檔案與它們在樹裡的名稱
+    pub identity: Option<FileIdentity>,
+    pub scan_status: ScanStatus,
 }
 ```
 
 - 目錄節點的 `logical_size` 與 `allocated_size` 是整棵子樹的加總。
-- 檔名用 `OsString`，不強制 UTF-8。
+- 檔名是檔案系統給的原始 bytes，以 `&OsStr` 取出，不強制 UTF-8。
 - 節點不存完整路徑，需要時沿 `parent_id` 重建（`path_of`）；反向用 `find(path)` 逐層比對名稱。
-- Scanner 產生的樹，root 是 node 0，parent 的 id 一定比 child 小；同一個目錄的子節點依名稱排序、id 連續；id 的順序只由檔案樹的內容決定（見「Scanner」）。
-- `HardLinks` 是一張另外存放的表，不在 `FileNode` 上加欄位：每個 link 數大於 1 的檔案一筆，內容是檔案系統回報的 link 數，以及這個檔案在樹裡的所有名稱（node id，由小到大）。第一個名稱承載這個檔案的容量，其餘名稱的節點是 0 bytes；檔案的 identity 與大小就是第一個名稱那個節點的值，表裡不重複存。記憶體是每個檔案 12 bytes 加上每個名稱 4 bytes（兩個名稱都在樹裡的檔案是 20 bytes）。存取只透過 `HardLinks::iter`、`len`、`is_empty`、`push`；`FileTree::check_hard_links` 檢查表與節點一致。
+- `children(id)` 回傳 id 的範圍：同一個節點的子節點 id 連續，所以一個範圍就是全部的子節點，順序是它們被加入的順序。`.len()`、`.is_empty()`、`.start`（有子節點時的第一個）與逐一走訪都直接可用。
+- 每一棵 `FileTree` 都成立的性質（由 `FileTreeBuilder` 保證，沒有別的方法能做出一棵樹）：有 root，root 是 node 0，也是唯一沒有 parent 的節點；parent 的 id 比每個 child 小；同一個節點的子節點 id 連續。
+- Scanner 產生的樹另外有兩個性質，`FileTree` 本身不檢查：同一個目錄的子節點依名稱排序（逐 byte 比較）；id 一層一層遞增，順序只由檔案樹的內容決定（見「Scanner」）。
+
+### 建立檔案樹
+
+```rust
+impl FileTreeBuilder {
+    pub fn new(root_path: PathBuf) -> FileTreeBuilder;
+    pub fn with_capacity(root_path: PathBuf, nodes: usize, name_bytes: usize) -> FileTreeBuilder;
+    pub fn try_push(&mut self, parent: Option<NodeId>, name: &OsStr, meta: NodeMeta)
+        -> Result<NodeId, &'static str>;
+    pub fn push(&mut self, parent: Option<NodeId>, name: &OsStr, meta: NodeMeta) -> NodeId;
+    pub fn len(&self) -> usize;                           // 也是下一個節點會得到的 id
+    pub fn is_empty(&self) -> bool;
+    pub fn tree(&self) -> &FileTree;                      // 讀取目前建好的部分
+    pub fn tree_mut(&mut self) -> &mut FileTree;          // 給 set_sizes、set_scan_status、hard_links
+    pub fn finish(self) -> FileTree;
+}
+```
+
+- 依 id 順序一個一個 `push`，最後 `finish`。Scanner 的 builder、`scan_after_cleanup` 的重建、scan cache 的載入與測試裡手寫的樹都用它；`model.rs` 以外沒有別的建構方式。
+- `try_push` 拒絕會破壞上述性質的節點，被拒絕時不留下任何東西：第一個節點必須沒有 parent，其餘的必須指定一個已經存在的 parent；一個節點的子節點必須一個緊接一個加入，中間不能插入別的節點（parent 還沒有子節點，或上一個加入的節點就是它的最後一個子節點）。樹滿了也拒絕：`u32::MAX` 個節點，或名稱共 2^40 bytes。`push` 是同一件事，被拒絕時 panic，給照順序建樹的呼叫端用（scanner、測試）；讀檔案的 scan cache 用 `try_push`。
+- 只要求連續，不要求排序，也不要求一層一層：手寫的樹可以用任何讓每個節點的子節點相鄰的順序，名稱順序不限。排序與逐層是 scanner 自己的性質，由 scanner 的測試檢查（`assert_canonical_order`）。
+- `finish` 把各個 buffer 縮到剛好的大小（這台機器上大的 buffer 是原地縮小，不搬動資料）；沒有任何節點時 panic。
+- 節點加入之後能改的只有兩種 size 與 `scan_status`（scanner 往上加總容量、把讀不到的目錄標上狀態；`scan_after_cleanup` 從祖先扣掉容量），都不影響樹的形狀。
+- 測試另外有 `TreeDraft`（`#[cfg(test)]`）：給一條一條路徑描述樹的測試用，節點以任意順序收集，`build` 時一層一層交給 `FileTreeBuilder`。
+
+### 節點的儲存
+
+每個節點在 `Vec<StoredNode>` 裡佔 56 bytes（測試 `model_stored_node_is_56_bytes` 固定這個數字）：
+
+| 欄位 | 大小 | 內容 |
+|---|---|---|
+| `logical_size` | 8 | |
+| `allocated_size` | 8 | |
+| `inode` | 8 | identity 的 inode |
+| `mtime_secs` | 8 | mtime 的秒數（`i64`，1970 年以前是負數） |
+| `mtime_nanos` | 4 | mtime 的奈秒；`u32::MAX` 表示沒有 mtime |
+| `parent` | 4 | parent 的 id；`u32::MAX` 表示 root |
+| `first_child` | 4 | 第一個子節點的 id |
+| `child_count` | 4 | 子節點數 |
+| `name_start_low` | 4 | 名稱在名稱 buffer 裡的起點，低 32 bits |
+| `name_start_high` | 1 | 起點的高 8 bits（名稱共可用 2^40 bytes） |
+| `flags` | 1 | bit 0–1 是 kind，bit 2–3 是 scan status，bit 4 是有沒有 identity |
+| padding | 2 | |
+
+不放在節點裡的資料：
+
+- **id**：就是節點在 `Vec` 裡的位置，由 `NodeRef::id` 給出。
+- **名稱**：所有節點的名稱依 id 順序接在同一個 `Vec<u8>` 裡。一個節點的名稱從它的起點到下一個節點的起點（最後一個節點到 buffer 結尾），所以不存長度，也沒有長度上限。每個節點不另外配置記憶體。
+- **子節點**：`first_child` 與 `child_count` 表示的範圍，不另外存清單。
+- **device ID**：存在樹上的一張表 `Vec<(NodeId, u64)>`，每一段連續位於同一個 device 的節點一筆（起始節點、device ID）；查一個節點時取起點不超過它的最後一筆。整棵樹都在同一個 device 上時只有一筆，查詢不需要搜尋；掃描範圍裡每個掛載點（它的節點是另一個 device）多兩筆，跨 volume 的掃描（`cross_volumes`）另外大約是其他 volume 上每個目錄兩筆，這時查詢是一次 binary search。每個節點的 identity 都完整還原。
+- **mtime**：秒與奈秒就是 Unix 上 `SystemTime` 本身的表示法，所以 1970 年以前、帶小數秒的時間都原樣保存；「沒有 mtime」用奈秒欄位的特殊值表示。
+
+`FileTree::heap_bytes` 回傳樹佔用的 heap 記憶體（節點、名稱、device 表、root 路徑、hard link 表各個 buffer 的 capacity），是節點數乘以 56 加上名稱的總長度，再加上固定的幾十 bytes 與 hard link 表。
+
+### 每個項目的記憶體
+
+量測（2026-12-05，release build，Apple M3 Pro 11 核心，scanner 的效能測試產生的樹，預設 11 個 reader thread）。「逐節點配置」是每個節點各自持有一個 `OsString` 名稱與一個子節點 `Vec` 的版面（commit 113e282，`FileNode` 96 bytes）；「緊湊」是上面的版面。樹的 bytes 是各個 buffer 的 capacity 加總，每次執行都相同；逐節點配置那一欄括號內是把每一塊小配置進位到 allocator 的 16 bytes 之後的數字。Peak RSS 是整個測試 process 的最高值（flat 與 deep 各 7 次掃描、large 3 次），含測試本身與 reader 的記憶體，flat 與 deep 各單獨執行兩次，large 一次。
+
+| 形狀 | 項目數 | 樹的 bytes：逐節點配置 | 樹的 bytes：緊湊 | 每個項目：逐節點配置 | 每個項目：緊湊 | Peak RSS：逐節點配置 | Peak RSS：緊湊 |
+|---|---|---|---|---|---|---|---|
+| flat | 200,201 | 34,078,914（35,480,720） | 13,012,741 | 170.2（177.2） | 65.0 | 168.5、166.7 MiB | 40.2、40.1 MiB |
+| deep | 204,601 | 34,280,786（35,712,912） | 13,299,221 | 167.5（174.5） | 65.0 | 168.8、167.1 MiB | 42.2、42.0 MiB |
+| large | 501,271 | 69,832,020（73,340,720） | 32,582,887 | 139.3（146.3） | 65.0 | 191.9 MiB | 115.2 MiB |
+
+- 這三個形狀的名稱平均 9 bytes，所以每個項目是 56 + 9 = 65 bytes。效能測試要求每個形狀不超過 68 bytes（`MAX_TREE_BYTES_PER_ENTRY`）；`scanner_every_accessor_matches_lstat_and_the_directory_listings` 與 `model_heap_bytes_is_what_the_nodes_need` 在一般的測試裡檢查 `heap_bytes` 剛好是節點數乘以 56 加上名稱與固定項目。
+- 逐節點配置的 flat 與 deep 每個項目比 large 多，是因為節點的 `Vec` 以倍數成長，20 萬個節點佔用的是 262,144 個節點的 capacity；緊湊版面在 `finish` 縮到剛好。
+- 掃描時間沒有因此改變。同樣的執行，中位數（逐節點配置 → 緊湊）：flat 195.6、194.8 ms → 194.3、195.0 ms；deep 843.2、844.0 ms → 852.7、813.5 ms；large 6,089 ms → 6,156 ms（各一次，3 次掃描的最小值 4,488 → 4,530 ms、最大值 6,306 → 6,158 ms）。
+- 真實資料夾沒有重新量測。逐節點配置的版面在 `junk ~/Library`（220 萬個項目）量到的 peak RSS 約 484–486 MB，每個項目約 220 bytes，依比例 775 萬個項目的 home 目錄約 1.7 GB。緊湊版面的樹是每個項目 56 bytes 加上名稱：名稱平均 25 bytes 時，775 萬個項目約 630 MB（平均 9 bytes 約 500 MB，平均 40 bytes 約 745 MB）。這是由版面算出來的估計，名稱的平均長度是假設；process 的 peak RSS 還要加上 reader 超前的資料、hard link 表與 client 自己的記憶體。
+
+- `HardLinks` 是一張另外存放的表，不在節點上加欄位：每個 link 數大於 1 的檔案一筆，內容是檔案系統回報的 link 數，以及這個檔案在樹裡的所有名稱（node id，由小到大）。第一個名稱承載這個檔案的容量，其餘名稱的節點是 0 bytes；檔案的 identity 與大小就是第一個名稱那個節點的值，表裡不重複存。記憶體是每個檔案 12 bytes 加上每個名稱 4 bytes（兩個名稱都在樹裡的檔案是 20 bytes）。存取只透過 `HardLinks::iter`、`len`、`is_empty`、`push`、`shrink_to_fit`、`heap_bytes`；`FileTree::check_hard_links` 檢查表與節點一致。
 
 `JunkCandidate` 與 `CleanupPlan` 分別定義在 [junk-detection.md](junk-detection.md) 與 [cleanup.md](cleanup.md)。
 
@@ -117,14 +212,14 @@ pub fn scan(
 - 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size（`st_blocks × 512`）包含目錄自己的 block，所以總和與 `du` 一致。
 - 走訪順序固定，與檔案系統列出目錄內容的順序、thread 完成的先後都無關：每個目錄的項目先依名稱排序（逐 byte 比較，由 reader 做）才成為節點；目錄一層一層建，同一層的目錄依 id 順序，全部建完才建下一層；builder 嚴格照這個順序取用各目錄的結果，先讀完的目錄要等排在它前面的目錄建完。所以 id 先依深度、再依路徑（逐個 component 比較）遞增，同一棵檔案樹每次掃描得到的節點 id、子節點順序與容量都相同，同一個目錄的子節點 id 連續。代價有三個：每個目錄一次排序；隊首的目錄讀得慢時，其他 reader 最多只能超前到下面的上限就要等它；逐層走訪的待讀佇列是樹最寬的一層，而不是深度。
 - Reader 超前 builder 的量有上限（backpressure），不隨樹的大小成長：交給 reader 而還沒建進樹裡的目錄最多 256 個；已讀完還在等的項目，或排在 builder 下一個要用的目錄後面、已交出去的目錄預期的項目數，達到 131,072 個時不發出下一個目錄。預期的項目數來自目錄的 link 數（APFS 與 HFS+ 上是項目數加 2），所以在 APFS 上等待中的資料最多是 131,071 個項目加上兩個目錄的內容（builder 正在等的那個，以及跨過上限的那個）；link 數不反映項目數的檔案系統上，是 131,071 個項目加上當時已交出去的目錄（最多 256 個）的內容。Builder 正在等的那個目錄不算超前，所以一個很大的目錄不會讓其他 reader 閒著。每個 reader 同一時間只開啟一個目錄，所以同時開啟的目錄數不超過 thread 數。
-- 每個項目的成本：名稱由 reader 配置一次，直接移進節點，不複製；完整路徑只在需要的地方組出來（reader 每個目錄用一個路徑 buffer，查每個項目時把名稱接上去再拿掉；builder 的待讀佇列只存 node id，只在把目錄交給 reader、記錄錯誤、回報進度時組路徑）；進度間隔的時鐘每 256 個項目讀一次。
+- 每個項目的成本：名稱由 reader 配置一次，builder 把它的 bytes 接到樹的名稱 buffer 後面，節點本身不配置記憶體；完整路徑只在需要的地方組出來（reader 每個目錄用一個路徑 buffer，查每個項目時把名稱接上去再拿掉；builder 的待讀佇列只存 node id，只在把目錄交給 reader、記錄錯誤、回報進度時組路徑）；進度間隔的時鐘每 256 個項目讀一次。
 - Hard link：link 數大於 1 的檔案（目錄除外）以 device ID + inode 辨認，整棵樹只算一次，算在 id 最小的那個名稱：最淺的名稱；深度相同時取路徑排序在前的。其餘名稱的容量是 0。這條規則只看檔案樹的內容，所以容量算在哪個名稱不會因為掃描而改變，總和仍與 `du` 一致。每個這樣的檔案記在 `FileTree::hard_links`：檔案系統回報的 link 數，以及掃描看到的名稱。link 數比看到的名稱多，表示還有名稱在掃描範圍之外。
 - 單一項目或目錄讀取失敗不中止掃描：錯誤記在 `errors`（路徑、是權限不足還是其他錯誤、訊息），讀不到的目錄的 `scan_status` 標成 `PermissionDenied` 或 `Error`，`complete` 變成 false。掃描途中消失的項目直接略過。
 - 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。Callback 只在呼叫 `scan` 的 thread 上被呼叫；builder 在等一個讀得慢的目錄時也照同樣的間隔回報。
 - Cooperative cancellation：builder 每開始處理一個目錄前檢查一次 `cancel`，建一個目錄時每 256 個項目再檢查一次，等待 reader 時每 20 ms 檢查一次；reader 開始讀一個目錄前檢查一次，讀的途中每 256 個項目再檢查一次。所以項目很多的目錄也會很快停下。被取消的掃描回傳到目前為止的樹（已建的節點都掛在樹上，容量照常往上加總），`complete` 是 false。`scan` 回傳時所有 reader thread 都已結束（`std::thread::scope` 會等它們）。
 - 程式不檢查也不要求 Full Disk Access；沒有授權而讀不到的目錄就是上面的不完整掃描。
 
-實測（2026-12-05，release build，一台機器）：掃描 `~/Library/Caches`（220 萬筆、44.6 GiB）87 秒，allocated 總和與 `du -sk` 完全相同；`junk ~/Library` 的 peak RSS 約 486 MB。
+實測（2026-12-05，release build，一台機器）：掃描 `~/Library/Caches`（220 萬筆、44.6 GiB）87 秒，allocated 總和與 `du -sk` 完全相同；`junk ~/Library` 的 peak RSS 約 486 MB。這個 peak RSS 是每個節點各自配置名稱與子節點清單的版面量的；節點版面與產生的樹上的量測見「每個項目的記憶體」。
 
 ### Scanner 的效能測試
 
@@ -140,7 +235,7 @@ cargo test -p shift-out-core --release -- --ignored --nocapture --test-threads=1
 | deep | `scanner_bench_deep_200k` | 40 棵 10 層的二元目錄樹，每個目錄 4 個小檔（其中 2 個有 100 bytes 內容），檔案最深在 root 底下第 11 層 | 204,601 | 7 |
 | large | `scanner_bench_large_500k` | 與 deep 相同的形狀，98 棵 | 501,271 | 3 |
 
-每個形狀印出最小、中位數、最大的掃描時間，以中位數換算的每秒項目數，以及 process 到目前為止的 peak RSS（`getrusage`）。Peak RSS 是整個測試 process 的最高值，要取得單一形狀的數字就單獨跑那一個測試（例如把指令最後的 `scanner_bench` 換成 `scanner_bench_deep`）。large 的項目數約是這台機器 vnode cache 上限的兩倍；產生檔案樹約需 30 秒、佔用約 1 GB，用預設的 thread 數整個測試約 2 分鐘，大部分是建立與刪除檔案。下面各表的 large 是用 196 棵（1,002,541 個項目、每次執行 5 次掃描）量的，那個大小每次執行要 10 分鐘左右，所以測試本身用一半的大小。
+每個形狀印出最小、中位數、最大的掃描時間，以中位數換算的每秒項目數，樹本身佔用的 bytes（`FileTree::heap_bytes`，每次執行都相同）與每個項目的 bytes，以及 process 到目前為止的 peak RSS（`getrusage`）。每個項目超過 68 bytes 時測試失敗。Peak RSS 是整個測試 process 的最高值，要取得單一形狀的數字就單獨跑那一個測試（例如把指令最後的 `scanner_bench` 換成 `scanner_bench_deep`）。large 的項目數約是這台機器 vnode cache 上限的兩倍；產生檔案樹約需 30 秒、佔用約 1 GB，用預設的 thread 數整個測試約 2 分鐘，大部分是建立與刪除檔案。下面各表的 large 是用 196 棵（1,002,541 個項目、每次執行 5 次掃描）量的，那個大小每次執行要 10 分鐘左右，所以測試本身用一半的大小。
 
 Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器上同時有其他 process 在執行）。這是單執行緒、每個項目一次 `symlink_metadata` 的走訪。每個形狀單獨執行數次，表中的範圍是各次執行的中位數，括號內是所有掃描的最小與最大值：
 
@@ -173,7 +268,7 @@ Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器�
 - 預設的 thread 數是可用的核心數（這台機器 11），最多 16。依據是 large：項目數超過 vnode cache 的樹（home 目錄就是這種）到核心數為止每加 thread 都變快，11 個 thread 約是 baseline 的 5 到 5.6 倍；超過核心數之後的差距不穩定，所以不超過核心數，16 是沒有量過更多核心的機器時的上限。
 - 項目都在 cache 裡的小樹（flat、deep）在 4 到 8 個 thread 最快，用全部核心只慢一點（flat 197 ms 對 171 ms），而這種掃描本來就不到一秒。
 - 1 個 reader 比 baseline 慢（deep 約 10%、large 約 15%）：逐層走訪讓連續讀到的目錄彼此不相鄰，加上排序與 thread 之間的傳遞。
-- 每個項目成本的修改對時間的影響在量測的變動範圍內（flat 1 個 thread 489 ms 對 456 ms）：時間主要花在 system call。配置次數以計數的 allocator 量過一次（1 個 reader；allocator 只用於量測，不在 repository 裡）：flat 每個項目 4.006 次降到 2.007 次，deep（8,185 個目錄、40,921 個項目）5.214 次降到 3.414 次。每個檔案項目剩下的 2 次，一次是節點裡的名稱，一次在 `std::fs::ReadDir` 內部（它自己保存一份名稱），scanner 自己的迴圈是每個檔案項目 1 次；目錄另外每個約 7 次（開啟目錄、路徑、子節點清單、結果的 `Vec`）。
+- 每個項目成本的修改對時間的影響在量測的變動範圍內（flat 1 個 thread 489 ms 對 456 ms）：時間主要花在 system call。配置次數以計數的 allocator 量過一次（1 個 reader；allocator 只用於量測，不在 repository 裡）：flat 每個項目 4.006 次降到 2.007 次，deep（8,185 個目錄、40,921 個項目）5.214 次降到 3.414 次。每個檔案項目剩下的 2 次，一次是節點裡的名稱，一次在 `std::fs::ReadDir` 內部（它自己保存一份名稱），scanner 自己的迴圈是每個檔案項目 1 次；目錄另外每個約 7 次（開啟目錄、路徑、子節點清單、結果的 `Vec`）。這些次數是用每個節點各自配置名稱與子節點清單的版面量的；緊湊版面（見「節點的儲存」）沒有重新計數，它的節點與子節點範圍都不配置記憶體，reader 讀出的名稱在建進樹之後釋放。
 - Peak RSS 是整個 process 的最高值，各次執行之間變動很大（flat 在不同執行是 103 到 324 MiB）。large 依序量 1、2、4、8、11 個 thread 時：只加入多個 reader 的版本從 186 MiB 升到 223 MiB，最終版本從 147 MiB 升到 189 MiB（baseline 148 MiB）。
 
 ### 用 `getattrlistbulk` 讀目錄：量測結果與決定
@@ -276,17 +371,19 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 掃描結果存檔，讓 client 不必每次都重掃。檔案格式在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`、`prune`）；什麼時候存、什麼時候用、什麼時候刪由 `app::scan` 決定，兩個 client 都透過它，共用同一批存檔。
 
 - **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
-- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status；hard link 表的每個檔案存 link 數與名稱的 node id，id 以與前一個的差值存）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
+- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status；hard link 表的每個檔案存 link 數與名稱的 node id，id 以與前一個的差值存）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），子節點也不存：載入時每個節點依檔案裡的順序交給 `FileTreeBuilder`，直接建成記憶體裡的版面，子節點的範圍由各節點的 parent 得出。Junk 候選項目不存，載入後用 `detect` 重算。
 - **隱私**：檔案包含掃描範圍內的所有檔名，所以只留在本機、權限 0600。寫入是先寫同目錄的暫存檔、`fsync`、再 rename，不會留下寫到一半的檔。
 - **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 3；版本 3 加入 hard link 表），整數用 LEB128，結尾是 end marker 與 checksum。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
-- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納、hard link 表與節點不一致（名稱不是存在的節點、是目錄、identity 不同、順序不對、同一個節點出現兩次、link 數小於 2、第一個以外的名稱有容量），一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
+- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、同一個節點的子節點不連續、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納、hard link 表與節點不一致（名稱不是存在的節點、是目錄、identity 不同、順序不對、同一個節點出現兩次、link 數小於 2、第一個以外的名稱有容量），一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
 - **Checksum**：檔案最後 8 bytes 是前面所有 bytes 的 FNV-1a 64-bit hash，存檔時邊寫邊算，載入時邊讀邊算，不符就當作沒有存檔。數值被改掉但結構仍一致的損毀（例如某個 size 變了）靠它擋下；只改到單一 byte 的損毀一定會被發現。它防的是意外損毀，不是防竄改。
-- **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增、hard link 表通過 `check_hard_links`）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
+- **存檔時的限制**：樹的形狀（root 是 node 0、parent 一定排在 child 前面、子節點連續）由 `FileTree` 本身保證；存檔時檢查的是 `root_id` 是 0，以及 hard link 表通過 `check_hard_links`。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
 - **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）開始時刪除該根目錄的存檔，結束後存回清除後的掃描結果（需要重新掃描時不存）；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
 - **清理（`prune`）**：`prune(dir)` 刪除存檔目錄裡用不到的檔案並回傳刪掉的數量：記錄的根目錄已經不存在的存檔、格式版本不同的存檔、存檔中斷留下的暫存檔（`*.tmp`）。只處理檔名是 `*.scan` 或 `*.tmp`、開頭是 magic 的一般檔案；其他檔案、symlink、子目錄、header 讀不出來的檔、無法確認根目錄是否存在的存檔都不動。根目錄在沒掛上的外接磁碟時也算不存在。不能與同一個目錄的 `save` 同時執行。
 - **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`run_cleanup`、`forget_saved_scan` 或 `forget_saved_scan_after` 在真正清除時刪除；`save_scan_after_cleanup` 在清除結束後存回清除後的掃描結果，它的 `scanned_at` 是原本那次掃描的時間。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由這些函式回傳訊息（`run_cleanup` 放在 `CleanupRun.saved_scan_error`）；兩者都只顯示訊息，不影響這次的掃描結果。
 
 實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 145–159 ms、載入約 142 ms、檔案 55.9 MB（每個節點約 56 bytes）；其中 checksum 約佔存檔與載入各 60 ms。版本 3 的格式（hard link 表是空的，多 1 byte）量過一次：存檔 166 ms、載入 183 ms、檔案 55.9 MB。
+
+格式與節點在記憶體裡的版面無關：緊湊版面（見「節點的儲存」）寫出的檔與版本 3 逐 byte 相同，版本號仍是 3，兩邊寫的檔互相讀得進來（用 commit 113e282 的 CLI 與緊湊版面的 CLI 掃描同一棵產生的樹，兩個存檔除了掃描時間與 checksum 以外完全相同，各自用對方的存檔列出相同的結果）。緊湊版面量過一次（同一個測試，100 萬零 1 個節點；測試裡目錄先於所有檔案，parent id 較小，所以檔案是 54.8 MB）：存檔 128 ms、載入 128 ms，載入的樹佔 81.0 MB（每個節點 81 bytes，其中名稱 25 bytes）；整個測試 process 同時持有原本的樹與載入的樹，peak RSS 是 173 MB，也就是載入過程在兩棵樹之外多用約 11 MB。
 
 ## Desktop 的結構
 

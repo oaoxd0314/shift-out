@@ -26,8 +26,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::{
-    FileIdentity, FileKind, FileNode, FileTree, HardLinks, NodeId, ScanError, ScanProgress,
-    ScanStatus,
+    FileIdentity, FileKind, FileTree, FileTreeBuilder, HardLinks, NodeId, NodeMeta, ScanError,
+    ScanProgress, ScanStatus,
 };
 
 #[cfg(test)]
@@ -175,8 +175,8 @@ fn read_directory(path: &Path, cancel: &AtomicBool) -> DirListing {
         }
     };
     // One buffer holds the path of whichever entry is being looked at: its name is pushed
-    // for the lookup and popped again. The name itself is the entry's only allocation; it
-    // ends up in the tree.
+    // for the lookup and popped again. The name itself is the entry's only allocation; the
+    // builder copies its bytes into the tree's one buffer of names.
     let mut entry_path = path.to_path_buf();
     for (seen, entry) in entries.enumerate() {
         if seen % CANCEL_INTERVAL == CANCEL_INTERVAL - 1 && cancel.load(Ordering::Relaxed) {
@@ -253,6 +253,7 @@ impl LinkTable {
                 &grouped[start as usize..(start + count) as usize],
             );
         }
+        links.shrink_to_fit();
         links
     }
 }
@@ -290,9 +291,9 @@ struct ReadAhead {
 
 /// The one owner of the tree while it grows. Runs on the thread that called `scan`.
 struct Builder<'a> {
-    root: &'a Path,
-    nodes: Vec<FileNode>,
-    children_index: Vec<Vec<NodeId>>,
+    /// The nodes: pushed level by level, the children of a directory one after the other,
+    /// which is the order `FileTreeBuilder` asks for.
+    tree: FileTreeBuilder,
     links: LinkTable,
     scanned_bytes: u64,
     errors: Vec<ScanError>,
@@ -310,8 +311,8 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    fn push(&mut self, parent_id: Option<NodeId>, name: OsString, meta: &EntryMeta) -> NodeId {
-        let id = self.nodes.len() as NodeId;
+    fn push(&mut self, parent_id: Option<NodeId>, name: &OsStr, meta: &EntryMeta) -> NodeId {
+        let id = self.tree.len() as NodeId;
         // A file with several links is one set of bytes: the first name seen carries them.
         let counted =
             meta.kind == FileKind::Directory || meta.link_count <= 1 || self.links.add(meta, id);
@@ -324,10 +325,7 @@ impl Builder<'_> {
         };
         self.scanned_bytes += allocated_size;
 
-        self.nodes.push(FileNode {
-            id,
-            parent_id,
-            name,
+        let meta = NodeMeta {
             kind: meta.kind,
             logical_size,
             allocated_size,
@@ -337,37 +335,19 @@ impl Builder<'_> {
                 inode: meta.inode,
             }),
             scan_status: ScanStatus::Ok,
-        });
-        self.children_index.push(Vec::new());
-        if let Some(parent) = parent_id {
-            self.children_index[parent as usize].push(id);
-        }
-        id
+        };
+        self.tree.push(parent_id, name, meta)
     }
 
     /// The full path of a node. Nodes do not keep theirs: a path is built for a directory
     /// that is handed to a reader, for an error and for a progress report, not per entry.
     fn path_of(&self, id: NodeId) -> PathBuf {
-        let ancestors = |id: NodeId| {
-            std::iter::successors(Some(id), |&id| self.nodes[id as usize].parent_id)
-                .take_while(|&id| id != 0)
-        };
-        let names: usize = ancestors(id)
-            .map(|id| self.nodes[id as usize].name.len() + 1)
-            .sum();
-        let mut below: Vec<NodeId> = ancestors(id).collect();
-        below.reverse();
-        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + names);
-        path.push(self.root);
-        for id in below {
-            path.push(&self.nodes[id as usize].name);
-        }
-        path
+        self.tree.tree().path_of(id)
     }
 
     fn progress(&self, current_dir: NodeId) -> ScanProgress {
         ScanProgress {
-            scanned_entries: self.nodes.len() as u64,
+            scanned_entries: self.tree.len() as u64,
             scanned_bytes: self.scanned_bytes,
             current_dir: self.path_of(current_dir),
         }
@@ -382,7 +362,7 @@ impl Builder<'_> {
         on_progress: &mut dyn FnMut(ScanProgress),
     ) -> bool {
         if let Some(err) = &listing.failure {
-            self.nodes[dir_id as usize].scan_status = status_of(err);
+            self.tree.tree_mut().set_scan_status(dir_id, status_of(err));
             self.errors.push(scan_error(self.path_of(dir_id), err));
             self.complete = false;
         }
@@ -396,8 +376,7 @@ impl Builder<'_> {
             let enter = meta.kind == FileKind::Directory
                 && (self.cross_volumes
                     || (self.tuning.device_of)(&name, meta.device) == self.root_dev);
-            // The name moves into the node: it is not copied.
-            let id = self.push(Some(dir_id), name, &meta);
+            let id = self.push(Some(dir_id), &name, &meta);
             if enter {
                 self.pending.push_back((id, meta.expected_entries()));
             }
@@ -434,9 +413,7 @@ fn scan_with(
     tuning: Tuning,
 ) -> (ScanResult, ReadAhead) {
     let mut b = Builder {
-        root,
-        nodes: Vec::new(),
-        children_index: Vec::new(),
+        tree: FileTreeBuilder::new(root.to_path_buf()),
         links: LinkTable::default(),
         scanned_bytes: 0,
         errors: Vec::new(),
@@ -457,24 +434,17 @@ fn scan_with(
         Ok(meta) => {
             let meta = EntryMeta::of(&meta);
             b.root_dev = meta.device;
-            let id = b.push(None, root_name.to_os_string(), &meta);
+            let id = b.push(None, root_name, &meta);
             if meta.kind == FileKind::Directory {
                 b.pending.push_back((id, meta.expected_entries()));
             }
         }
         Err(err) => {
-            b.nodes.push(FileNode {
-                id: 0,
-                parent_id: None,
-                name: root_name.to_os_string(),
-                kind: FileKind::Other,
-                logical_size: 0,
-                allocated_size: 0,
-                modified_at: None,
-                identity: None,
+            let meta = NodeMeta {
                 scan_status: status_of(&err),
-            });
-            b.children_index.push(Vec::new());
+                ..NodeMeta::new(FileKind::Other)
+            };
+            b.tree.push(None, root_name, meta);
             b.errors.push(scan_error(root.to_path_buf(), &err));
             b.complete = false;
         }
@@ -599,25 +569,22 @@ fn scan_with(
 
     // Children are always pushed after their parent, so a reverse pass sees every child
     // fully aggregated before adding it to its parent.
-    for i in (1..b.nodes.len()).rev() {
-        if let Some(parent) = b.nodes[i].parent_id {
-            let (logical, allocated) = (b.nodes[i].logical_size, b.nodes[i].allocated_size);
-            let parent = &mut b.nodes[parent as usize];
-            parent.logical_size += logical;
-            parent.allocated_size += allocated;
+    for id in (1..b.tree.len() as NodeId).rev() {
+        let node = b.tree.tree().node(id);
+        if let Some(parent) = node.parent_id() {
+            let above = b.tree.tree().node(parent);
+            let logical = above.logical_size() + node.logical_size();
+            let allocated = above.allocated_size() + node.allocated_size();
+            b.tree.tree_mut().set_sizes(parent, logical, allocated);
         }
     }
 
     on_progress(b.progress(current_dir));
 
+    let mut tree = b.tree.finish();
+    tree.hard_links = b.links.finish();
     let result = ScanResult {
-        tree: FileTree {
-            nodes: b.nodes,
-            root_id: 0,
-            root_path: root.to_path_buf(),
-            children_index: b.children_index,
-            hard_links: b.links.finish(),
-        },
+        tree,
         errors: b.errors,
         complete: b.complete,
     };

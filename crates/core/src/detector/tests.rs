@@ -1,58 +1,29 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::*;
-use crate::model::{FileKind, FileNode, ScanStatus};
+use crate::model::{FileKind, NodeMeta, TreeDraft};
 
 const HOME: &str = "/Users/tester";
 
 /// Build a tree rooted at `/` from `(absolute path, allocated size)` leaf entries.
 /// Missing parents are created; sizes are added to every ancestor.
 fn tree(entries: &[(&str, u64)]) -> FileTree {
-    let mut tree = FileTree {
-        nodes: vec![new_node(0, None, "")],
-        root_id: 0,
-        root_path: PathBuf::from("/"),
-        children_index: vec![Vec::new()],
-        hard_links: Default::default(),
-    };
+    let mut draft = TreeDraft::new("/", "", NodeMeta::new(FileKind::Directory));
     for &(path, size) in entries {
         let mut cur = 0;
-        tree.nodes[0].allocated_size += size;
+        draft.meta_mut(0).allocated_size += size;
         for component in Path::new(path).components() {
             let Component::Normal(name) = component else {
                 continue;
             };
-            let existing = tree
-                .children(cur)
-                .iter()
-                .copied()
-                .find(|&child| tree.node(child).name == name);
-            cur = existing.unwrap_or_else(|| {
-                let id = tree.nodes.len() as NodeId;
-                tree.nodes
-                    .push(new_node(id, Some(cur), name.to_str().unwrap()));
-                tree.children_index.push(Vec::new());
-                tree.children_index[cur as usize].push(id);
-                id
-            });
-            tree.nodes[cur as usize].allocated_size += size;
+            cur = match draft.child(cur, name) {
+                Some(child) => child,
+                None => draft.add(cur, name, NodeMeta::new(FileKind::Directory)),
+            };
+            draft.meta_mut(cur).allocated_size += size;
         }
     }
-    tree
-}
-
-fn new_node(id: NodeId, parent_id: Option<NodeId>, name: &str) -> FileNode {
-    FileNode {
-        id,
-        parent_id,
-        name: name.into(),
-        kind: FileKind::Directory,
-        logical_size: 0,
-        allocated_size: 0,
-        modified_at: None,
-        identity: None,
-        scan_status: ScanStatus::Ok,
-    }
+    draft.build()
 }
 
 fn rule(id: &str, target: &str, risk: &str, strategy: &str) -> String {
@@ -1907,7 +1878,7 @@ fn scanned_store(link: fn(home: &Path, outside: &Path)) -> (FileTree, JunkCandid
 
 fn allocated(tree: &FileTree, rel: &str) -> u64 {
     tree.node(tree.find(&tree.root_path.join(rel)).unwrap())
-        .allocated_size
+        .allocated_size()
 }
 
 fn shared_file(path: &Path) {
@@ -2039,7 +2010,7 @@ fn detector_estimate_judges_each_candidate_on_its_own() {
     let caches = tree.find(&home.join("Library/Caches")).unwrap();
     assert_eq!(
         reclaimable_estimates(&tree, &[caches]),
-        [tree.node(caches).allocated_size],
+        [tree.node(caches).allocated_size()],
         "both names are inside `Caches`"
     );
     assert!(reclaimable_estimates(&tree, &[]).is_empty());
@@ -2049,15 +2020,15 @@ fn detector_estimate_judges_each_candidate_on_its_own() {
 fn own_blocks(tree: &FileTree, rel: &str) -> u64 {
     fn walk(tree: &FileTree, id: NodeId) -> u64 {
         let node = tree.node(id);
-        if node.kind != FileKind::Directory {
+        if node.kind() != FileKind::Directory {
             return 0;
         }
         let children = tree.children(id);
         let below: u64 = children
-            .iter()
-            .map(|&child| tree.node(child).allocated_size)
+            .clone()
+            .map(|child| tree.node(child).allocated_size())
             .sum();
-        node.allocated_size - below + children.iter().map(|&c| walk(tree, c)).sum::<u64>()
+        node.allocated_size() - below + children.map(|c| walk(tree, c)).sum::<u64>()
     }
     walk(tree, tree.find(&tree.root_path.join(rel)).unwrap())
 }

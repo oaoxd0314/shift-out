@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crate::model::{
-    CleanupItem, CleanupStrategy, Disposal, FileKind, FileNode, RiskLevel, ScanStatus,
+    CleanupItem, CleanupStrategy, Disposal, FileIdentity, FileKind, NodeMeta, RiskLevel, ScanStatus,
 };
 
 /// Every file of the fake root, with its length.
@@ -142,11 +142,11 @@ fn item(scan: &Scan, root: &Path, rel: &str) -> CleanupItem {
     let path = root.join(rel);
     let node = scan.tree.find(&path).map(|id| scan.tree.node(id));
     CleanupItem {
-        identity: node.and_then(|node| node.identity),
-        kind: node.map_or(FileKind::Directory, |node| node.kind),
+        identity: node.and_then(|node| node.identity()),
+        kind: node.map_or(FileKind::Directory, |node| node.kind()),
         strategy: CleanupStrategy::Remove,
         risk: RiskLevel::Low,
-        bytes: node.map_or(0, |node| node.allocated_size),
+        bytes: node.map_or(0, |node| node.allocated_size()),
         path,
     }
 }
@@ -176,18 +176,18 @@ fn deleted(scan: &Scan, root: &Path, rels: &[&str]) -> CleanupReport {
 /// A directory that lost a child has a new modification time on disk; the updated scan keeps
 /// the one it saw. That is the one stated difference, so it is left out of the comparison.
 fn without_directory_times(tree: &FileTree) -> FileTree {
-    let mut tree = tree.clone();
-    for node in &mut tree.nodes {
-        if node.kind == FileKind::Directory {
-            node.modified_at = None;
-        }
-    }
-    tree
+    tree.with_meta(|node| NodeMeta {
+        modified_at: match node.kind() {
+            FileKind::Directory => None,
+            _ => node.modified_at(),
+        },
+        ..node.meta()
+    })
 }
 
 fn size(tree: &FileTree, root: &Path, rel: &str) -> (u64, u64) {
     let node = tree.node(tree.find(&root.join(rel)).unwrap());
-    (node.logical_size, node.allocated_size)
+    (node.logical_size(), node.allocated_size())
 }
 
 /// Removes `rels` from the disk and from `before` in memory, and holds the result against a
@@ -224,18 +224,17 @@ fn assert_outcomes_match_a_walk(env: &Env, before: &Scan, results: &[(&str, Item
         without_directory_times(&walked)
     );
     // Stated on its own although the comparison above covers it: every ancestor's totals.
-    for (id, node) in after.tree.nodes.iter().enumerate() {
-        assert_eq!(node.id as usize, id);
-        let fresh = walked.node(node.id);
-        assert_eq!(after.tree.path_of(node.id), walked.path_of(fresh.id));
+    for (id, node) in after.tree.nodes().enumerate() {
+        assert_eq!(node.id() as usize, id);
+        let fresh = walked.node(node.id());
+        assert_eq!(after.tree.path_of(node.id()), walked.path_of(fresh.id()));
         assert_eq!(
-            (node.logical_size, node.allocated_size),
-            (fresh.logical_size, fresh.allocated_size),
+            (node.logical_size(), node.allocated_size()),
+            (fresh.logical_size(), fresh.allocated_size()),
             "{:?}",
-            after.tree.path_of(node.id)
+            after.tree.path_of(node.id())
         );
     }
-    assert_eq!(after.tree.children_index.len(), after.tree.nodes.len());
     for rel in rels {
         assert_eq!(after.tree.find(&env.root().join(rel)), None);
     }
@@ -265,7 +264,7 @@ fn removing_one_leaf_folder_matches_a_walk_of_the_disk() {
 
     let root_after = size(&after.tree, env.root(), "");
     assert_eq!(root_after, (root_before.0 - leaf.0, root_before.1 - leaf.1));
-    assert_eq!(after.tree.nodes.len(), before.tree.nodes.len() - 3);
+    assert_eq!(after.tree.node_count(), before.tree.node_count() - 3);
 }
 
 #[test]
@@ -436,7 +435,7 @@ fn a_failed_item_a_dry_run_and_an_unknown_path_each_require_a_fresh_scan() {
     other.results[0].0.identity = before
         .tree
         .node(before.tree.find(&env.root().join("top")).unwrap())
-        .identity;
+        .identity();
 
     for (name, report) in [
         ("failed", &failed),
@@ -528,49 +527,47 @@ fn a_tree_that_is_not_scanner_shaped_requires_a_fresh_scan() {
     let report = deleted(&before, env.root(), &["leaf"]);
     // Totals smaller than their parts.
     let leaf = before.tree.find(&env.root().join("leaf")).unwrap();
-    before.tree.nodes[0].allocated_size = before.tree.node(leaf).allocated_size - 1;
+    let root = before.tree.node(0).logical_size();
+    let too_small = before.tree.node(leaf).allocated_size() - 1;
+    before.tree.set_sizes(0, root, too_small);
     assert_eq!(scan_after_cleanup(&before, &report), None);
 }
 
 /// A tree of `count` nodes: `dirs` directories under the root, the rest files spread evenly.
 fn synthetic(count: usize, dirs: usize) -> Scan {
-    let node = |id: usize, parent: Option<usize>, kind, size: u64| FileNode {
-        id: id as NodeId,
-        parent_id: parent.map(|parent| parent as NodeId),
-        name: format!("entry-{id:07}").into(),
-        kind,
-        logical_size: size,
-        allocated_size: size,
-        modified_at: Some(SystemTime::UNIX_EPOCH),
-        identity: Some(crate::model::FileIdentity {
-            device_id: 1,
-            inode: id as u64,
-        }),
-        scan_status: ScanStatus::Ok,
+    let node = |id: usize, kind, size: u64| {
+        let meta = NodeMeta {
+            logical_size: size,
+            allocated_size: size,
+            modified_at: Some(SystemTime::UNIX_EPOCH),
+            identity: Some(FileIdentity {
+                device_id: 1,
+                inode: id as u64,
+            }),
+            ..NodeMeta::new(kind)
+        };
+        (format!("entry-{id:07}"), meta)
     };
-    let mut nodes = vec![node(0, None, FileKind::Directory, 0)];
-    let mut children_index = vec![Vec::new(); count];
-    for id in 1..=dirs {
-        nodes.push(node(id, Some(0), FileKind::Directory, 0));
-        children_index[0].push(id as NodeId);
+    // How many of the `count - 1 - dirs` files directory `dir` (1-based) holds.
+    let files = count - 1 - dirs;
+    let files_in = |dir: usize| (files / dirs + usize::from(dir <= files % dirs)) as u64;
+    let mut tree = FileTreeBuilder::with_capacity(PathBuf::from("/synthetic"), count, 0);
+    let (name, meta) = node(0, FileKind::Directory, 4096 * files as u64);
+    tree.push(None, name.as_ref(), meta);
+    for dir in 1..=dirs {
+        let (name, meta) = node(dir, FileKind::Directory, 4096 * files_in(dir));
+        tree.push(Some(0), name.as_ref(), meta);
     }
-    for id in dirs + 1..count {
-        let parent = 1 + (id - dirs - 1) % dirs;
-        nodes.push(node(id, Some(parent), FileKind::File, 4096));
-        children_index[parent].push(id as NodeId);
-        nodes[parent].logical_size += 4096;
-        nodes[parent].allocated_size += 4096;
-        nodes[0].logical_size += 4096;
-        nodes[0].allocated_size += 4096;
+    // The files of one directory follow one another, as the children of a node do.
+    for dir in 1..=dirs {
+        for _ in 0..files_in(dir) {
+            let (name, meta) = node(tree.len(), FileKind::File, 4096);
+            tree.push(Some(dir as NodeId), name.as_ref(), meta);
+        }
     }
+    assert_eq!(tree.len(), count);
     Scan {
-        tree: FileTree {
-            nodes,
-            root_id: 0,
-            root_path: PathBuf::from("/synthetic"),
-            children_index,
-            hard_links: Default::default(),
-        },
+        tree: tree.finish(),
         errors: Vec::new(),
         complete: true,
         scanned_at: SystemTime::UNIX_EPOCH,
@@ -586,8 +583,8 @@ fn synthetic_tree_updates_like_a_scanned_one() {
     let after =
         scan_after_cleanup(&before, &deleted(&before, Path::new("/synthetic"), &rels)).unwrap();
     // 3 directories of 99 files each.
-    assert_eq!(after.tree.nodes.len(), 10_001 - 3 * 100);
-    assert_eq!(after.tree.node(0).allocated_size, 4096 * (9900 - 3 * 99));
+    assert_eq!(after.tree.node_count(), 10_001 - 3 * 100);
+    assert_eq!(after.tree.node(0).allocated_size(), 4096 * (9900 - 3 * 99));
     let dir = TempDir::new().unwrap();
     let cached = CachedScan {
         tree: after.tree,
@@ -634,17 +631,17 @@ fn app_timing_of_the_update_on_a_million_nodes() {
     assert_eq!(saved.cache_error, None);
     println!("save_scan_after_cleanup (update and save to disk): {with_save:?}");
     // 10 directories of 999 files each.
-    assert_eq!(after.tree.nodes.len(), NODES - 10 * 1000);
-    let node = std::mem::size_of::<FileNode>();
+    assert_eq!(after.tree.node_count(), NODES - 10 * 1000);
     let extra = NODES * (std::mem::size_of::<NodeId>() + 1);
     println!(
         "scan_after_cleanup, {NODES} nodes, 10 subtrees removed: median {:?}, min {:?}, max {:?}",
         times[2], times[0], times[4]
     );
     println!(
-        "memory: the result is a second tree ({} nodes x {node} bytes + names + child lists); \
-         working memory on top of it is {} bytes ({} per node)",
-        after.tree.nodes.len(),
+        "memory: the result is a second tree ({} nodes, {} bytes); working memory on top of it \
+         is {} bytes ({} per node)",
+        after.tree.node_count(),
+        after.tree.heap_bytes(),
         extra,
         std::mem::size_of::<NodeId>() + 1
     );

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::model::{
-    Disposal, FileIdentity, FileNode, JunkCategory, ManagedAction, Regenerability, ScanStatus,
+    Disposal, FileIdentity, FileTreeBuilder, JunkCategory, ManagedAction, NodeMeta, Regenerability,
 };
 use crate::platform::DiskUsage;
 
@@ -195,18 +195,15 @@ fn skip_reason(report: &CleanupReport) -> &str {
     }
 }
 
-fn node(id: u32, parent_id: Option<u32>, path: &Path, allocated_size: u64) -> FileNode {
-    FileNode {
-        id,
-        parent_id,
-        name: path.file_name().unwrap().to_os_string(),
-        kind: lstat_kind(path),
+/// Adds the node of `path`, which exists on disk, to the tree being built.
+fn push(tree: &mut FileTreeBuilder, parent_id: Option<u32>, path: &Path, allocated_size: u64) {
+    let meta = NodeMeta {
         logical_size: allocated_size,
         allocated_size,
-        modified_at: None,
         identity: Some(lstat_identity(path).unwrap()),
-        scan_status: ScanStatus::Ok,
-    }
+        ..NodeMeta::new(lstat_kind(path))
+    };
+    tree.push(parent_id, path.file_name().unwrap(), meta);
 }
 
 fn candidate(node_id: u32, path: &Path, estimated: Option<u64>) -> JunkCandidate {
@@ -231,18 +228,11 @@ fn tree_with_cache_dir(root: &Path) -> (FileTree, PathBuf, PathBuf) {
     let file = dir.join("blob");
     fs::create_dir(&dir).unwrap();
     fs::write(&file, b"junk").unwrap();
-    let tree = FileTree {
-        nodes: vec![
-            node(0, None, root, 4096),
-            node(1, Some(0), &dir, 4096),
-            node(2, Some(1), &file, 1024),
-        ],
-        root_id: 0,
-        root_path: root.to_path_buf(),
-        children_index: vec![vec![1], vec![2], vec![]],
-        hard_links: Default::default(),
-    };
-    (tree, dir, file)
+    let mut tree = FileTreeBuilder::new(root.to_path_buf());
+    push(&mut tree, None, root, 4096);
+    push(&mut tree, Some(0), &dir, 4096);
+    push(&mut tree, Some(1), &file, 1024);
+    (tree.finish(), dir, file)
 }
 
 both_disposals! {

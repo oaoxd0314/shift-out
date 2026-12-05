@@ -8,7 +8,8 @@ use std::time::SystemTime;
 
 use super::paths::DataPaths;
 use crate::model::{
-    CleanupReport, FileNode, FileTree, HardLinks, ItemOutcome, NodeId, ScanError, ScanProgress,
+    CleanupReport, FileTree, FileTreeBuilder, HardLinks, ItemOutcome, NodeId, ScanError,
+    ScanProgress,
 };
 use crate::scanner::{self, ScanOptions};
 use crate::storage::scan_cache::{self, CachedScan};
@@ -140,7 +141,7 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
         return None;
     }
     let tree = &scan.tree;
-    let count = tree.nodes.len();
+    let count = tree.node_count();
     // How each node leaves the tree; `STAYS` for the others. Filled for the reported items
     // here and for everything below them in the pass that follows.
     const STAYS: u8 = 0;
@@ -153,7 +154,7 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
             ItemOutcome::Failed(_) => return None,
             ItemOutcome::Deleted | ItemOutcome::Trashed => {
                 let id = tree.find(&item.path)?;
-                let known = tree.node(id).identity;
+                let known = tree.node(id).identity();
                 let same = item.identity.is_none() || known.is_none() || item.identity == known;
                 if id == tree.root_id || !same {
                     return None;
@@ -175,10 +176,11 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
     // The removed items that are not inside another removed item.
     let mut tops = Vec::new();
     let mut kept: usize = 0;
-    for (index, node) in tree.nodes.iter().enumerate() {
-        let inherited = match node.parent_id {
-            // A parent that does not come first is not the scanner's shape.
-            Some(parent) if parent as usize >= index => return None,
+    // The bytes the names of the nodes that stay take, so the new tree is allocated once.
+    let mut kept_name_bytes: usize = 0;
+    for (index, node) in tree.nodes().enumerate() {
+        // A parent always comes before its children, so its fate is known here.
+        let inherited = match node.parent_id() {
             Some(parent) => leaves[parent as usize],
             None => STAYS,
         };
@@ -195,36 +197,31 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
         }
         new_id[index] = kept as NodeId;
         kept += 1;
+        kept_name_bytes += node.name().len();
     }
 
-    let mut nodes: Vec<FileNode> = Vec::with_capacity(kept);
-    let mut children_index = Vec::with_capacity(kept);
-    for (index, node) in tree.nodes.iter().enumerate() {
-        if new_id[index] == GONE {
+    // The nodes that stay, in their order. What is left of a node's children still follows
+    // one right after the other, which is what the builder asks for.
+    let mut after = FileTreeBuilder::with_capacity(tree.root_path.clone(), kept, kept_name_bytes);
+    for node in tree.nodes() {
+        if new_id[node.id() as usize] == GONE {
             continue;
         }
-        let mut node = node.clone();
-        node.id = new_id[index];
-        node.parent_id = node.parent_id.map(|parent| new_id[parent as usize]);
-        nodes.push(node);
-        let children = tree.children_index.get(index)?;
-        children_index.push(
-            children
-                .iter()
-                .map(|&child| new_id[child as usize])
-                .filter(|&child| child != GONE)
-                .collect(),
-        );
+        let parent = node.parent_id().map(|parent| new_id[parent as usize]);
+        after.try_push(parent, node.name(), node.meta()).ok()?;
     }
+    let mut after = after.finish();
     for top in tops {
-        let gone = &tree.nodes[top];
-        let mut ancestor = gone.parent_id;
+        let gone = tree.node(top as NodeId);
+        let mut ancestor = gone.parent_id();
         while let Some(old) = ancestor {
-            let node = &mut nodes[new_id[old as usize] as usize];
+            let id = new_id[old as usize];
+            let node = after.node(id);
             // Totals that do not hold their own parts are not something to guess from.
-            node.logical_size = node.logical_size.checked_sub(gone.logical_size)?;
-            node.allocated_size = node.allocated_size.checked_sub(gone.allocated_size)?;
-            ancestor = tree.nodes[old as usize].parent_id;
+            let logical = node.logical_size().checked_sub(gone.logical_size())?;
+            let allocated = node.allocated_size().checked_sub(gone.allocated_size())?;
+            after.set_sizes(id, logical, allocated);
+            ancestor = tree.node(old).parent_id();
         }
     }
 
@@ -249,15 +246,16 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
         let carrier = file.names[0] as usize;
         if new_id[carrier] == GONE {
             let (logical, allocated) = {
-                let was = &tree.nodes[carrier];
-                (was.logical_size, was.allocated_size)
+                let was = tree.node(carrier as NodeId);
+                (was.logical_size(), was.allocated_size())
             };
             let mut heir = Some(names[start]);
             while let Some(id) = heir {
-                let node = &mut nodes[id as usize];
-                node.logical_size = node.logical_size.checked_add(logical)?;
-                node.allocated_size = node.allocated_size.checked_add(allocated)?;
-                heir = node.parent_id;
+                let node = after.node(id);
+                heir = node.parent_id();
+                let logical = node.logical_size().checked_add(logical)?;
+                let allocated = node.allocated_size().checked_add(allocated)?;
+                after.set_sizes(id, logical, allocated);
             }
         }
         let link_count = file.link_count.saturating_sub(deleted).max(staying as u64);
@@ -273,19 +271,15 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
     for (link_count, start, staying) in files {
         hard_links.push(link_count, &names[start..start + staying]);
     }
+    hard_links.shrink_to_fit();
 
     let errors = scan.errors.iter().filter(|error| {
         let inside = |removed: &&Path| error.path.starts_with(removed);
         !removed_paths.iter().any(inside)
     });
+    after.hard_links = hard_links;
     Some(Scan {
-        tree: FileTree {
-            nodes,
-            root_id: new_id[tree.root_id as usize],
-            root_path: tree.root_path.clone(),
-            children_index,
-            hard_links,
-        },
+        tree: after,
         errors: errors.cloned().collect(),
         complete: scan.complete,
         scanned_at: scan.scanned_at,

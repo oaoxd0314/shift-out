@@ -2,11 +2,9 @@ use std::time::Instant;
 
 use super::*;
 
-fn node(id: NodeId, parent_id: Option<NodeId>, name: &[u8], kind: FileKind) -> FileNode {
-    FileNode {
-        id,
-        parent_id,
-        name: OsString::from_vec(name.to_vec()),
+/// What node `id` holds, unless a test says otherwise.
+fn meta(id: NodeId, kind: FileKind) -> NodeMeta {
+    NodeMeta {
         kind,
         logical_size: 1000 + u64::from(id),
         allocated_size: 4096 * (u64::from(id) + 1),
@@ -19,67 +17,65 @@ fn node(id: NodeId, parent_id: Option<NodeId>, name: &[u8], kind: FileKind) -> F
     }
 }
 
+/// The tree of these nodes, pushed in this order under `ROOT`.
+fn tree_of(nodes: &[(Option<NodeId>, &[u8], NodeMeta)]) -> FileTree {
+    let mut tree = FileTreeBuilder::new(PathBuf::from(ROOT));
+    for (parent, name, meta) in nodes {
+        tree.push(*parent, OsStr::from_bytes(name), *meta);
+    }
+    tree.finish()
+}
+
 const ROOT: &str = "/scan/root";
 
-/// root(0) ─ sub(1) ─ deep(2) ─ a.txt(3)
-///         │         └ <non-UTF-8>(4)
+/// root(0) ─ sub(1) ─ hard(9)    second name of a.txt, 0 bytes; the file has 3 links
+///         │         └ lone(10)  a file with 2 links whose other name is not in the tree
+///         ├ deep(2)     an empty directory
+///         ├ a.txt(3)
+///         ├ <non-UTF-8>(4)
 ///         ├ denied(5)   PermissionDenied, no identity
 ///         ├ broken(6)   Error, no mtime
 ///         ├ link(7)     symlink, mtime before the epoch
-///         ├ sock(8)     Other, u64::MAX sizes
-///         ├ hard(9)     second name of a.txt, 0 bytes; the file has 3 links
-///         └ lone(10)    a file with 2 links whose other name is not in the tree
+///         └ sock(8)     Other, u64::MAX sizes, on another device
 fn sample() -> CachedScan {
-    let mut nodes = vec![
-        node(0, None, b"root", FileKind::Directory),
-        node(1, Some(0), b"sub", FileKind::Directory),
-        node(2, Some(1), b"deep", FileKind::Directory),
-        node(3, Some(2), b"a.txt", FileKind::File),
-        node(4, Some(1), b"caf\xe9-\xff\xfe", FileKind::File),
-        node(5, Some(0), b"denied", FileKind::Directory),
-        node(6, Some(0), b"broken", FileKind::Directory),
-        node(7, Some(0), b"link", FileKind::Symlink),
-        node(8, Some(0), b"sock", FileKind::Other),
-        node(9, Some(0), b"hard", FileKind::File),
-        node(10, Some(0), b"lone", FileKind::File),
+    let shape: [(Option<NodeId>, &[u8], FileKind); 11] = [
+        (None, b"root", FileKind::Directory),
+        (Some(0), b"sub", FileKind::Directory),
+        (Some(0), b"deep", FileKind::Directory),
+        (Some(0), b"a.txt", FileKind::File),
+        (Some(0), b"caf\xe9-\xff\xfe", FileKind::File),
+        (Some(0), b"denied", FileKind::Directory),
+        (Some(0), b"broken", FileKind::Directory),
+        (Some(0), b"link", FileKind::Symlink),
+        (Some(0), b"sock", FileKind::Other),
+        (Some(1), b"hard", FileKind::File),
+        (Some(1), b"lone", FileKind::File),
     ];
-    nodes[9].identity = nodes[3].identity;
-    nodes[9].logical_size = 0;
-    nodes[9].allocated_size = 0;
+    let mut nodes: Vec<(Option<NodeId>, &[u8], NodeMeta)> = (0..)
+        .zip(shape)
+        .map(|(id, (parent, name, kind))| (parent, name, meta(id, kind)))
+        .collect();
+    nodes[9].2.identity = nodes[3].2.identity;
+    nodes[9].2.logical_size = 0;
+    nodes[9].2.allocated_size = 0;
     let mut hard_links = HardLinks::default();
     hard_links.push(3, &[3, 9]);
     hard_links.push(2, &[10]);
-    nodes[5].scan_status = ScanStatus::PermissionDenied;
-    nodes[5].identity = None;
-    nodes[6].scan_status = ScanStatus::Error;
-    nodes[6].modified_at = None;
-    nodes[7].modified_at = Some(UNIX_EPOCH - Duration::new(86_400, 5));
-    nodes[8].logical_size = u64::MAX;
-    nodes[8].allocated_size = u64::MAX;
-    nodes[8].identity = Some(FileIdentity {
+    nodes[5].2.scan_status = ScanStatus::PermissionDenied;
+    nodes[5].2.identity = None;
+    nodes[6].2.scan_status = ScanStatus::Error;
+    nodes[6].2.modified_at = None;
+    nodes[7].2.modified_at = Some(UNIX_EPOCH - Duration::new(86_400, 5));
+    nodes[8].2.logical_size = u64::MAX;
+    nodes[8].2.allocated_size = u64::MAX;
+    nodes[8].2.identity = Some(FileIdentity {
         device_id: u64::MAX,
         inode: 0,
     });
+    let mut tree = tree_of(&nodes);
+    tree.hard_links = hard_links;
     CachedScan {
-        tree: FileTree {
-            nodes,
-            root_id: 0,
-            root_path: PathBuf::from(ROOT),
-            children_index: vec![
-                vec![1, 5, 6, 7, 8, 9, 10],
-                vec![2, 4],
-                vec![3],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-            ],
-            hard_links,
-        },
+        tree,
         errors: vec![
             ScanError {
                 path: PathBuf::from("/scan/root/denied"),
@@ -113,7 +109,7 @@ fn loaded(dir: &tempfile::TempDir) -> Option<CachedScan> {
 fn scan_cache_round_trips_every_field() {
     let (dir, _, _) = saved();
     let scan = sample();
-    assert!(scan.tree.nodes[4].name.to_str().is_none());
+    assert!(scan.tree.node(4).name().to_str().is_none());
 
     assert_eq!(scan.tree.hard_links.len(), 2);
     assert_eq!(loaded(&dir), Some(scan.clone()));
@@ -126,9 +122,7 @@ fn scan_cache_round_trips_every_field() {
 
     // An empty scan of a root that could not be read, complete, no errors.
     let mut minimal = scan;
-    minimal.tree.nodes.truncate(1);
-    minimal.tree.children_index = vec![vec![]];
-    minimal.tree.hard_links = HardLinks::default();
+    minimal.tree = tree_of(&[(None, b"root", meta(0, FileKind::Directory))]);
     minimal.errors.clear();
     minimal.complete = true;
     minimal.scanned_at = UNIX_EPOCH;
@@ -248,7 +242,7 @@ fn scan_cache_hard_link_table_that_does_not_fit_the_nodes_is_none() {
             tree.hard_links.push(2, &[2]);
         }),
         ("a second name that has bytes", |tree| {
-            tree.nodes[9].allocated_size = 4096;
+            tree.set_sizes(9, 0, 4096);
         }),
         ("a link count of 1", |tree| {
             tree.hard_links = HardLinks::default();
@@ -349,7 +343,7 @@ fn scan_cache_changed_size_with_a_consistent_structure_is_none() {
 
     // Without the checksum the same file decodes: only the checksum catches this.
     let decoded = decode(&mut &corrupt[..], corrupt.len() as u64, Path::new(ROOT));
-    assert_eq!(decoded.unwrap().0.tree.nodes[3].logical_size, 1002);
+    assert_eq!(decoded.unwrap().0.tree.node(3).logical_size(), 1002);
 }
 
 #[test]
@@ -453,6 +447,42 @@ fn scan_cache_corrupted_parent_id_is_none() {
 }
 
 #[test]
+fn scan_cache_children_that_are_not_consecutive_are_none() {
+    let (dir, path, bytes) = saved();
+    // Node 10 is encoded as [parent + 1 = 2][name length 4]"lone"...: a child of node 1, right
+    // after node 9, the other child of node 1.
+    let at = bytes
+        .windows(6)
+        .position(|window| window == b"\x02\x04lone")
+        .unwrap();
+    let with_parent = |parent: u8| {
+        let mut changed = bytes[..bytes.len() - CHECKSUM_BYTES as usize].to_vec();
+        changed[at] = parent + 1;
+        let checksum = fnv1a(FNV_OFFSET, &changed);
+        changed.extend_from_slice(&checksum.to_le_bytes());
+        changed
+    };
+    // As a child of node 0 it comes after node 9, which is not a child of node 0, while the
+    // other children of node 0 are the nodes 1 to 8: a well-formed file with a correct
+    // checksum, and a parent that exists and comes first, but not a tree.
+    let apart = with_parent(0);
+    fs::write(&path, &apart).unwrap();
+    assert_eq!(loaded(&dir), None);
+    let why = decode(&mut &apart[..], apart.len() as u64, Path::new(ROOT)).unwrap_err();
+    assert_eq!(
+        why.to_string(),
+        "the children of a node are not consecutive"
+    );
+
+    // As the first child of node 9 it is in its place: the same rewrite loads.
+    fs::write(&path, with_parent(9)).unwrap();
+    let moved = loaded(&dir).unwrap().tree;
+    assert_eq!(moved.children(9), 10..11);
+    assert_eq!(moved.children(1), 9..10);
+    assert_eq!(moved.children(0), 1..9);
+}
+
+#[test]
 fn scan_cache_never_panics_or_over_allocates_on_garbage() {
     let (dir, path, bytes) = saved();
     // Every single-byte corruption either fails cleanly or decodes to some consistent tree.
@@ -527,11 +557,11 @@ fn scan_cache_remove_deletes_the_file_and_is_a_no_op_when_absent() {
 #[test]
 fn scan_cache_refuses_to_save_a_tree_it_could_not_read_back() {
     let dir = tempfile::tempdir().unwrap();
-    let broken: [fn(&mut FileTree); 4] = [
-        |tree| tree.nodes[3].id = 7,
-        |tree| tree.nodes[1].parent_id = Some(2),
-        |tree| tree.children_index[0] = vec![5, 1, 6, 7, 8],
+    // A tree whose nodes do not hang together cannot be made (`FileTreeBuilder`), so what is
+    // left to refuse is what a tree's public fields can be set to.
+    let broken: [fn(&mut FileTree); 2] = [
         |tree| tree.root_id = 1,
+        |tree| tree.hard_links.push(2, &[2]),
     ];
     for break_it in broken {
         let mut scan = sample();
@@ -551,34 +581,27 @@ fn scan_cache_refuses_to_save_a_tree_it_could_not_read_back() {
 fn scan_cache_million_nodes_save_and_load() {
     const DIRS: u32 = 1000;
     const FILES_PER_DIR: u32 = 999;
-    let mut nodes = vec![node(0, None, b"root", FileKind::Directory)];
-    let mut children_index = vec![Vec::new()];
+    const NODES: usize = 1 + (DIRS + DIRS * FILES_PER_DIR) as usize;
+    let mut tree = FileTreeBuilder::with_capacity(PathBuf::from(ROOT), NODES, 0);
+    tree.push(None, OsStr::new("root"), meta(0, FileKind::Directory));
     for dir in 0..DIRS {
-        let dir_id = nodes.len() as NodeId;
         let name = format!("com.example.cache-{dir:04}");
-        nodes.push(node(dir_id, Some(0), name.as_bytes(), FileKind::Directory));
-        children_index.push(Vec::new());
-        children_index[0].push(dir_id);
+        tree.push(Some(0), name.as_ref(), meta(1 + dir, FileKind::Directory));
+    }
+    // The files of one directory follow one another, as the children of a node do.
+    for dir_id in 1..=DIRS {
         for file in 0..FILES_PER_DIR {
-            let id = nodes.len() as NodeId;
+            let id = tree.len() as NodeId;
             let name = format!(
                 "{:016x}-{file:03}.blob",
                 u64::from(id) * 0x9e37_79b9_7f4a_7c15
             );
-            nodes.push(node(id, Some(dir_id), name.as_bytes(), FileKind::File));
-            children_index.push(Vec::new());
-            children_index[dir_id as usize].push(id);
+            tree.push(Some(dir_id), name.as_ref(), meta(id, FileKind::File));
         }
     }
-    assert_eq!(nodes.len(), 1_000_001);
+    assert_eq!(tree.len(), 1_000_001);
     let scan = CachedScan {
-        tree: FileTree {
-            nodes,
-            root_id: 0,
-            root_path: PathBuf::from(ROOT),
-            children_index,
-            hard_links: HardLinks::default(),
-        },
+        tree: tree.finish(),
         errors: Vec::new(),
         complete: true,
         scanned_at: SystemTime::now(),
@@ -596,9 +619,11 @@ fn scan_cache_million_nodes_save_and_load() {
     let load_time = start.elapsed();
 
     eprintln!(
-        "scan cache, {} nodes: save {save_time:?}, load {load_time:?}, file {size} bytes ({:.1} bytes/node)",
-        scan.tree.nodes.len(),
-        size as f64 / scan.tree.nodes.len() as f64
+        "scan cache, {} nodes: save {save_time:?}, load {load_time:?}, file {size} bytes ({:.1} \
+         bytes/node); the loaded tree holds {} bytes of memory",
+        scan.tree.node_count(),
+        size as f64 / scan.tree.node_count() as f64,
+        back.tree.heap_bytes()
     );
     assert!(back == scan);
 }

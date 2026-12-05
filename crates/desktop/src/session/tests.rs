@@ -243,7 +243,7 @@ impl Env {
                     reasons: vec!["matched a test rule".into()],
                     side_effect: format!("side effect of {rel}"),
                     regenerability,
-                    estimated_reclaimable_bytes: Some(result.tree.node(node_id).allocated_size),
+                    estimated_reclaimable_bytes: Some(result.tree.node(node_id).allocated_size()),
                     cleanup_strategy,
                 })
             })
@@ -1440,7 +1440,7 @@ fn a_run_updates_the_scan_in_memory_and_never_walks_the_disk() {
             before
                 .tree
                 .node(before.tree.find(path).unwrap())
-                .allocated_size
+                .allocated_size()
         })
         .sum();
     assert!(removed_bytes > 0);
@@ -1516,11 +1516,11 @@ fn a_run_updates_the_scan_in_memory_and_never_walks_the_disk() {
     // (directory times aside: the folder that lost its children has a new one on disk).
     fs::remove_dir_all(added.parent().unwrap()).unwrap();
     let walked = env.scan();
-    assert_eq!(walked.tree.nodes.len(), fresh.tree().nodes.len());
-    for (ours, theirs) in fresh.tree().nodes.iter().zip(&walked.tree.nodes) {
+    assert_eq!(walked.tree.node_count(), fresh.tree().node_count());
+    for (ours, theirs) in fresh.tree().nodes().zip(walked.tree.nodes()) {
         assert_eq!(
-            (&ours.name, ours.parent_id, ours.allocated_size),
-            (&theirs.name, theirs.parent_id, theirs.allocated_size)
+            (ours.name(), ours.parent_id(), ours.allocated_size()),
+            (theirs.name(), theirs.parent_id(), theirs.allocated_size())
         );
     }
     // And the next cleanup can start from here.

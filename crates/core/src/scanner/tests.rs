@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, Permissions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::model::NodeRef;
 
 fn run(root: &Path) -> ScanResult {
     scan(
@@ -25,7 +27,7 @@ fn write(path: &Path, len: usize) {
         .unwrap();
 }
 
-fn node<'a>(result: &'a ScanResult, path: &Path) -> &'a FileNode {
+fn node<'a>(result: &'a ScanResult, path: &Path) -> NodeRef<'a> {
     let id = result
         .tree
         .find(path)
@@ -34,12 +36,11 @@ fn node<'a>(result: &'a ScanResult, path: &Path) -> &'a FileNode {
 }
 
 fn assert_invariants(tree: &FileTree) {
-    assert_eq!(tree.nodes.len(), tree.children_index.len());
-    for (i, n) in tree.nodes.iter().enumerate() {
-        assert_eq!(n.id as usize, i);
-        for &child in tree.children(n.id) {
-            assert_eq!(tree.node(child).parent_id, Some(n.id));
-            assert!(child > n.id, "a child has a larger id than its parent");
+    for (i, n) in tree.nodes().enumerate() {
+        assert_eq!(n.id() as usize, i);
+        for child in tree.children(n.id()) {
+            assert_eq!(tree.node(child).parent_id(), Some(n.id()));
+            assert!(child > n.id(), "a child has a larger id than its parent");
         }
     }
     assert_eq!(tree.check_hard_links(), Ok(()));
@@ -50,46 +51,45 @@ fn assert_invariants(tree: &FileTree) {
 /// read level by level, so the first children of the nodes ascend with the nodes.
 fn assert_canonical_order(tree: &FileTree) {
     let mut next = 1;
-    for node in &tree.nodes {
-        let children = tree.children(node.id);
-        for (position, &child) in children.iter().enumerate() {
+    for node in tree.nodes() {
+        let children = tree.children(node.id());
+        for (position, child) in children.clone().enumerate() {
             assert_eq!(child, next + position as NodeId, "ids are level by level");
         }
         next += children.len() as NodeId;
-        let names: Vec<_> = children.iter().map(|&c| &tree.node(c).name).collect();
+        let names: Vec<_> = children.map(|c| tree.node(c).name()).collect();
         assert!(
             names.windows(2).all(|pair| pair[0] < pair[1]),
             "children of {:?} are sorted by name",
-            tree.path_of(node.id)
+            tree.path_of(node.id())
         );
     }
-    assert_eq!(next as usize, tree.nodes.len());
+    assert_eq!(next as usize, tree.node_count());
 }
 
 /// Kind and sizes of every node by its path below the root: what a scan says about a tree,
 /// without the things that differ between two copies of it (ids of inodes, times).
 fn sizes_by_path(tree: &FileTree) -> BTreeMap<PathBuf, (FileKind, u64, u64)> {
     let mut sizes = BTreeMap::new();
-    for node in &tree.nodes {
-        let path = tree.path_of(node.id);
+    for node in tree.nodes() {
+        let path = tree.path_of(node.id());
         let below = path.strip_prefix(&tree.root_path).unwrap().to_path_buf();
         // A directory's own blocks depend on how it was filled; leave them out by taking
         // the sum of what is below it.
-        let allocated = match node.kind {
-            FileKind::Directory => allocated_below(tree, node.id),
-            _ => node.allocated_size,
+        let allocated = match node.kind() {
+            FileKind::Directory => allocated_below(tree, node.id()),
+            _ => node.allocated_size(),
         };
-        sizes.insert(below, (node.kind, node.logical_size, allocated));
+        sizes.insert(below, (node.kind(), node.logical_size(), allocated));
     }
     sizes
 }
 
 fn allocated_below(tree: &FileTree, dir: NodeId) -> u64 {
     tree.children(dir)
-        .iter()
-        .map(|&child| match tree.node(child).kind {
+        .map(|child| match tree.node(child).kind() {
             FileKind::Directory => allocated_below(tree, child),
-            _ => tree.node(child).allocated_size,
+            _ => tree.node(child).allocated_size(),
         })
         .sum()
 }
@@ -123,22 +123,22 @@ fn scanner_nested_dirs_aggregate() {
     assert!(result.errors.is_empty());
     assert_invariants(&result.tree);
     assert_eq!(result.tree.root_path, root);
-    assert_eq!(result.tree.nodes.len(), 8);
+    assert_eq!(result.tree.node_count(), 8);
 
-    assert_eq!(node(&result, &root.join("a/b/c")).logical_size, 300);
-    assert_eq!(node(&result, &root.join("a/b")).logical_size, 20_300);
-    assert_eq!(node(&result, &root.join("a")).logical_size, 25_300);
+    assert_eq!(node(&result, &root.join("a/b/c")).logical_size(), 300);
+    assert_eq!(node(&result, &root.join("a/b")).logical_size(), 20_300);
+    assert_eq!(node(&result, &root.join("a")).logical_size(), 25_300);
     let root_node = result.tree.node(result.tree.root_id);
-    assert_eq!(root_node.kind, FileKind::Directory);
-    assert_eq!(root_node.logical_size, 26_300);
-    assert!(root_node.allocated_size >= 26_300);
+    assert_eq!(root_node.kind(), FileKind::Directory);
+    assert_eq!(root_node.logical_size(), 26_300);
+    assert!(root_node.allocated_size() >= 26_300);
 
     let file = node(&result, &root.join("a/b/two.bin"));
-    assert_eq!(file.kind, FileKind::File);
-    assert_eq!(file.logical_size, 20_000);
-    assert!(file.allocated_size >= 20_000);
-    assert!(file.identity.is_some());
-    assert!(file.modified_at.is_some());
+    assert_eq!(file.kind(), FileKind::File);
+    assert_eq!(file.logical_size(), 20_000);
+    assert!(file.allocated_size() >= 20_000);
+    assert!(file.identity().is_some());
+    assert!(file.modified_at().is_some());
 }
 
 #[test]
@@ -150,10 +150,10 @@ fn scanner_empty_dir() {
     assert!(result.complete);
     assert_invariants(&result.tree);
     let empty = node(&result, &tmp.path().join("empty"));
-    assert_eq!(empty.kind, FileKind::Directory);
-    assert_eq!(empty.logical_size, 0);
-    assert_eq!(empty.scan_status, ScanStatus::Ok);
-    assert!(result.tree.children(empty.id).is_empty());
+    assert_eq!(empty.kind(), FileKind::Directory);
+    assert_eq!(empty.logical_size(), 0);
+    assert_eq!(empty.scan_status(), ScanStatus::Ok);
+    assert!(result.tree.children(empty.id()).is_empty());
 }
 
 #[test]
@@ -170,16 +170,16 @@ fn scanner_symlink_not_followed() {
     let result = run(&scanned);
     assert!(result.complete);
     let link = node(&result, &scanned.join("link"));
-    assert_eq!(link.kind, FileKind::Symlink);
-    assert!(result.tree.children(link.id).is_empty());
+    assert_eq!(link.kind(), FileKind::Symlink);
+    assert!(result.tree.children(link.id()).is_empty());
     assert_eq!(
-        link.logical_size,
+        link.logical_size(),
         fs::symlink_metadata(scanned.join("link")).unwrap().len()
     );
-    assert_eq!(result.tree.nodes.len(), 3);
+    assert_eq!(result.tree.node_count(), 3);
     let root = result.tree.node(result.tree.root_id);
-    assert_eq!(root.logical_size, 100 + link.logical_size);
-    assert!(root.allocated_size < 1_000_000);
+    assert_eq!(root.logical_size(), 100 + link.logical_size());
+    assert!(root.allocated_size() < 1_000_000);
 }
 
 #[test]
@@ -191,21 +191,21 @@ fn scanner_hard_link_counted_once() {
 
     let result = run(root);
     assert!(result.complete);
-    assert_eq!(result.tree.nodes.len(), 3);
+    assert_eq!(result.tree.node_count(), 3);
     let orig = node(&result, &root.join("orig.bin"));
     let alias = node(&result, &root.join("alias.bin"));
-    assert_eq!(orig.identity, alias.identity);
+    assert_eq!(orig.identity(), alias.identity());
     // Both names are in one directory: the one that sorts first carries the bytes, although
     // the other one was created first.
-    assert_eq!((alias.logical_size, orig.logical_size), (50_000, 0));
-    assert!(alias.allocated_size >= 50_000);
-    assert_eq!(orig.allocated_size, 0);
+    assert_eq!((alias.logical_size(), orig.logical_size()), (50_000, 0));
+    assert!(alias.allocated_size() >= 50_000);
+    assert_eq!(orig.allocated_size(), 0);
 
     let root_node = result.tree.node(result.tree.root_id);
-    assert_eq!(root_node.logical_size, 50_000);
+    assert_eq!(root_node.logical_size(), 50_000);
     assert_eq!(
-        root_node.allocated_size,
-        alias.allocated_size + fs::metadata(root).unwrap().blocks() * 512
+        root_node.allocated_size(),
+        alias.allocated_size() + fs::metadata(root).unwrap().blocks() * 512
     );
     assert_eq!(
         links_by_path(&result.tree),
@@ -300,20 +300,30 @@ fn scanner_hard_link_attribution_does_not_depend_on_creation_order() {
         assert_eq!(sizes_by_path(&other.tree), sizes);
         assert_eq!(links_by_path(&other.tree), expected_links);
         // The same content gives the same ids, node for node.
-        assert_eq!(first.tree.nodes.len(), other.tree.nodes.len());
+        assert_eq!(first.tree.node_count(), other.tree.node_count());
         // The root's own name is the tempdir's.
-        for (ours, theirs) in first.tree.nodes.iter().zip(&other.tree.nodes).skip(1) {
+        for (ours, theirs) in first.tree.nodes().zip(other.tree.nodes()).skip(1) {
             assert_eq!(
-                (&ours.name, ours.parent_id, ours.kind, ours.logical_size),
                 (
-                    &theirs.name,
-                    theirs.parent_id,
-                    theirs.kind,
-                    theirs.logical_size
+                    ours.name(),
+                    ours.parent_id(),
+                    ours.kind(),
+                    ours.logical_size()
+                ),
+                (
+                    theirs.name(),
+                    theirs.parent_id(),
+                    theirs.kind(),
+                    theirs.logical_size()
                 )
             );
         }
-        assert_eq!(first.tree.children_index, other.tree.children_index);
+        for node in first.tree.nodes() {
+            assert_eq!(
+                first.tree.children(node.id()),
+                other.tree.children(node.id())
+            );
+        }
     }
     assert_eq!(links_by_path(&first.tree), expected_links);
 
@@ -346,10 +356,13 @@ fn scanner_shallowest_name_carries_and_a_name_outside_the_root_is_counted_by_the
     assert!(result.complete);
     assert_invariants(&result.tree);
     assert_canonical_order(&result.tree);
-    assert_eq!(node(&result, &root.join("zz/last")).logical_size, 8000);
-    assert_eq!(node(&result, &root.join("a/deep/er/first")).logical_size, 0);
-    assert_eq!(node(&result, &root.join("a")).logical_size, 0);
-    assert_eq!(node(&result, &root.join("zz/solo")).logical_size, 500);
+    assert_eq!(node(&result, &root.join("zz/last")).logical_size(), 8000);
+    assert_eq!(
+        node(&result, &root.join("a/deep/er/first")).logical_size(),
+        0
+    );
+    assert_eq!(node(&result, &root.join("a")).logical_size(), 0);
+    assert_eq!(node(&result, &root.join("zz/solo")).logical_size(), 500);
     assert_eq!(
         links_by_path(&result.tree),
         [
@@ -388,8 +401,7 @@ fn scanner_orders_a_directory_by_name_whatever_the_file_system_lists() {
     let listed: Vec<_> = result
         .tree
         .children(result.tree.root_id)
-        .iter()
-        .map(|&child| result.tree.node(child).name.to_str().unwrap())
+        .map(|child| result.tree.node(child).name().to_str().unwrap())
         .collect();
     let mut sorted = names.to_vec();
     sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -417,14 +429,14 @@ fn scanner_unreadable_dir_reported_and_siblings_scanned() {
     assert!(!result.errors[0].message.is_empty());
 
     let locked_node = node(&result, &locked);
-    assert_eq!(locked_node.scan_status, ScanStatus::PermissionDenied);
-    assert!(result.tree.children(locked_node.id).is_empty());
+    assert_eq!(locked_node.scan_status(), ScanStatus::PermissionDenied);
+    assert!(result.tree.children(locked_node.id()).is_empty());
     assert_eq!(
-        node(&result, &root.join("open/visible.bin")).logical_size,
+        node(&result, &root.join("open/visible.bin")).logical_size(),
         4321
     );
     assert_eq!(
-        node(&result, &root.join("open")).scan_status,
+        node(&result, &root.join("open")).scan_status(),
         ScanStatus::Ok
     );
     assert_invariants(&result.tree);
@@ -447,7 +459,7 @@ fn scanner_cancel_before_start() {
     );
     assert!(started.elapsed().as_millis() < 500);
     assert!(!result.complete);
-    assert_eq!(result.tree.nodes.len(), 1);
+    assert_eq!(result.tree.node_count(), 1);
     assert_eq!(result.tree.root_path, root);
     assert_invariants(&result.tree);
     assert_eq!(calls, 1);
@@ -483,7 +495,7 @@ fn scanner_cancel_inside_a_large_directory_stops_before_the_rest() {
 
     assert!(!result.complete);
     assert!(result.errors.is_empty());
-    let visited = result.tree.nodes.len() - 1;
+    let visited = result.tree.node_count() - 1;
     assert!(
         (1..=CANCEL_INTERVAL).contains(&visited),
         "visited {visited} of {FILES}"
@@ -492,12 +504,14 @@ fn scanner_cancel_inside_a_large_directory_stops_before_the_rest() {
     assert_invariants(&result.tree);
     let root_node = result.tree.node(result.tree.root_id);
     assert_eq!(result.tree.children(result.tree.root_id).len(), visited);
-    assert_eq!(root_node.logical_size, 10 * visited as u64);
+    assert_eq!(root_node.logical_size(), 10 * visited as u64);
     assert_eq!(
-        root_node.allocated_size,
-        result.tree.nodes[1..]
-            .iter()
-            .map(|n| n.allocated_size)
+        root_node.allocated_size(),
+        result
+            .tree
+            .nodes()
+            .skip(1)
+            .map(|n| n.allocated_size())
             .sum::<u64>()
             + fs::metadata(root).unwrap().blocks() * 512
     );
@@ -532,21 +546,21 @@ fn scanner_directory_on_another_device_is_listed_but_not_entered() {
     assert!(stay.complete);
     assert_invariants(&stay.tree);
     let mount = node(&stay, &root.join("mount"));
-    assert_eq!(mount.kind, FileKind::Directory);
-    assert_eq!(mount.logical_size, 0);
-    assert!(stay.tree.children(mount.id).is_empty());
+    assert_eq!(mount.kind(), FileKind::Directory);
+    assert_eq!(mount.logical_size(), 0);
+    assert!(stay.tree.children(mount.id()).is_empty());
     assert!(stay.tree.find(&root.join("mount/inner")).is_none());
-    assert_eq!(node(&stay, &root.join("local")).logical_size, 100);
-    assert_eq!(stay.tree.node(stay.tree.root_id).logical_size, 100);
+    assert_eq!(node(&stay, &root.join("local")).logical_size(), 100);
+    assert_eq!(stay.tree.node(stay.tree.root_id).logical_size(), 100);
 
     let cross = scan_as(true);
     assert!(cross.complete);
     assert_invariants(&cross.tree);
     assert_eq!(
-        node(&cross, &root.join("mount/inner/b.bin")).logical_size,
+        node(&cross, &root.join("mount/inner/b.bin")).logical_size(),
         200
     );
-    assert_eq!(cross.tree.node(cross.tree.root_id).logical_size, 300);
+    assert_eq!(cross.tree.node(cross.tree.root_id).logical_size(), 300);
 }
 
 #[test]
@@ -555,8 +569,8 @@ fn scanner_missing_root_is_error() {
     let result = run(&tmp.path().join("nope"));
     assert!(!result.complete);
     assert_eq!(result.errors.len(), 1);
-    assert_eq!(result.tree.nodes.len(), 1);
-    assert_eq!(result.tree.nodes[0].scan_status, ScanStatus::Error);
+    assert_eq!(result.tree.node_count(), 1);
+    assert_eq!(result.tree.node(0).scan_status(), ScanStatus::Error);
     assert_invariants(&result.tree);
 }
 
@@ -596,14 +610,14 @@ fn scanner_allocated_matches_du() {
 
     println!(
         "scanner allocated_size = {} bytes, du -sk x1024 = {} bytes, logical_size = {} bytes",
-        root_node.allocated_size,
+        root_node.allocated_size(),
         du_kib * 1024,
-        root_node.logical_size
+        root_node.logical_size()
     );
     // du -sk rounds the 512-byte block total up to whole KiB; apply the same rounding.
-    assert_eq!(root_node.allocated_size.div_ceil(1024), du_kib);
-    assert!(root_node.logical_size > 16 * 1024 * 1024);
-    assert!(root_node.allocated_size < 16 * 1024 * 1024);
+    assert_eq!(root_node.allocated_size().div_ceil(1024), du_kib);
+    assert!(root_node.logical_size() > 16 * 1024 * 1024);
+    assert!(root_node.allocated_size() < 16 * 1024 * 1024);
 }
 
 // --- several reader threads ---
@@ -722,7 +736,7 @@ fn scanner_tree_is_identical_for_every_thread_count_and_every_run() {
     assert_canonical_order(&reference.tree);
     // The tree has what was put there.
     assert!(!reference.complete);
-    assert!(reference.tree.nodes.len() > 1500 + 72 + 28);
+    assert!(reference.tree.node_count() > 1500 + 72 + 28);
     assert_eq!(
         links_by_path(&reference.tree),
         [
@@ -769,13 +783,13 @@ fn scanner_unreadable_directories_are_reported_the_same_with_any_number_of_threa
         for error in &result.errors {
             assert_eq!(error.kind, ScanStatus::PermissionDenied);
             let dir = node(result, &error.path);
-            assert_eq!(dir.scan_status, ScanStatus::PermissionDenied);
-            assert!(result.tree.children(dir.id).is_empty());
+            assert_eq!(dir.scan_status(), ScanStatus::PermissionDenied);
+            assert!(result.tree.children(dir.id()).is_empty());
         }
         // Everything else was read: siblings of the locked directories and what is below
         // their parents.
         assert_eq!(
-            node(result, &root.join("wide-02/sub-4")).scan_status,
+            node(result, &root.join("wide-02/sub-4")).scan_status(),
             ScanStatus::Ok
         );
         assert!(result.tree.find(&root.join("wide-02/sub-4/f0")).is_some());
@@ -826,12 +840,14 @@ fn scanner_directories_that_vanish_during_the_scan_are_left_out_without_an_error
     assert_canonical_order(&result.tree);
     for dir in (1..300).step_by(2) {
         let inner = node(&result, &root.join(format!("dir-{dir:03}/inner")));
-        assert_eq!(result.tree.children(inner.id).len(), 20);
+        assert_eq!(result.tree.children(inner.id()).len(), 20);
     }
-    let total: u64 = result.tree.nodes[1..]
-        .iter()
-        .filter(|n| n.kind != FileKind::Directory)
-        .map(|n| n.allocated_size)
+    let total: u64 = result
+        .tree
+        .nodes()
+        .skip(1)
+        .filter(|n| n.kind() != FileKind::Directory)
+        .map(|n| n.allocated_size())
         .sum();
     assert_eq!(total, 0, "only empty files");
 }
@@ -854,7 +870,7 @@ fn scanner_cancel_from_another_thread_returns_promptly_with_a_consistent_tree() 
     many_small_dirs(root, 400, 150);
     let total = 1 + 400 + 400 * 150;
     let uncancelled = Instant::now();
-    assert_eq!(run_threads(root, 8).tree.nodes.len(), total);
+    assert_eq!(run_threads(root, 8).tree.node_count(), total);
     let full_scan = uncancelled.elapsed();
 
     for threads in [1, 2, 8] {
@@ -884,22 +900,21 @@ fn scanner_cancel_from_another_thread_returns_promptly_with_a_consistent_tree() 
             after_cancel < Duration::from_millis(500),
             "{threads} threads: returned {after_cancel:?} after the cancel"
         );
-        let visited = result.tree.nodes.len();
+        let visited = result.tree.node_count();
         assert!(visited < total, "{threads} threads: {visited} of {total}");
         // What was built is a whole tree: every node hangs off the root, totals add up.
         assert_invariants(&result.tree);
         assert_canonical_order(&result.tree);
         assert!(result.errors.is_empty());
         let root_node = result.tree.node(result.tree.root_id);
-        assert_eq!(root_node.logical_size, 0);
+        assert_eq!(root_node.logical_size(), 0);
         assert_eq!(
-            root_node.allocated_size,
+            root_node.allocated_size(),
             result
                 .tree
-                .nodes
-                .iter()
-                .filter(|n| n.kind == FileKind::Directory)
-                .map(|n| fs::metadata(result.tree.path_of(n.id)).unwrap().blocks() * 512)
+                .nodes()
+                .filter(|n| n.kind() == FileKind::Directory)
+                .map(|n| fs::metadata(result.tree.path_of(n.id())).unwrap().blocks() * 512)
                 .sum::<u64>()
         );
         // Progress is only ever reported on the thread that called `scan`.
@@ -937,15 +952,15 @@ fn scanner_cancel_inside_a_large_directory_with_any_number_of_threads() {
         };
         let (result, _) = scan_with(root, &opts, &cancel, &mut on_progress, tuning);
         assert!(!result.complete);
-        let visited = result.tree.nodes.len() - 1;
+        let visited = result.tree.node_count() - 1;
         assert!(
             (1..=CANCEL_INTERVAL).contains(&visited),
             "{threads} threads: visited {visited} of {FILES}"
         );
         assert_invariants(&result.tree);
         // The part that was built is the start of the sorted directory.
-        let first = result.tree.children(result.tree.root_id)[0];
-        assert_eq!(result.tree.node(first).name, "f00000");
+        let first = result.tree.children(result.tree.root_id).start;
+        assert_eq!(result.tree.node(first).name(), "f00000");
     }
 }
 
@@ -963,7 +978,7 @@ fn scanner_reads_ahead_of_the_builder_only_within_its_bounds() {
 
     let (reference, ahead) = scan_tuned(Tuning::default());
     assert!(reference.complete);
-    assert_eq!(reference.tree.nodes.len(), 1 + 300 + 300 * FILES);
+    assert_eq!(reference.tree.node_count(), 1 + 300 + 300 * FILES);
     assert!(ahead.dirs <= READ_AHEAD_DIRS, "{ahead:?}");
     assert!(
         ahead.dirs > 1,
@@ -1007,13 +1022,13 @@ fn scanner_default_thread_count_is_the_number_of_cores_up_to_sixteen() {
     let tmp = tempfile::tempdir().unwrap();
     many_small_dirs(tmp.path(), 20, 5);
     let reference = run_threads(tmp.path(), 0);
-    assert_eq!(reference.tree.nodes.len(), 1 + 20 + 100);
+    assert_eq!(reference.tree.node_count(), 1 + 20 + 100);
     assert_eq!(run_threads(tmp.path(), 64).tree, reference.tree);
     // A root that is a file has nothing to read.
     let file = tmp.path().join("dir-0000/f000");
     let single = run_threads(&file, 4);
     assert!(single.complete);
-    assert_eq!(single.tree.nodes.len(), 1);
+    assert_eq!(single.tree.node_count(), 1);
 }
 
 #[test]
@@ -1042,7 +1057,7 @@ fn scanner_progress_names_a_directory_of_the_tree_and_reads_the_clock_once_per_2
         tuning,
     );
     assert!(result.complete);
-    let entries = result.tree.nodes.len();
+    let entries = result.tree.node_count();
     assert_eq!(entries, 1 + 40 + 40 * 100 + 4);
 
     for pair in reports.windows(2) {
@@ -1052,13 +1067,13 @@ fn scanner_progress_names_a_directory_of_the_tree_and_reads_the_clock_once_per_2
     for report in &reports {
         let dir = result.tree.find(&report.current_dir);
         let dir = dir.unwrap_or_else(|| panic!("{:?} is not in the tree", report.current_dir));
-        assert_eq!(result.tree.node(dir).kind, FileKind::Directory);
+        assert_eq!(result.tree.node(dir).kind(), FileKind::Directory);
     }
     let last = reports.last().unwrap();
     assert_eq!(last.scanned_entries, entries as u64);
     assert_eq!(
         last.scanned_bytes,
-        result.tree.node(result.tree.root_id).allocated_size
+        result.tree.node(result.tree.root_id).allocated_size()
     );
     // The deepest directory is the last one built, so the closing report names it.
     assert_eq!(last.current_dir, root.join("dir-0007/a/b/c"));
@@ -1078,4 +1093,275 @@ fn scanner_progress_names_a_directory_of_the_tree_and_reads_the_clock_once_per_2
     );
     assert_eq!(counts[0], 2);
     assert_eq!(counts[1], 2 + u64::from(CLOCK_INTERVAL));
+}
+
+/// What the file system says of one entry, asked here with `lstat` and `read_dir`, not by
+/// the scanner.
+struct OnDisk {
+    meta: fs::Metadata,
+    /// The names in a directory, sorted byte by byte; `None` when it cannot be listed.
+    children: Option<Vec<OsString>>,
+}
+
+/// Every entry at and below `root`, by its path.
+fn on_disk(root: &Path) -> BTreeMap<PathBuf, OnDisk> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let children = match fs::read_dir(&path) {
+            _ if !meta.is_dir() => Some(Vec::new()),
+            Err(_) => None,
+            Ok(entries) => {
+                let mut names: Vec<OsString> =
+                    entries.map(|entry| entry.unwrap().file_name()).collect();
+                names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                pending.extend(names.iter().map(|name| path.join(name)));
+                Some(names)
+            }
+        };
+        found.insert(path, OnDisk { meta, children });
+    }
+    found
+}
+
+/// The order of node ids: by depth, then by path, component by component.
+fn id_order(path: &Path) -> (usize, &Path) {
+    (path.components().count(), path)
+}
+
+/// The names of every file with more than one link, in id order, by (device, inode).
+fn names_of_linked_files(disk: &BTreeMap<PathBuf, OnDisk>) -> BTreeMap<(u64, u64), Vec<&Path>> {
+    let mut linked: BTreeMap<(u64, u64), Vec<&Path>> = BTreeMap::new();
+    for (path, entry) in disk {
+        if !entry.meta.is_dir() && entry.meta.nlink() > 1 {
+            let file = (entry.meta.dev(), entry.meta.ino());
+            linked.entry(file).or_default().push(path);
+        }
+    }
+    for names in linked.values_mut() {
+        names.sort_by_key(|path| id_order(path));
+    }
+    linked
+}
+
+/// (logical, allocated) the tree should show for `path`: a directory holds its own blocks
+/// and what is below it, a file with several names is counted at its first name in id order.
+fn sizes_on_disk(disk: &BTreeMap<PathBuf, OnDisk>, path: &Path) -> (u64, u64) {
+    let entry = &disk[path];
+    let (size, allocated) = (entry.meta.size(), entry.meta.blocks() * 512);
+    if entry.meta.is_dir() {
+        let below = entry.children.iter().flatten();
+        let below = below.map(|name| sizes_on_disk(disk, &path.join(name)));
+        return below.fold((0, allocated), |sum, child| {
+            (sum.0 + child.0, sum.1 + child.1)
+        });
+    }
+    if entry.meta.nlink() > 1 {
+        let names = &names_of_linked_files(disk)[&(entry.meta.dev(), entry.meta.ino())];
+        if names[0] != path {
+            return (0, 0);
+        }
+    }
+    (size, allocated)
+}
+
+/// A scan of a tree with every kind of entry, held against what `lstat` and `read_dir` say
+/// of the same tree: every accessor of every node, the children of every directory, the
+/// table of hard links, and the same again after a round trip through the scan cache.
+#[test]
+fn scanner_every_accessor_matches_lstat_and_the_directory_listings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("nested/b/c/d")).unwrap();
+    write(&root.join("nested/top.bin"), 5000);
+    write(&root.join("nested/b/mid.bin"), 70_000);
+    write(&root.join("nested/b/c/d/deep.txt"), 1);
+    fs::create_dir(root.join("empty")).unwrap();
+    File::create(root.join("zero")).unwrap();
+    write(&root.join("caf\u{e9} \u{65e5}\u{672c} name.txt"), 300);
+    std::os::unix::fs::symlink("nested/top.bin", root.join("link-to-file")).unwrap();
+    std::os::unix::fs::symlink("nested", root.join("link-to-dir")).unwrap();
+    std::os::unix::fs::symlink("nowhere/at/all", root.join("link-dangling")).unwrap();
+    // One file with three names at two depths, and one whose other name is outside the root.
+    fs::create_dir(root.join("links")).unwrap();
+    write(&root.join("links/one"), 9000);
+    fs::hard_link(root.join("links/one"), root.join("links/two")).unwrap();
+    fs::hard_link(root.join("links/one"), root.join("nested/b/c/three")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(&outside.path().join("elsewhere"), 2000);
+    fs::hard_link(outside.path().join("elsewhere"), root.join("half-here")).unwrap();
+    // A modification time before 1970, with a fraction of a second.
+    let old = SystemTime::UNIX_EPOCH - Duration::new(1_000_000, 250_000_000);
+    write(&root.join("old.txt"), 10);
+    let old_file = File::options()
+        .write(true)
+        .open(root.join("old.txt"))
+        .unwrap();
+    old_file.set_modified(old).unwrap();
+    drop(old_file);
+    // Something that is neither a file, a directory nor a symlink.
+    let fifo = Command::new("mkfifo").arg(root.join("pipe")).status();
+    let fifo = fifo.is_ok_and(|status| status.success());
+    // A name that is not UTF-8, where the file system takes one (APFS does not).
+    let raw_name = File::create(root.join(OsStr::from_bytes(b"raw-\xff\xfe-name"))).is_ok();
+    // A directory that cannot be listed.
+    let locked = root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    write(&locked.join("hidden.bin"), 10);
+    fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+
+    let result = run(root);
+    let disk = on_disk(root);
+    fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+
+    let tree = &result.tree;
+    assert_invariants(tree);
+    assert_canonical_order(tree);
+    assert_eq!(tree.node_count(), disk.len());
+    assert_eq!(tree.nodes().len(), disk.len());
+    assert_eq!(tree.root_path, root);
+    assert_eq!(disk.len(), 21 + usize::from(fifo) + usize::from(raw_name));
+    let mut kinds = std::collections::HashSet::new();
+    for (index, node) in tree.nodes().enumerate() {
+        let id = node.id();
+        assert_eq!(id as usize, index);
+        assert_eq!(tree.node(id), node);
+        assert_eq!(tree.get(id), Some(node));
+        let path = tree.path_of(id);
+        let entry = disk
+            .get(&path)
+            .unwrap_or_else(|| panic!("{path:?} is not on disk"));
+        assert_eq!(tree.find(&path), Some(id), "{path:?}");
+        match node.parent_id() {
+            None => {
+                assert_eq!(id, tree.root_id);
+                assert_eq!(node.name(), root.file_name().unwrap());
+            }
+            Some(parent) => {
+                assert!(parent < id);
+                assert_eq!(tree.path_of(parent), path.parent().unwrap());
+                assert_eq!(node.name(), path.file_name().unwrap());
+                assert!(tree.children(parent).contains(&id));
+            }
+        }
+        let file_type = entry.meta.file_type();
+        let kind = if file_type.is_symlink() {
+            FileKind::Symlink
+        } else if file_type.is_dir() {
+            FileKind::Directory
+        } else if file_type.is_file() {
+            FileKind::File
+        } else {
+            FileKind::Other
+        };
+        kinds.insert(kind);
+        let identity = FileIdentity {
+            device_id: entry.meta.dev(),
+            inode: entry.meta.ino(),
+        };
+        let status = match entry.children {
+            Some(_) => ScanStatus::Ok,
+            None => ScanStatus::PermissionDenied,
+        };
+        let (logical, allocated) = sizes_on_disk(&disk, &path);
+        assert_eq!(node.kind(), kind, "{path:?}");
+        assert_eq!(node.identity(), Some(identity), "{path:?}");
+        assert_eq!(node.modified_at(), entry.meta.modified().ok(), "{path:?}");
+        assert_eq!(node.scan_status(), status, "{path:?}");
+        assert_eq!(node.logical_size(), logical, "{path:?}");
+        assert_eq!(node.allocated_size(), allocated, "{path:?}");
+        let meta = NodeMeta {
+            kind,
+            logical_size: logical,
+            allocated_size: allocated,
+            modified_at: entry.meta.modified().ok(),
+            identity: Some(identity),
+            scan_status: status,
+        };
+        assert_eq!(node.meta(), meta, "{path:?}");
+        // The children are the directory's listing, in byte order, and nothing else.
+        let children = tree.children(id);
+        let names: Vec<&OsStr> = children.clone().map(|c| tree.node(c).name()).collect();
+        let listed = entry.children.clone().unwrap_or_default();
+        assert_eq!(names, listed, "{path:?}");
+        assert_eq!(children.len(), listed.len());
+        assert_eq!(children.is_empty(), listed.is_empty());
+        for child in children {
+            assert_eq!(tree.node(child).parent_id(), Some(id));
+        }
+    }
+    assert!(kinds.contains(&FileKind::File) && kinds.contains(&FileKind::Directory));
+    assert!(kinds.contains(&FileKind::Symlink));
+    assert_eq!(kinds.contains(&FileKind::Other), fifo);
+    assert_eq!(
+        node(&result, &root.join("old.txt")).modified_at(),
+        Some(old)
+    );
+    assert!(
+        tree.children(node(&result, &root.join("empty")).id())
+            .is_empty()
+    );
+    assert!(tree.children(node(&result, &locked).id()).is_empty());
+    assert_eq!(tree.find(&locked.join("hidden.bin")), None);
+    assert_eq!(tree.find(&root.join("link-to-dir/top.bin")), None);
+
+    // The hard links: each file's link count and its names, the files in id order.
+    let mut linked: Vec<(u64, Vec<PathBuf>)> = names_of_linked_files(&disk)
+        .values()
+        .map(|names| {
+            let below = |path: &&Path| path.strip_prefix(root).unwrap().to_path_buf();
+            (
+                disk[names[0]].meta.nlink(),
+                names.iter().map(below).collect(),
+            )
+        })
+        .collect();
+    linked.sort_by(|a, b| id_order(&a.1[0]).cmp(&id_order(&b.1[0])));
+    assert_eq!(links_by_path(tree), linked);
+    let three_names = ["links/one", "links/two", "nested/b/c/three"].map(PathBuf::from);
+    assert_eq!(
+        linked,
+        [
+            (2, vec![PathBuf::from("half-here")]),
+            (3, three_names.to_vec())
+        ]
+    );
+
+    assert!(!result.complete);
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].path, locked);
+
+    // The tree holds what its nodes need and nothing else: 56 bytes a node, the names, the
+    // root path, one device entry (16 bytes), and 12 bytes a linked file plus 4 a name.
+    let below_root = disk.keys().filter(|path| path.as_path() != root);
+    let names: usize = below_root.map(|path| path.file_name().unwrap().len()).sum();
+    let root_name = root.file_name().unwrap().len();
+    assert_eq!(
+        tree.heap_bytes(),
+        56 * disk.len() + names + root_name + tree.root_path.capacity() + 16 + 2 * 12 + 4 * 4
+    );
+
+    // Saved and loaded, it is the same tree, node for node.
+    let cache = tempfile::tempdir().unwrap();
+    let cached = crate::storage::scan_cache::CachedScan {
+        tree: result.tree.clone(),
+        errors: result.errors.clone(),
+        complete: result.complete,
+        scanned_at: SystemTime::UNIX_EPOCH,
+    };
+    crate::storage::scan_cache::save(cache.path(), &cached).unwrap();
+    let loaded = crate::storage::scan_cache::load(cache.path(), root);
+    let loaded = loaded.unwrap().expect("the saved scan loads");
+    assert_eq!(loaded, cached);
+    assert_eq!(
+        loaded.tree.heap_bytes() - loaded.tree.root_path.capacity(),
+        result.tree.heap_bytes() - result.tree.root_path.capacity()
+    );
+    for (ours, theirs) in result.tree.nodes().zip(loaded.tree.nodes()) {
+        assert_eq!(ours, theirs);
+        let id = ours.id();
+        assert_eq!(result.tree.children(id), loaded.tree.children(id));
+        assert_eq!(result.tree.path_of(id), loaded.tree.path_of(id));
+    }
 }

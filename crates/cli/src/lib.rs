@@ -494,15 +494,14 @@ fn cmd_scan(
 ) -> CliResult<()> {
     let tree = &scan.tree;
     let root = &tree.root_path;
-    let covered = tree.node(tree.root_id).allocated_size;
+    let covered = tree.node(tree.root_id).allocated_size();
     let categories = app::breakdown(tree, home);
     let percent = |bytes: u64| bytes as f64 * 100.0 / covered.max(1) as f64;
     let mut children: Vec<_> = tree
         .children(tree.root_id)
-        .iter()
-        .map(|&id| tree.node(id))
+        .map(|id| tree.node(id))
         .collect();
-    children.sort_by_key(|node| std::cmp::Reverse(node.allocated_size));
+    children.sort_by_key(|node| std::cmp::Reverse(node.allocated_size()));
     let total = children.len();
     children.truncate(top.unwrap_or(20));
     // The scan restricted to the categories asked for, as the core sees it: the included
@@ -527,7 +526,7 @@ fn cmd_scan(
         writeln!(out, "  \"from_saved_scan\": {},", scan.from_saved)?;
         writeln!(out, "  \"scanned_at\": {},", json_str(&utc(scan.scanned_at)))?;
         writeln!(out, "  \"complete\": {},", scan.complete)?;
-        writeln!(out, "  \"entries\": {},", tree.nodes.len())?;
+        writeln!(out, "  \"entries\": {},", tree.node_count())?;
         writeln!(out, "  \"bytes\": {covered},")?;
         writeln!(out, "  \"categories\": [")?;
         for (i, entry) in categories.iter().enumerate() {
@@ -564,7 +563,7 @@ fn cmd_scan(
                 writeln!(
                     out,
                     "    {{\"name\": {}, \"bytes\": {}, \"share_percent\": {:.1}}}{}",
-                    json_str(&tree.node(child.id).name.to_string_lossy()),
+                    json_str(&tree.node(child.id).name().to_string_lossy()),
                     child.bytes,
                     share(child.bytes, view.total()),
                     comma(i, listed.len())
@@ -577,8 +576,8 @@ fn cmd_scan(
                 writeln!(
                     out,
                     "    {{\"name\": {}, \"bytes\": {}}}{}",
-                    json_str(&node.name.to_string_lossy()),
-                    node.allocated_size,
+                    json_str(&node.name().to_string_lossy()),
+                    node.allocated_size(),
                     comma(i, children.len())
                 )?;
             }
@@ -598,7 +597,7 @@ fn cmd_scan(
         out,
         "Scanned {}: {} entries, {} on disk\n",
         root.display(),
-        tree.nodes.len(),
+        tree.node_count(),
         human(covered)
     )?;
 
@@ -643,7 +642,7 @@ fn cmd_scan(
                 "{:>10}  {:>5.1}%  {}",
                 human(child.bytes),
                 share(child.bytes, view.total()),
-                tree.node(child.id).name.to_string_lossy()
+                tree.node(child.id).name().to_string_lossy()
             )?;
         }
     } else {
@@ -652,8 +651,8 @@ fn cmd_scan(
             writeln!(
                 out,
                 "{:>10}  {}",
-                human(node.allocated_size),
-                node.name.to_string_lossy()
+                human(node.allocated_size()),
+                node.name().to_string_lossy()
             )?;
         }
     }

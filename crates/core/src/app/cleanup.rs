@@ -367,30 +367,32 @@ mod tests {
             // A walk of the disk sees the same tree; only the time of the folder that lost
             // its children differs.
             let walked = env.scan().tree;
-            assert_eq!(walked.nodes.len(), after.tree.nodes.len());
-            for (ours, theirs) in after.tree.nodes.iter().zip(&walked.nodes) {
+            assert_eq!(walked.node_count(), after.tree.node_count());
+            for (ours, theirs) in after.tree.nodes().zip(walked.nodes()) {
                 assert_eq!(
                     (
-                        ours.id,
-                        ours.parent_id,
-                        &ours.name,
-                        ours.kind,
-                        ours.identity
+                        ours.id(),
+                        ours.parent_id(),
+                        ours.name(),
+                        ours.kind(),
+                        ours.identity()
                     ),
                     (
-                        theirs.id,
-                        theirs.parent_id,
-                        &theirs.name,
-                        theirs.kind,
-                        theirs.identity
+                        theirs.id(),
+                        theirs.parent_id(),
+                        theirs.name(),
+                        theirs.kind(),
+                        theirs.identity()
                     )
                 );
                 assert_eq!(
-                    (ours.logical_size, ours.allocated_size),
-                    (theirs.logical_size, theirs.allocated_size)
+                    (ours.logical_size(), ours.allocated_size()),
+                    (theirs.logical_size(), theirs.allocated_size())
                 );
             }
-            assert_eq!(walked.children_index, after.tree.children_index);
+            for node in walked.nodes() {
+                assert_eq!(walked.children(node.id()), after.tree.children(node.id()));
+            }
         }
     }
 

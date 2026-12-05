@@ -477,7 +477,7 @@ fn is_forbidden_target(target: &Path, children_of: bool, home: &Path) -> bool {
 pub fn reclaimable_estimates(tree: &FileTree, nodes: &[NodeId]) -> Vec<u64> {
     let mut bytes: Vec<u64> = nodes
         .iter()
-        .map(|&id| tree.node(id).allocated_size)
+        .map(|&id| tree.node(id).allocated_size())
         .collect();
     if tree.hard_links.is_empty() || nodes.is_empty() {
         return bytes;
@@ -485,7 +485,7 @@ pub fn reclaimable_estimates(tree: &FileTree, nodes: &[NodeId]) -> Vec<u64> {
     // For every node looked at so far: the position in `nodes` of the one it is inside.
     const UNKNOWN: u32 = u32::MAX;
     const OUTSIDE: u32 = u32::MAX - 1;
-    let mut within = vec![UNKNOWN; tree.nodes.len()];
+    let mut within = vec![UNKNOWN; tree.node_count()];
     for (position, &id) in nodes.iter().enumerate() {
         within[id as usize] = position as u32;
     }
@@ -498,7 +498,7 @@ pub fn reclaimable_estimates(tree: &FileTree, nodes: &[NodeId]) -> Vec<u64> {
                 break within[current as usize];
             }
             trail.push(current);
-            match tree.node(current).parent_id {
+            match tree.node(current).parent_id() {
                 Some(parent) => current = parent,
                 None => break OUTSIDE,
             }
@@ -517,7 +517,7 @@ pub fn reclaimable_estimates(tree: &FileTree, nodes: &[NodeId]) -> Vec<u64> {
         }
         let inside = file.names.iter().filter(|&&name| holder_of(name) == holder);
         if (inside.count() as u64) < file.link_count {
-            let shared = tree.node(carrier).allocated_size;
+            let shared = tree.node(carrier).allocated_size();
             bytes[holder as usize] = bytes[holder as usize].saturating_sub(shared);
         }
     }
@@ -556,8 +556,8 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 let Some(dir) = tree.find(&dir) else {
                     continue;
                 };
-                for &child in tree.children(dir) {
-                    if is_excluded(&tree.node(child).name.to_string_lossy(), exclude) {
+                for child in tree.children(dir) {
+                    if is_excluded(&tree.node(child).name().to_string_lossy(), exclude) {
                         continue;
                     }
                     let target = match subpath {
@@ -612,8 +612,8 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
     }
 
     let ancestors = |id: NodeId| {
-        std::iter::successors(tree.node(id).parent_id, |&parent| {
-            tree.node(parent).parent_id
+        std::iter::successors(tree.node(id).parent_id(), |&parent| {
+            tree.node(parent).parent_id()
         })
     };
 

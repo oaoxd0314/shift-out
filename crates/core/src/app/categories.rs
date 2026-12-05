@@ -207,27 +207,27 @@ pub fn breakdown(tree: &FileTree, home: &Path) -> Vec<Usage> {
     let mut pending = vec![(tree.root_id, tree.root_path.clone())];
     while let Some((id, path)) = pending.pop() {
         let node = tree.node(id);
-        let is_dir = node.kind == FileKind::Directory;
+        let is_dir = node.kind() == FileKind::Directory;
         let (category, whole) = classify(&path, is_dir, home);
         let entry = &mut usage[category as usize];
         if whole {
-            entry.bytes += node.allocated_size;
-            if is_dir && node.allocated_size > 0 {
+            entry.bytes += node.allocated_size();
+            if is_dir && node.allocated_size() > 0 {
                 entry.folders.push(Folder {
                     id,
                     path,
-                    bytes: node.allocated_size,
+                    bytes: node.allocated_size(),
                 });
             }
         } else {
             let mut below = 0u64;
-            for &child in tree.children(id) {
+            for child in tree.children(id) {
                 let child_node = tree.node(child);
-                below += child_node.allocated_size;
-                pending.push((child, path.join(&child_node.name)));
+                below += child_node.allocated_size();
+                pending.push((child, path.join(child_node.name())));
             }
             // What the directory holds itself (its own blocks).
-            entry.bytes += node.allocated_size.saturating_sub(below);
+            entry.bytes += node.allocated_size().saturating_sub(below);
         }
     }
     for entry in &mut usage {
@@ -284,21 +284,21 @@ impl FilteredView {
     /// included bytes.
     fn decide(&mut self, tree: &FileTree, home: &Path, id: NodeId, path: PathBuf) -> u64 {
         let node = tree.node(id);
-        let (category, whole) = classify(&path, node.kind == FileKind::Directory, home);
+        let (category, whole) = classify(&path, node.kind() == FileKind::Directory, home);
         let own = self.included.contains(category);
         if whole {
             self.decided.insert(id, Decided::Whole(own));
-            return if own { node.allocated_size } else { 0 };
+            return if own { node.allocated_size() } else { 0 };
         }
         let (mut below, mut bytes) = (0u64, 0u64);
-        for &child in tree.children(id) {
+        for child in tree.children(id) {
             let child_node = tree.node(child);
-            below += child_node.allocated_size;
-            bytes += self.decide(tree, home, child, path.join(&child_node.name));
+            below += child_node.allocated_size();
+            bytes += self.decide(tree, home, child, path.join(child_node.name()));
         }
         if own {
             // What the directory holds itself (its own blocks).
-            bytes += node.allocated_size.saturating_sub(below);
+            bytes += node.allocated_size().saturating_sub(below);
         }
         self.decided.insert(id, Decided::Mixed { bytes, own });
         bytes
@@ -308,7 +308,7 @@ impl FilteredView {
     fn decided(&self, tree: &FileTree, id: NodeId) -> Decided {
         let mut at = id;
         loop {
-            match (self.decided.get(&at), tree.node(at).parent_id) {
+            match (self.decided.get(&at), tree.node(at).parent_id()) {
                 (Some(decided), _) => return *decided,
                 (None, Some(parent)) => at = parent,
                 (None, None) => return Decided::Whole(false),
@@ -330,7 +330,7 @@ impl FilteredView {
     /// category. `id` is any node of the tree.
     pub fn size(&self, tree: &FileTree, id: NodeId) -> u64 {
         match self.decided(tree, id) {
-            Decided::Whole(true) => tree.node(id).allocated_size,
+            Decided::Whole(true) => tree.node(id).allocated_size(),
             Decided::Whole(false) => 0,
             Decided::Mixed { bytes, .. } => bytes,
         }
@@ -350,9 +350,8 @@ impl FilteredView {
         };
         let mut children: Vec<Child> = tree
             .children(id)
-            .iter()
-            .filter_map(|&child| {
-                let size = tree.node(child).allocated_size;
+            .filter_map(|child| {
+                let size = tree.node(child).allocated_size();
                 // Every child of a split directory was walked to.
                 let (bytes, shown) = match self.decided.get(&child) {
                     Some(Decided::Whole(included)) if split => (size, *included),
@@ -367,7 +366,7 @@ impl FilteredView {
         children.sort_by(|a, b| {
             b.bytes
                 .cmp(&a.bytes)
-                .then_with(|| tree.node(a.id).name.cmp(&tree.node(b.id).name))
+                .then_with(|| tree.node(a.id).name().cmp(tree.node(b.id).name()))
         });
         children
     }
@@ -376,7 +375,7 @@ impl FilteredView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FileNode, ScanStatus};
+    use crate::model::{NodeMeta, TreeDraft};
 
     const HOME: &str = "/Users/me";
     /// Every directory holds this much itself, as on a real file system.
@@ -385,69 +384,41 @@ mod tests {
     /// In-memory tree rooted at `root`; `files` are paths relative to it with their size.
     /// Directory sizes are subtree totals, like the scanner's.
     fn tree(root: &str, files: &[(&str, u64)]) -> FileTree {
-        fn push(tree: &mut FileTree, parent: Option<NodeId>, name: &str, kind: FileKind) -> NodeId {
-            let id = tree.nodes.len() as NodeId;
-            tree.nodes.push(FileNode {
-                id,
-                parent_id: parent,
-                name: name.into(),
-                kind,
-                logical_size: 0,
-                allocated_size: 0,
-                modified_at: None,
-                identity: None,
-                scan_status: ScanStatus::Ok,
-            });
-            tree.children_index.push(Vec::new());
-            if let Some(parent) = parent {
-                tree.children_index[parent as usize].push(id);
-            }
-            id
-        }
-        fn add(tree: &mut FileTree, mut id: NodeId, bytes: u64) {
-            loop {
-                tree.nodes[id as usize].allocated_size += bytes;
-                match tree.nodes[id as usize].parent_id {
-                    Some(parent) => id = parent,
-                    None => break,
-                }
+        draft(root, files).build()
+    }
+
+    /// [`tree`] before it is laid out, for a test that adds to it.
+    fn draft(root: &str, files: &[(&str, u64)]) -> TreeDraft {
+        fn add(draft: &mut TreeDraft, position: usize, bytes: u64) {
+            let mut at = Some(position);
+            while let Some(position) = at {
+                draft.meta_mut(position).allocated_size += bytes;
+                at = draft.parent(position);
             }
         }
 
-        let mut tree = FileTree {
-            nodes: Vec::new(),
-            root_id: 0,
-            root_path: PathBuf::from(root),
-            children_index: Vec::new(),
-            hard_links: Default::default(),
-        };
-        let root_id = push(&mut tree, None, "", FileKind::Directory);
-        add(&mut tree, root_id, DIR_BLOCK);
+        let mut draft = TreeDraft::new(root, "", NodeMeta::new(FileKind::Directory));
+        add(&mut draft, 0, DIR_BLOCK);
         for (file, bytes) in files {
             let parts: Vec<&str> = file.split('/').collect();
-            let mut cur = root_id;
+            let mut cur = 0;
             for (i, part) in parts.iter().enumerate() {
-                let existing = tree
-                    .children(cur)
-                    .iter()
-                    .copied()
-                    .find(|&child| tree.node(child).name == *part);
-                cur = match existing {
+                cur = match draft.child(cur, part) {
                     Some(child) => child,
                     None if i + 1 == parts.len() => {
-                        let id = push(&mut tree, Some(cur), part, FileKind::File);
-                        add(&mut tree, id, *bytes);
+                        let id = draft.add(cur, part, NodeMeta::new(FileKind::File));
+                        add(&mut draft, id, *bytes);
                         id
                     }
                     None => {
-                        let id = push(&mut tree, Some(cur), part, FileKind::Directory);
-                        add(&mut tree, id, DIR_BLOCK);
+                        let id = draft.add(cur, part, NodeMeta::new(FileKind::Directory));
+                        add(&mut draft, id, DIR_BLOCK);
                         id
                     }
                 };
             }
         }
-        tree
+        draft
     }
 
     fn bytes(usage: &[Usage], category: Category) -> u64 {
@@ -464,7 +435,7 @@ mod tests {
 
     fn assert_sums_to_root(tree: &FileTree, usage: &[Usage]) {
         let total: u64 = usage.iter().map(|entry| entry.bytes).sum();
-        assert_eq!(total, tree.node(tree.root_id).allocated_size);
+        assert_eq!(total, tree.node(tree.root_id).allocated_size());
     }
 
     const HOME_FILES: &[(&str, u64)] = &[
@@ -585,7 +556,7 @@ mod tests {
         assert_sums_to_root(&deep, &usage);
         assert_eq!(
             bytes(&usage, Category::Developer),
-            deep.node(deep.root_id).allocated_size
+            deep.node(deep.root_id).allocated_size()
         );
         assert_eq!(
             folders(&usage, Category::Developer),
@@ -678,27 +649,15 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].bytes > pair[1].bytes)
         );
-        assert_eq!(documents.bytes, tree.node(tree.root_id).allocated_size);
+        assert_eq!(documents.bytes, tree.node(tree.root_id).allocated_size());
     }
 
     #[test]
     fn equal_folders_are_ordered_by_path_and_empty_ones_are_left_out() {
-        let mut tree = tree(HOME, &[(".b/x", 500), (".a/x", 500), (".c/x", 900)]);
+        let mut draft = draft(HOME, &[(".b/x", 500), (".a/x", 500), (".c/x", 900)]);
         // A directory that holds nothing contributes nothing.
-        let empty = tree.nodes.len() as NodeId;
-        tree.nodes.push(FileNode {
-            id: empty,
-            parent_id: Some(tree.root_id),
-            name: ".empty".into(),
-            kind: FileKind::Directory,
-            logical_size: 0,
-            allocated_size: 0,
-            modified_at: None,
-            identity: None,
-            scan_status: ScanStatus::Ok,
-        });
-        tree.children_index.push(Vec::new());
-        tree.children_index[tree.root_id as usize].push(empty);
+        draft.add(0, ".empty", NodeMeta::new(FileKind::Directory));
+        let tree = draft.build();
 
         let usage = breakdown(&tree, Path::new(HOME));
         assert_eq!(
@@ -759,7 +718,7 @@ mod tests {
     fn names(tree: &FileTree, children: &[Child]) -> Vec<String> {
         children
             .iter()
-            .map(|child| tree.node(child.id).name.to_string_lossy().into_owned())
+            .map(|child| tree.node(child.id).name().to_string_lossy().into_owned())
             .collect()
     }
 
@@ -767,23 +726,22 @@ mod tests {
     fn sorted_children(tree: &FileTree, id: NodeId) -> Vec<Child> {
         let mut children: Vec<Child> = tree
             .children(id)
-            .iter()
-            .map(|&id| Child {
+            .map(|id| Child {
                 id,
-                bytes: tree.node(id).allocated_size,
+                bytes: tree.node(id).allocated_size(),
             })
             .collect();
         children.sort_by(|a, b| {
             b.bytes
                 .cmp(&a.bytes)
-                .then_with(|| tree.node(a.id).name.cmp(&tree.node(b.id).name))
+                .then_with(|| tree.node(a.id).name().cmp(tree.node(b.id).name()))
         });
         children
     }
 
     /// Whether the category of what `id` holds itself is in `set`, by its path alone.
     fn own_included(tree: &FileTree, id: NodeId, set: CategorySet) -> bool {
-        let is_dir = tree.node(id).kind == FileKind::Directory;
+        let is_dir = tree.node(id).kind() == FileKind::Directory;
         set.contains(classify(&tree.path_of(id), is_dir, Path::new(HOME)).0)
     }
 
@@ -791,10 +749,9 @@ mod tests {
     fn own_bytes(tree: &FileTree, id: NodeId) -> u64 {
         let below: u64 = tree
             .children(id)
-            .iter()
-            .map(|&child| tree.node(child).allocated_size)
+            .map(|child| tree.node(child).allocated_size())
             .sum();
-        tree.node(id).allocated_size - below
+        tree.node(id).allocated_size() - below
     }
 
     /// The included bytes of `id`, by classifying every node below it on its own.
@@ -805,8 +762,7 @@ mod tests {
         };
         let below: u64 = tree
             .children(id)
-            .iter()
-            .map(|&child| slow_size(tree, child, set))
+            .map(|child| slow_size(tree, child, set))
             .sum();
         own + below
     }
@@ -816,13 +772,13 @@ mod tests {
         for tree in fixtures() {
             let view = FilteredView::new(&tree, Path::new(HOME), CategorySet::all());
             assert!(view.included().is_all());
-            assert_eq!(view.total(), tree.node(tree.root_id).allocated_size);
-            for node in &tree.nodes {
-                assert_eq!(view.size(&tree, node.id), node.allocated_size);
+            assert_eq!(view.total(), tree.node(tree.root_id).allocated_size());
+            for node in tree.nodes() {
+                assert_eq!(view.size(&tree, node.id()), node.allocated_size());
                 // Empty files included: nothing of the tree is missing.
                 assert_eq!(
-                    view.children(&tree, node.id),
-                    sorted_children(&tree, node.id)
+                    view.children(&tree, node.id()),
+                    sorted_children(&tree, node.id())
                 );
             }
         }
@@ -839,8 +795,8 @@ mod tests {
                 assert_eq!(view.total(), expected, "{root:?} {set}");
                 assert_eq!(view.size(&tree, tree.root_id), expected, "{root:?} {set}");
 
-                for node in &tree.nodes {
-                    let id = node.id;
+                for node in tree.nodes() {
+                    let id = node.id();
                     let size = view.size(&tree, id);
                     assert_eq!(size, slow_size(&tree, id, set), "{root:?} {set} {id}");
 
@@ -852,7 +808,7 @@ mod tests {
                         })
                         .filter(|child| {
                             child.bytes > 0
-                                || (tree.node(child.id).allocated_size == 0
+                                || (tree.node(child.id).allocated_size() == 0
                                     && own_included(&tree, child.id, set))
                         })
                         .collect();
@@ -880,9 +836,9 @@ mod tests {
     fn excluding_a_category_removes_its_subtrees_and_shrinks_what_contained_them() {
         let tree = tree(HOME, HOME_FILES);
         let usage = breakdown(&tree, Path::new(HOME));
-        let root_size = tree.node(tree.root_id).allocated_size;
+        let root_size = tree.node(tree.root_id).allocated_size();
         let library = id_of(&tree, "Library");
-        let library_size = tree.node(library).allocated_size;
+        let library_size = tree.node(library).allocated_size();
 
         let mut set = CategorySet::all();
         set.toggle(Category::Documents);
@@ -918,7 +874,7 @@ mod tests {
             root_size - bytes(&usage, Category::Developer)
         );
         // `~/Library` shrinks by `~/Library/Developer`, the only Developer bytes under it.
-        let developer = tree.node(id_of(&tree, "Library/Developer")).allocated_size;
+        let developer = tree.node(id_of(&tree, "Library/Developer")).allocated_size();
         assert_eq!(view.size(&tree, library), library_size - developer);
         assert_eq!(
             names(&tree, &view.children(&tree, library)),
@@ -942,13 +898,13 @@ mod tests {
             "Library/Developer/Xcode/DerivedData",
         ] {
             let id = id_of(&tree, rel);
-            assert_eq!(view.size(&tree, id), tree.node(id).allocated_size, "{rel}");
+            assert_eq!(view.size(&tree, id), tree.node(id).allocated_size(), "{rel}");
             assert_eq!(view.children(&tree, id), sorted_children(&tree, id), "{rel}");
         }
         // Only the split directories and their children are walked to: home, `~/Library`,
         // the 8 other children of home and the 4 children of `~/Library`.
         assert_eq!(view.decided.len(), 14);
-        assert!(tree.nodes.len() > 30);
+        assert!(tree.node_count() > 30);
     }
 
     #[test]
@@ -988,9 +944,9 @@ mod tests {
         for tree in fixtures() {
             let view = FilteredView::new(&tree, Path::new(HOME), CategorySet::none());
             assert_eq!(view.total(), 0);
-            for node in &tree.nodes {
-                assert_eq!(view.size(&tree, node.id), 0);
-                assert!(view.children(&tree, node.id).is_empty());
+            for node in tree.nodes() {
+                assert_eq!(view.size(&tree, node.id()), 0);
+                assert!(view.children(&tree, node.id()).is_empty());
             }
         }
     }
@@ -1047,67 +1003,51 @@ mod tests {
     #[ignore = "a timing, not a check of behaviour"]
     fn timing_of_a_view_over_a_million_nodes() {
         const NODES: usize = 1_000_000;
-        let mut tree = FileTree {
-            nodes: Vec::with_capacity(NODES),
-            root_id: 0,
-            root_path: PathBuf::from("/"),
-            children_index: Vec::with_capacity(NODES),
-            hard_links: Default::default(),
-        };
-        let mut push = |parent: Option<NodeId>, name: String, kind: FileKind| -> NodeId {
-            let id = tree.nodes.len() as NodeId;
-            tree.nodes.push(FileNode {
-                id,
-                parent_id: parent,
-                name: name.into(),
-                kind,
-                logical_size: 0,
-                allocated_size: 4096,
-                modified_at: None,
-                identity: None,
-                scan_status: ScanStatus::Ok,
-            });
-            tree.children_index.push(Vec::new());
-            if let Some(parent) = parent {
-                tree.children_index[parent as usize].push(id);
-            }
-            id
+        let entry = |kind| NodeMeta {
+            allocated_size: 4096,
+            ..NodeMeta::new(kind)
         };
         let dir = FileKind::Directory;
-        let root = push(None, String::new(), dir);
+        let mut draft = TreeDraft::new("/", "", entry(dir));
+        let mut push = |parent: usize, name: String, kind: FileKind| -> usize {
+            draft.add(parent, name, entry(kind))
+        };
+        let root = 0;
         let mut tops = Vec::new();
-        // The newest node; `push` holds the tree.
+        // The newest node; `push` holds the draft.
         let mut last = root;
         for name in ["Applications", "Library", "private", "System", "usr"] {
-            tops.push(push(Some(root), name.into(), dir));
+            tops.push(push(root, name.into(), dir));
         }
-        let users = push(Some(root), "Users".into(), dir);
-        let home = push(Some(users), "me".into(), dir);
-        let library = push(Some(home), "Library".into(), dir);
+        let users = push(root, "Users".into(), dir);
+        let home = push(users, "me".into(), dir);
+        let library = push(home, "Library".into(), dir);
         for i in 0..300 {
-            tops.push(push(Some(library), format!("lib{i:03}"), dir));
+            tops.push(push(library, format!("lib{i:03}"), dir));
         }
-        tops.push(push(Some(library), "Developer".into(), dir));
+        tops.push(push(library, "Developer".into(), dir));
         for i in 0..40 {
-            tops.push(push(Some(home), format!("dir{i:02}"), dir));
-            tops.push(push(Some(home), format!(".tool{i:02}"), dir));
-            last = push(Some(home), format!("file{i:02}"), FileKind::File);
+            tops.push(push(home, format!("dir{i:02}"), dir));
+            tops.push(push(home, format!(".tool{i:02}"), dir));
+            last = push(home, format!("file{i:02}"), FileKind::File);
         }
         // Fill the single-category folders breadth-first, 8 directories and 8 files each.
         let mut next = 0;
-        while (last as usize) + 1 < NODES {
+        while last + 1 < NODES {
             let parent = tops[next];
             next += 1;
             for i in 0..8 {
-                tops.push(push(Some(parent), format!("d{i}"), dir));
-                last = push(Some(parent), format!("f{i}"), FileKind::File);
+                tops.push(push(parent, format!("d{i}"), dir));
+                last = push(parent, format!("f{i}"), FileKind::File);
             }
         }
         // Directory sizes are subtree totals: children come after their parent.
-        for id in (1..tree.nodes.len()).rev() {
-            let parent = tree.nodes[id].parent_id.unwrap() as usize;
-            tree.nodes[parent].allocated_size += tree.nodes[id].allocated_size;
+        for position in (1..=last).rev() {
+            let bytes = draft.meta_mut(position).allocated_size;
+            let parent = draft.parent(position).unwrap();
+            draft.meta_mut(parent).allocated_size += bytes;
         }
+        let tree = draft.build();
 
         let home_path = Path::new(HOME);
         let mut set = CategorySet::all();
@@ -1117,7 +1057,7 @@ mod tests {
         let built = started.elapsed();
         let children = view.children(&tree, tree.root_id);
         let answered = started.elapsed();
-        let deepest = (tree.nodes.len() - 1) as NodeId;
+        let deepest = (tree.node_count() - 1) as NodeId;
         let started = std::time::Instant::now();
         let size = view.size(&tree, deepest);
         let looked_up = started.elapsed();
@@ -1125,13 +1065,13 @@ mod tests {
         let usage = breakdown(&tree, home_path);
         assert_eq!(
             view.total(),
-            tree.nodes[0].allocated_size - bytes(&usage, Category::Documents)
+            tree.node(0).allocated_size() - bytes(&usage, Category::Documents)
         );
         assert_eq!((children.len(), size), (6, 4096));
         eprintln!(
             "{} nodes: view built in {built:?} walking to {} of them; with the root's {} \
              children {answered:?}; the size of the deepest node in {looked_up:?}",
-            tree.nodes.len(),
+            tree.node_count(),
             view.decided.len(),
             children.len()
         );

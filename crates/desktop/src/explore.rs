@@ -38,7 +38,7 @@ impl Source for Included<'_> {
             .map(|child| Child {
                 id: child.id,
                 size: child.bytes,
-                is_dir: self.tree.node(child.id).kind == FileKind::Directory,
+                is_dir: self.tree.node(child.id).kind() == FileKind::Directory,
             })
             .collect()
     }
@@ -55,7 +55,7 @@ pub fn name_of(tree: &FileTree, id: NodeId) -> String {
             None => tree.root_path.display().to_string(),
         }
     } else {
-        tree.node(id).name.to_string_lossy().into_owned()
+        tree.node(id).name().to_string_lossy().into_owned()
     }
 }
 
@@ -132,7 +132,7 @@ fn dir_view(tree: &FileTree, filter: &FilteredView, dir: NodeId) -> DirView {
             name: name_of(tree, child.id),
             size: child.bytes,
             share: share(child.bytes, size),
-            is_dir: tree.node(child.id).kind == FileKind::Directory,
+            is_dir: tree.node(child.id).kind() == FileKind::Directory,
         })
         .collect();
     let segments = sunburst::layout(&Included { tree, filter }, dir, RINGS, MIN_ANGLE);
@@ -143,7 +143,7 @@ fn dir_view(tree: &FileTree, filter: &FilteredView, dir: NodeId) -> DirView {
         labels: sunburst::labels(&segments, &RING_BOUNDS, &LABEL),
         segments,
         rows,
-        nothing_included: filter.total() == 0 && tree.node(tree.root_id).allocated_size > 0,
+        nothing_included: filter.total() == 0 && tree.node(tree.root_id).allocated_size() > 0,
     }
 }
 
@@ -152,7 +152,7 @@ fn dir_view(tree: &FileTree, filter: &FilteredView, dir: NodeId) -> DirView {
 /// children.
 fn surviving(tree: &FileTree, filter: &FilteredView, dir: NodeId) -> NodeId {
     let mut chain = vec![dir];
-    while let Some(parent) = tree.node(chain[chain.len() - 1]).parent_id {
+    while let Some(parent) = tree.node(chain[chain.len() - 1]).parent_id() {
         chain.push(parent);
     }
     let mut at = tree.root_id;
@@ -175,7 +175,7 @@ pub fn breadcrumb(tree: &FileTree, dir: NodeId) -> Vec<(NodeId, String)> {
     let mut cursor = Some(dir);
     while let Some(id) = cursor {
         trail.push((id, name_of(tree, id)));
-        cursor = tree.node(id).parent_id;
+        cursor = tree.node(id).parent_id();
     }
     trail.reverse();
     trail
@@ -216,9 +216,8 @@ impl Explorer {
     /// the view changed.
     pub fn open(&mut self, tree: &FileTree, target: NodeId) -> bool {
         let is_dir = tree
-            .nodes
-            .get(target as usize)
-            .is_some_and(|node| node.kind == FileKind::Directory);
+            .get(target)
+            .is_some_and(|node| node.kind() == FileKind::Directory);
         if !is_dir || target == self.view.dir {
             return false;
         }
@@ -308,17 +307,16 @@ mod tests {
             let mut children: Vec<Child> = self
                 .0
                 .children(id)
-                .iter()
-                .map(|&child| Child {
+                .map(|child| Child {
                     id: child,
-                    size: self.0.node(child).allocated_size,
-                    is_dir: self.0.node(child).kind == FileKind::Directory,
+                    size: self.0.node(child).allocated_size(),
+                    is_dir: self.0.node(child).kind() == FileKind::Directory,
                 })
                 .collect();
             children.sort_by(|a, b| {
                 b.size
                     .cmp(&a.size)
-                    .then_with(|| self.0.node(a.id).name.cmp(&self.0.node(b.id).name))
+                    .then_with(|| self.0.node(a.id).name().cmp(self.0.node(b.id).name()))
             });
             children
         }
@@ -330,7 +328,7 @@ mod tests {
 
     /// `dir` as an unfiltered scan shows it, built from the tree alone.
     fn unfiltered(tree: &FileTree, dir: NodeId) -> DirView {
-        let size = tree.node(dir).allocated_size;
+        let size = tree.node(dir).allocated_size();
         let rows = Plain(tree)
             .children(dir)
             .into_iter()
@@ -427,7 +425,7 @@ mod tests {
             let dir = id(&tree, rel);
             explorer.open(&tree, dir);
             assert_eq!(**explorer.view(), unfiltered(&tree, dir), "{rel}");
-            assert_eq!(explorer.view().size, tree.node(dir).allocated_size);
+            assert_eq!(explorer.view().size, tree.node(dir).allocated_size());
             assert_matches_the_core(&tree, &explorer);
         }
         explorer.open(&tree, tree.root_id);
@@ -472,10 +470,10 @@ mod tests {
             all.size - usage[Category::Developer as usize].bytes
         );
         // `Library` holds some of the category: it shrinks by exactly that folder.
-        let developer_bytes = tree.node(developer).allocated_size;
+        let developer_bytes = tree.node(developer).allocated_size();
         assert_eq!(
             view.rows[0].size,
-            tree.node(library).allocated_size - developer_bytes
+            tree.node(library).allocated_size() - developer_bytes
         );
         assert_eq!(first_ring(&view)[0].size, view.rows[0].size);
         assert!(view.rows[0].size < all.rows[0].size);

@@ -17,6 +17,11 @@
 //! the peak resident memory of the process so far. The peak is a high-water mark of the whole
 //! test process: for a figure that belongs to one shape, run that shape alone
 //! (`... scanner_bench_flat`, `scanner_bench_deep`, `scanner_bench_large`).
+//!
+//! The peak also holds what the test itself and the readers need, and it differs from run
+//! to run. The memory of the tree alone is printed next to it: `FileTree::heap_bytes`, the
+//! capacity of the tree's buffers, which is the same on every run. Each shape must stay
+//! under `MAX_TREE_BYTES_PER_ENTRY`.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -25,6 +30,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::*;
+
+/// The most heap memory a tree of one of these shapes may hold per entry: 56 bytes a node
+/// and the name, which is 9 to 10 bytes on average here.
+const MAX_TREE_BYTES_PER_ENTRY: f64 = 68.0;
 
 /// 200 directories of 1,000 empty files: 200,201 entries, two levels.
 fn generate_flat(root: &Path) -> usize {
@@ -125,13 +134,20 @@ fn measure_with(shape: &str, root: &Path, entries: usize, runs: usize, threads: 
         threads => threads,
     };
     let mut times: Vec<Duration> = Vec::new();
+    let mut tree_bytes = 0;
     for _ in 0..runs {
         let started = Instant::now();
         let result = scan(root, &opts, &AtomicBool::new(false), &mut |_| {});
         times.push(started.elapsed());
         assert!(result.complete);
-        assert_eq!(result.tree.nodes.len(), entries);
+        assert_eq!(result.tree.node_count(), entries);
+        tree_bytes = result.tree.heap_bytes();
     }
+    let per_entry = tree_bytes as f64 / entries as f64;
+    assert!(
+        per_entry <= MAX_TREE_BYTES_PER_ENTRY,
+        "{shape}: the tree holds {per_entry:.1} bytes per entry"
+    );
     times.sort();
     let median = times[runs / 2];
     let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
@@ -140,8 +156,8 @@ fn measure_with(shape: &str, root: &Path, entries: usize, runs: usize, threads: 
     });
     eprintln!(
         "scanner_bench {shape}: {threads} threads: {entries} entries, {runs} runs: min {:.1} ms, \
-         median {:.1} ms, max {:.1} ms; {:.0} entries/s at the median; peak RSS so far {peak}; \
-         {cores} cores",
+         median {:.1} ms, max {:.1} ms; {:.0} entries/s at the median; the tree holds \
+         {tree_bytes} bytes, {per_entry:.1} per entry; peak RSS so far {peak}; {cores} cores",
         times[0].as_secs_f64() * 1000.0,
         median.as_secs_f64() * 1000.0,
         times[runs - 1].as_secs_f64() * 1000.0,
