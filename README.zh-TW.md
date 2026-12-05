@@ -43,6 +43,8 @@ shift-out history                                                      # past cl
 
 `scan` 與 `junk` 是唯讀的，`clean` 沒有 `--execute` 就是 dry run。`clean --execute` 是永久刪除：項目不會進垃圾桶，也無法復原，要你輸入 `yes` 的提示會寫明這一點。加上 `--trash` 則是移到垃圾桶，清空垃圾桶前空間不會釋放。`history` 會顯示每次執行用的是哪一種。路徑預設是 home 目錄，`clean` 不會動到它以外的任何東西。完整清單請看 `shift-out --help` 與 `shift-out <COMMAND> --help`，裡面也有全域旗標 `--home`、`--db`、`--rules`。
 
+完整指令參考：[docs/cli.md](docs/cli.md)（英文）。
+
 | 旗標 | 適用指令 | 意思 | 預設 |
 |---|---|---|---|
 | `--top <N>` | `scan` | 列出幾個最大的項目 | 20 |
