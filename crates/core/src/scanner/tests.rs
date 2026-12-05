@@ -1,10 +1,10 @@
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -200,6 +200,98 @@ fn scanner_cancel_before_start() {
 }
 
 #[test]
+fn scanner_cancel_inside_a_large_directory_stops_before_the_rest() {
+    const FILES: usize = 20_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for i in 0..FILES {
+        write(&root.join(format!("f{i:05}")), 10);
+    }
+
+    // With a zero interval progress is reported after the first entry; cancelling from
+    // there raises the flag while the directory is being read.
+    let cancel = AtomicBool::new(false);
+    let result = scan_with(
+        root,
+        &ScanOptions::default(),
+        &cancel,
+        &mut |_| cancel.store(true, Ordering::Relaxed),
+        Duration::ZERO,
+        |_, meta| meta.dev(),
+    );
+
+    assert!(!result.complete);
+    assert!(result.errors.is_empty());
+    let visited = result.tree.nodes.len() - 1;
+    assert!(
+        (1..=CANCEL_INTERVAL).contains(&visited),
+        "visited {visited} of {FILES}"
+    );
+    // What was read is a consistent tree: every node hangs off the root and is aggregated.
+    assert_invariants(&result.tree);
+    let root_node = result.tree.node(result.tree.root_id);
+    assert_eq!(result.tree.children(result.tree.root_id).len(), visited);
+    assert_eq!(root_node.logical_size, 10 * visited as u64);
+    assert_eq!(
+        root_node.allocated_size,
+        result.tree.nodes[1..]
+            .iter()
+            .map(|n| n.allocated_size)
+            .sum::<u64>()
+            + fs::metadata(root).unwrap().blocks() * 512
+    );
+}
+
+#[test]
+fn scanner_directory_on_another_device_is_listed_but_not_entered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("local")).unwrap();
+    fs::create_dir_all(root.join("mount/inner")).unwrap();
+    write(&root.join("local/a.bin"), 100);
+    write(&root.join("mount/inner/b.bin"), 200);
+
+    // Pretends `mount` is the mount point of another volume.
+    fn fake_device(path: &Path, meta: &Metadata) -> u64 {
+        if path.ends_with("mount") {
+            meta.dev() + 1
+        } else {
+            meta.dev()
+        }
+    }
+    let scan_as = |cross_volumes| {
+        scan_with(
+            root,
+            &ScanOptions { cross_volumes },
+            &AtomicBool::new(false),
+            &mut |_| {},
+            PROGRESS_INTERVAL,
+            fake_device,
+        )
+    };
+
+    let stay = scan_as(false);
+    assert!(stay.complete);
+    assert_invariants(&stay.tree);
+    let mount = node(&stay, &root.join("mount"));
+    assert_eq!(mount.kind, FileKind::Directory);
+    assert_eq!(mount.logical_size, 0);
+    assert!(stay.tree.children(mount.id).is_empty());
+    assert!(stay.tree.find(&root.join("mount/inner")).is_none());
+    assert_eq!(node(&stay, &root.join("local")).logical_size, 100);
+    assert_eq!(stay.tree.node(stay.tree.root_id).logical_size, 100);
+
+    let cross = scan_as(true);
+    assert!(cross.complete);
+    assert_invariants(&cross.tree);
+    assert_eq!(
+        node(&cross, &root.join("mount/inner/b.bin")).logical_size,
+        200
+    );
+    assert_eq!(cross.tree.node(cross.tree.root_id).logical_size, 300);
+}
+
+#[test]
 fn scanner_missing_root_is_error() {
     let tmp = tempfile::tempdir().unwrap();
     let result = run(&tmp.path().join("nope"));
@@ -281,4 +373,32 @@ fn scanner_manual_library_caches() {
         progress_calls
     );
     assert_invariants(&result.tree);
+}
+
+/// Run once for the numbers:
+/// `cargo test -p shift-out-core --release -- --ignored --nocapture scanner_manual_timing`
+#[test]
+#[ignore = "slow; prints scan timings for 200,201 entries"]
+fn scanner_manual_timing() {
+    let tmp = tempfile::tempdir().unwrap();
+    for dir in 0..200 {
+        let dir_path = tmp.path().join(format!("dir-{dir:03}"));
+        fs::create_dir(&dir_path).unwrap();
+        for file in 0..1000 {
+            File::create(dir_path.join(format!("file-{file:04}"))).unwrap();
+        }
+    }
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let started = Instant::now();
+        let result = run(tmp.path());
+        times.push(started.elapsed());
+        assert!(result.complete);
+        assert_eq!(result.tree.nodes.len(), 200_201);
+    }
+    times.sort();
+    eprintln!(
+        "scan of 200,201 entries, 7 runs: min {:?}, median {:?}, max {:?}",
+        times[0], times[3], times[6]
+    );
 }

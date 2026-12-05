@@ -88,7 +88,7 @@ pub fn scan(
 - Hard link：link 數大於 1 的檔案以 device ID + inode 去重，只有第一次遇到的路徑計入容量，其餘路徑的容量是 0。
 - 單一項目或目錄讀取失敗不中止掃描：錯誤記在 `errors`（路徑、是權限不足還是其他錯誤、訊息），讀不到的目錄的 `scan_status` 標成 `PermissionDenied` 或 `Error`，`complete` 變成 false。掃描途中消失的項目直接略過。
 - 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。
-- Cooperative cancellation：每開始處理一個目錄前檢查一次 `cancel`，被取消的掃描回傳到目前為止的樹，`complete` 是 false。
+- Cooperative cancellation：每開始處理一個目錄前檢查一次 `cancel`，在同一個目錄內每讀 256 個項目再檢查一次，所以項目很多的目錄也會很快停下。被取消的掃描回傳到目前為止的樹（已讀到的節點都掛在樹上，容量照常往上加總），`complete` 是 false。
 - 程式不檢查也不要求 Full Disk Access；沒有授權而讀不到的目錄就是上面的不完整掃描。
 
 實測（2026-12-05，release build，一台機器）：掃描 `~/Library/Caches`（220 萬筆、44.6 GiB）87 秒，allocated 總和與 `du -sk` 完全相同；`junk ~/Library` 的 peak RSS 約 486 MB。
@@ -126,7 +126,7 @@ pub trait Platform {
 |---|---|
 | `disk_usage` | `statfs`，回傳 total、free、available bytes |
 | `file_identity` | `lstat` 的 device ID 與 inode（symlink 回傳的是 link 本身） |
-| `move_to_trash` | `trash` crate 的 NSFileManager 模式；symlink 被移走的是 link 本身，不是目標 |
+| `move_to_trash` | `trash` crate 的 NSFileManager 模式；symlink 被移走的是 link 本身，不是目標。不是合法 UTF-8 的路徑直接回傳錯誤，不碰任何檔案（見 [cleanup.md](cleanup.md)） |
 | `reveal_in_file_manager` | `open -R` |
 
 Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試用假的 `Platform` 取代。
@@ -137,18 +137,20 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 
 ## Scan cache
 
-掃描結果存檔，讓 Desktop 不必每次啟動都重掃。實作在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`），只有 Desktop 使用，CLI 不用。
+掃描結果存檔，讓 Desktop 不必每次啟動都重掃。實作在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`、`prune`），只有 Desktop 使用，CLI 不用。
 
 - **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
 - **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
 - **隱私**：檔案包含掃描範圍內的所有檔名，所以只留在本機、權限 0600。寫入是先寫同目錄的暫存檔、`fsync`、再 rename，不會留下寫到一半的檔。
-- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 1），整數用 LEB128，結尾有 end marker。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
-- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。格式沒有 checksum，所以數值被改掉但結構仍一致的損毀偵測不到。
+- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 2），整數用 LEB128，結尾是 end marker 與 checksum。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
+- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
+- **Checksum**：檔案最後 8 bytes 是前面所有 bytes 的 FNV-1a 64-bit hash，存檔時邊寫邊算，載入時邊讀邊算，不符就當作沒有存檔。數值被改掉但結構仍一致的損毀（例如某個 size 變了）靠它擋下；只改到單一 byte 的損毀一定會被發現。它防的是意外損毀，不是防竄改。
 - **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
 - **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）後刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
+- **清理（`prune`）**：`prune(dir)` 刪除存檔目錄裡用不到的檔案並回傳刪掉的數量：記錄的根目錄已經不存在的存檔、格式版本不同的存檔、存檔中斷留下的暫存檔（`*.tmp`）。只處理檔名是 `*.scan` 或 `*.tmp`、開頭是 magic 的一般檔案；其他檔案、symlink、子目錄、header 讀不出來的檔、無法確認根目錄是否存在的存檔都不動。根目錄在沒掛上的外接磁碟時也算不存在。不能與同一個目錄的 `save` 同時執行。
 - **Desktop 的流程**：`session::scanned`（掃完後存檔並建立 session）與 `session::open`（有存檔就回傳 session，沒有就回報需要掃描）都在背景 thread 執行。存檔寫入或刪除失敗只顯示訊息，不影響這次的掃描結果。
 
-實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 71–97 ms、載入約 83 ms、檔案 55.9 MB（每個節點約 56 bytes）。
+實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 145–159 ms、載入約 142 ms、檔案 55.9 MB（每個節點約 56 bytes）；其中 checksum 約佔存檔與載入各 60 ms。
 
 ## Desktop 的結構
 

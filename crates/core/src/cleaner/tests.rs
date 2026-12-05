@@ -690,6 +690,85 @@ fn cleaner_one_failing_item_does_not_stop_the_others() {
     );
 }
 
+/// APFS refuses to create a name that is not valid UTF-8, so the two halves of this case are
+/// shown separately: a plan item with such a path, and an existing item for which the
+/// platform answers with the refusal `MacOs::move_to_trash` gives a non-UTF-8 path.
+#[test]
+fn cleaner_non_utf8_path_fails_only_its_own_item() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use crate::platform::macos::MacOs;
+
+    struct Refusing {
+        inner: TestPlatform,
+        refused: PathBuf,
+        non_utf8: PathBuf,
+    }
+    impl Platform for Refusing {
+        fn disk_usage(&self, path: &Path) -> Result<DiskUsage, PlatformError> {
+            self.inner.disk_usage(path)
+        }
+        fn file_identity(&self, path: &Path) -> Result<FileIdentity, PlatformError> {
+            self.inner.file_identity(path)
+        }
+        fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError> {
+            if path == self.refused {
+                // The real guard: it returns before any file system call.
+                return MacOs.move_to_trash(&self.non_utf8);
+            }
+            self.inner.move_to_trash(path)
+        }
+        fn reveal_in_file_manager(&self, path: &Path) -> Result<(), PlatformError> {
+            self.inner.reveal_in_file_manager(path)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = ["a", "b", "c", "caf%E9"]
+        .iter()
+        .map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"junk").unwrap();
+            path
+        })
+        .collect();
+    let non_utf8 = root.path().join(OsString::from_vec(b"caf\xe9".to_vec()));
+    let mut ghost = item_for(&paths[0]);
+    ghost.path = non_utf8.clone();
+    let plan = plan_of(vec![
+        item_for(&paths[0]),
+        ghost,
+        item_for(&paths[1]),
+        item_for(&paths[2]),
+    ]);
+    let platform = Refusing {
+        inner: TestPlatform::new(),
+        refused: paths[1].clone(),
+        non_utf8,
+    };
+
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+
+    let results = outcomes(&report);
+    assert_eq!(results[0], &ItemOutcome::Trashed);
+    assert!(matches!(results[1], ItemOutcome::Skipped(reason) if !reason.is_empty()));
+    assert!(
+        matches!(results[2], ItemOutcome::Failed(reason) if reason.contains("not valid UTF-8"))
+    );
+    assert_eq!(results[3], &ItemOutcome::Trashed);
+    // Only the two trashed items moved; the percent-encoded look-alike is untouched.
+    assert!(!paths[0].exists());
+    assert!(paths[1].exists());
+    assert!(!paths[2].exists());
+    assert_eq!(fs::read(&paths[3]).unwrap(), b"junk");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_dir(platform.inner.trash.path()).unwrap().count(),
+        2
+    );
+}
+
 #[test]
 fn cleaner_inspect_only_managed_and_permanent_delete_are_not_executed() {
     let root = tempfile::tempdir().unwrap();
