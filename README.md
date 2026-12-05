@@ -43,6 +43,8 @@ shift-out history                                                      # past cl
 
 `scan` and `junk` are read-only, and `clean` is a dry run unless `--execute` is given. `clean --execute` deletes permanently: the items do not go to the Trash and cannot be restored, and the prompt says so before you type `yes`. With `--trash` the items are moved to the Trash instead, and no space is freed until you empty it. `history` shows which of the two each run used. The path defaults to your home folder, and `clean` never touches anything outside it. `shift-out --help` and `shift-out <COMMAND> --help` list everything, including the global flags `--home`, `--db` and `--rules`.
 
+Full command reference: [docs/cli.md](docs/cli.md).
+
 | Flag | Applies to | Meaning | Default |
 |---|---|---|---|
 | `--top <N>` | `scan` | How many of the largest items to list | 20 |

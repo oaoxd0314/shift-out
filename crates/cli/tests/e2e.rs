@@ -2195,3 +2195,88 @@ fn clean_execute_deletes_only_inside_the_scanned_directory_and_keeps_link_target
     assert!(env.exists("Library/Application Support/SomeApp/Cache/blob"));
     assert_eq!(env.trash_count(), 0);
 }
+
+/// `docs/cli.md` is the reference of the command line: it has a section for every command
+/// and names every option, and it names no option that the binary does not have.
+#[test]
+fn cli_reference_matches_the_command_tree() {
+    const FIX: &str = "update docs/cli.md so it matches `shift-out --help`";
+
+    // Every `--long-option` token of `text`.
+    fn long_options(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut prev = ' ';
+        for (at, ch) in text.char_indices() {
+            if text[at..].starts_with("--") && prev != '-' && !prev.is_ascii_alphanumeric() {
+                let name: String = text[at + 2..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                    .collect();
+                let name = name.trim_end_matches('-');
+                if name.starts_with(|c: char| c.is_ascii_lowercase()) {
+                    found.push(name.to_string());
+                }
+            }
+            prev = ch;
+        }
+        found
+    }
+
+    // The section headed "## `<path>`" or "### `<path>`", up to the next heading.
+    fn section(doc: &str, path: &str) -> Option<String> {
+        let mut lines = doc
+            .lines()
+            .skip_while(|line| *line != format!("## `{path}`") && *line != format!("### `{path}`"));
+        lines.next()?;
+        let body: Vec<&str> = lines
+            .take_while(|line| !line.starts_with("## ") && !line.starts_with("### "))
+            .collect();
+        Some(body.join("\n"))
+    }
+
+    // Walks the tree: a section per command, its own options in that section, the options
+    // every command shares anywhere in the document. Collects every long option in `known`.
+    fn check(command: &clap::Command, path: &str, doc: &str, known: &mut Vec<String>) {
+        let is_root = path == "shift-out";
+        let body = match is_root {
+            true => doc.to_string(),
+            false => section(doc, path).unwrap_or_else(|| {
+                panic!("docs/cli.md has no section headed `{path}` for that command: {FIX}")
+            }),
+        };
+        for arg in command.get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            known.push(long.to_string());
+            let shared = is_root || arg.is_global_set() || long == "help";
+            let (text, place) = match shared {
+                true => (doc, "docs/cli.md".to_string()),
+                false => (body.as_str(), format!("the `{path}` section of docs/cli.md")),
+            };
+            assert!(
+                long_options(text).iter().any(|name| name == long),
+                "`{path}` has the option --{long}, which {place} does not mention: {FIX}"
+            );
+        }
+        // The generated `help` command repeats the tree below it; its own section is enough.
+        if command.get_name() == "help" {
+            return;
+        }
+        for sub in command.get_subcommands() {
+            check(sub, &format!("{path} {}", sub.get_name()), doc, known);
+        }
+    }
+
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md");
+    let doc = fs::read_to_string(&file).unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+    let mut root = <Cli as clap::CommandFactory>::command();
+    root.build();
+    let mut known = Vec::new();
+    check(&root, "shift-out", &doc, &mut known);
+
+    for name in long_options(&doc) {
+        assert!(
+            known.contains(&name),
+            "docs/cli.md mentions --{name}, which no command has: {FIX}"
+        );
+    }
+}

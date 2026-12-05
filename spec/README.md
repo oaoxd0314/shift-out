@@ -13,6 +13,7 @@
 | [junk-detection.md](junk-detection.md) | 規則模型、風險分級、規則衝突、內建規則清單、使用者規則檔 |
 | [cleanup.md](cleanup.md) | 清除流程與安全規則 |
 | [roadmap.md](roadmap.md) | 大方向，連到對應的 issues |
+| [../docs/cli.md](../docs/cli.md) | CLI 完整參考（英文）：每個指令、子指令、參數與選項，由測試對照 clap 指令樹 |
 
 `assets/` 放這些文件引用的圖。
 
