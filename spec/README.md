@@ -33,7 +33,7 @@
 
 ## 如何測試
 
-    cargo test -p shift-out-core -- app cleaner storage detector scanner model
+    cargo test -p shift-out-core -- app cleaner storage detector scanner model delete_permanently_
     cargo test -p shift-out-cli
     cargo test -p shift-out-desktop
 

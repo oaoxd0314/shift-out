@@ -60,7 +60,7 @@ jobs:
       - name: Test
         # Platform tests move files into the real Trash; skip them here.
         run: |
-          cargo test --locked -p shift-out-core -- app cleaner storage detector scanner model
+          cargo test --locked -p shift-out-core -- app cleaner storage detector scanner model delete_permanently_
           cargo test --locked -p shift-out-cli
           cargo test --locked -p shift-out-desktop
 
