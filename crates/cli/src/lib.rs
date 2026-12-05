@@ -1,5 +1,8 @@
-//! Command logic of the `shift-out` binary. Everything here takes the platform, stdin and
-//! stdout as parameters so tests can run it against a fake home with a fake Trash.
+//! The `shift-out` binary as a presentation of `shift_out_core::app`: argument parsing, calls
+//! into the core, output formatting. What may be selected, how the rules file is loaded and
+//! edited and when a scan is saved are decided in the core, never here. Everything takes the
+//! platform, stdin and stdout as parameters so tests can run it against a fake home with a
+//! fake Trash.
 
 use std::error::Error;
 use std::io::{BufRead, IsTerminal, Write};
@@ -8,30 +11,37 @@ use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
+use shift_out_core::app::{
+    self, DataPaths, EditOutcome, Exclusion, Filter, RiskFilter, RuleEdit, RuleEditError, Rules,
+    Scan, ScanSource,
+};
 use shift_out_core::cleaner;
-use shift_out_core::detector::{self, RuleError, RuleSet, UserRules};
 use shift_out_core::model::{
-    CleanupStrategy, ItemOutcome, JunkCandidate, JunkCategory, ManagedAction, Regenerability,
-    RiskLevel, ScanProgress,
+    CleanupReport, CleanupStrategy, ItemOutcome, JunkCandidate, JunkCategory, ManagedAction,
+    Regenerability, RiskLevel, ScanProgress,
 };
 use shift_out_core::platform::Platform;
-use shift_out_core::scanner::{self, ScanOptions, ScanResult};
+use shift_out_core::scanner::ScanOptions;
 use shift_out_core::storage::History;
 
 const EXAMPLES: &str = "\
 EXAMPLES:
   shift-out scan ~/Library --top 10
-      Show the 10 largest items in ~/Library (read-only)
+      Show the storage categories and the 10 largest items in ~/Library (read-only)
   shift-out junk ~/Library --risk low,medium --min-size 500MB
       List low and medium risk candidates of at least 500 MB (read-only)
   shift-out junk --rule xcode-derived-data --json
       One rule only, as JSON (read-only)
+  shift-out junk --saved-scan
+      List candidates from the saved scan of the home directory instead of scanning again
   shift-out clean ~/Library --risk low,medium --min-size 1GB
       Dry run: show what would be moved to the Trash, change nothing
   shift-out clean ~/Library --risk low,medium --min-size 1GB --execute
       Scan and clean in one command; asks you to type `yes` first
   shift-out clean --rule app-caches --rule homebrew-cache --execute --yes
       Clean two rules without the prompt (for scripts)
+  shift-out clean ~/Library --risk low,medium --include-not-regenerable
+      Dry run that also selects items that cannot be recreated, such as logs
   shift-out rules set-risk pnpm-cache high
       Change the risk of one rule in your rules file
   shift-out rules ignore ~/Library/Caches/JetBrains
@@ -40,6 +50,10 @@ EXAMPLES:
       Show past cleanup runs
 
 Run `shift-out <COMMAND> --help` for the options of one command.";
+
+const SAVED_SCAN_HELP: &str = "Use the scan saved for this directory instead of scanning again, \
+when there is one; the output says when it was taken. Without a saved scan the directory is \
+scanned as usual [default: always scan]";
 
 /// Find and safely remove what inflates macOS "System Data".
 #[derive(Parser, Debug)]
@@ -60,6 +74,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     pub rules: Option<PathBuf>,
 
+    /// Where finished scans are saved, one per scanned directory; shared with the desktop app
+    /// [default: <home>/Library/Application Support/shift-out/scan-cache]
+    #[arg(long, global = true, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -73,8 +92,17 @@ pub enum Command {
         /// How many of the largest direct children to list
         #[arg(long, value_name = "N", default_value_t = 20)]
         top: usize,
+        /// Print the result as JSON instead of text
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = SAVED_SCAN_HELP)]
+        saved_scan: bool,
     },
     /// List junk candidates with the reason, risk and side effect of each (read-only)
+    #[command(mut_arg("include_not_regenerable", |arg| arg.help(
+        "Count items that cannot be recreated (e.g. logs) in the closing line about what \
+         `shift-out clean` would move; the list itself always shows them [default: not counted]"
+    )))]
     Junk {
         /// Directory to scan [default: the home directory]
         path: Option<PathBuf>,
@@ -83,12 +111,14 @@ pub enum Command {
         json: bool,
         #[command(flatten)]
         filters: Filters,
+        #[arg(long, help = SAVED_SCAN_HELP)]
+        saved_scan: bool,
     },
     /// Move junk to the Trash, chosen by risk, size and rule. Dry run unless --execute is given
     #[command(mut_arg("risk", |arg| arg.help(
         "Risk levels to select, comma-separated: low, medium, high (e.g. low,medium). \
-         Protected items, items not cleaned by moving to the Trash and items that cannot be \
-         recreated are never selected [default: low]"
+         Protected items and items not cleaned by moving to the Trash are never selected; \
+         items that cannot be recreated only with --include-not-regenerable [default: low]"
     )))]
     Clean {
         /// Directory to scan; nothing outside it is ever touched [default: the home directory]
@@ -98,6 +128,8 @@ pub enum Command {
         /// Shorthand for `--risk low,medium`; cannot be combined with --risk
         #[arg(long, conflicts_with = "risk")]
         include_medium: bool,
+        #[arg(long, help = SAVED_SCAN_HELP)]
+        saved_scan: bool,
         /// Really move the selected items to the Trash, after you type `yes`
         /// [default: dry run, nothing is changed]
         #[arg(long)]
@@ -165,100 +197,68 @@ pub enum RulesAction {
 pub struct Filters {
     /// Only these risk levels, comma-separated: low, medium, high (e.g. low,medium)
     /// [default: every level, protected included]
-    #[arg(long, value_name = "LEVELS", value_delimiter = ',', value_parser = parse_risk)]
-    pub risk: Vec<RiskLevel>,
+    #[arg(long, value_name = "LEVELS", value_parser = app::parse_risks)]
+    pub risk: Option<RiskFilter>,
 
     /// Only items whose estimated reclaimable size is at least this: plain bytes, or a number
     /// with KB, MB, GB or TB (decimal: 1GB = 1,000,000,000 bytes; e.g. 500MB, 1.5GB)
     /// [default: no minimum]
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    #[arg(long, value_name = "SIZE", value_parser = app::parse_size)]
     pub min_size: Option<u64>,
 
     /// Only candidates of this rule id (the `rule_id` field of `junk --json`); repeat the
     /// option for several rules. An unknown id is an error [default: every rule]
     #[arg(long, value_name = "ID")]
     pub rule: Vec<String>,
+
+    /// Also select items that cannot be recreated once the Trash is emptied (e.g. logs), when
+    /// they match the other filters. The output warns about them and lists each one
+    /// [default: such items are never selected]
+    #[arg(long)]
+    pub include_not_regenerable: bool,
 }
 
 impl Filters {
-    fn matches(&self, candidate: &JunkCandidate) -> bool {
-        (self.risk.is_empty() || self.risk.contains(&candidate.risk))
-            && bytes_of(candidate) >= self.min_size.unwrap_or(0)
-            && (self.rule.is_empty() || self.rule.contains(&candidate.rule_id))
-    }
-
-    fn is_empty(&self) -> bool {
-        self.risk.is_empty() && self.min_size.is_none() && self.rule.is_empty()
-    }
-
-    fn describe(&self) -> String {
-        let risks: Vec<&str> = self.risk.iter().map(|&risk| risk_label(risk)).collect();
-        format!(
-            "Filters: risk = {}; min size = {}; rules = {}",
-            if risks.is_empty() { "any".to_string() } else { risks.join(",") },
-            self.min_size.map_or("none".to_string(), human),
-            if self.rule.is_empty() { "any".to_string() } else { self.rule.join(",") }
-        )
-    }
-
-    /// A typo in `--rule` must not silently select nothing.
-    fn check_rules(&self, known: &RuleSet) -> CliResult<()> {
-        for id in &self.rule {
-            if !known.rules.iter().any(|rule| &rule.id == id) {
-                let ids: Vec<&str> = known.rules.iter().map(|rule| rule.id.as_str()).collect();
-                return Err(format!(
-                    "unknown rule id `{id}`: nothing was selected for it. Known rule ids: {}",
-                    ids.join(", ")
-                )
-                .into());
-            }
+    /// The core filter of these options; `risks` is what applies without `--risk`.
+    fn filter(&self, risks: RiskFilter) -> Filter {
+        Filter {
+            risks: self.risk.clone().unwrap_or(risks),
+            min_size: self.min_size.unwrap_or(0),
+            rules: self.rule.clone(),
+            include_not_regenerable: self.include_not_regenerable,
         }
-        Ok(())
     }
 }
 
+/// True when the filter lets every candidate through: there is nothing to echo.
+fn lists_everything(filter: &Filter) -> bool {
+    filter.risks == RiskFilter::Any && filter.min_size == 0 && filter.rules.is_empty()
+}
+
+fn describe(filter: &Filter) -> String {
+    let risks = match &filter.risks {
+        RiskFilter::Any => "any".to_string(),
+        RiskFilter::Only(levels) => {
+            let labels: Vec<&str> = levels.iter().map(|&risk| risk_label(risk)).collect();
+            labels.join(",")
+        }
+    };
+    format!(
+        "Filters: risk = {risks}; min size = {}; rules = {}",
+        if filter.min_size == 0 { "none".to_string() } else { human(filter.min_size) },
+        if filter.rules.is_empty() { "any".to_string() } else { filter.rules.join(",") }
+    )
+}
+
+/// The risk a rule may be set to: any level, Protected included.
 fn parse_any_risk(text: &str) -> Result<RiskLevel, String> {
-    match text {
-        "protected" => Ok(RiskLevel::Protected),
-        _ => parse_risk(text).map_err(|_| "accepted levels are low, medium, high, protected".into()),
-    }
-}
-
-fn parse_risk(text: &str) -> Result<RiskLevel, String> {
     match text {
         "low" => Ok(RiskLevel::Low),
         "medium" => Ok(RiskLevel::Medium),
         "high" => Ok(RiskLevel::High),
-        _ => Err("accepted levels are low, medium, high".into()),
+        "protected" => Ok(RiskLevel::Protected),
+        _ => Err("accepted levels are low, medium, high, protected".into()),
     }
-}
-
-/// Plain bytes, or a number with a decimal unit: `500MB`, `1.5gb`.
-fn parse_size(text: &str) -> Result<u64, String> {
-    let bad = || {
-        format!(
-            "`{text}` is not a size; use bytes or a number with KB, MB, GB or TB, \
-             e.g. 500MB or 1.5GB"
-        )
-    };
-    let text = text.trim();
-    let split = text
-        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(split);
-    let factor: u64 = match unit.trim().to_ascii_uppercase().as_str() {
-        "" | "B" => return number.parse().map_err(|_| bad()),
-        "KB" => 1_000,
-        "MB" => 1_000_000,
-        "GB" => 1_000_000_000,
-        "TB" => 1_000_000_000_000,
-        _ => return Err(bad()),
-    };
-    let bytes = number.parse::<f64>().map_err(|_| bad())? * factor as f64;
-    if bytes >= u64::MAX as f64 {
-        return Err(bad());
-    }
-    Ok(bytes.round() as u64)
 }
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -282,72 +282,96 @@ pub fn run(
             &std::env::var_os("HOME").ok_or("HOME is not set; pass --home")?,
         ))?,
     };
-    let db = cli
-        .db
-        .clone()
-        .unwrap_or_else(|| home.join("Library/Application Support/shift-out/history.db"));
+    let mut paths = DataPaths::for_home(&home);
+    if let Some(db) = &cli.db {
+        paths.history_db = db.clone();
+    }
+    if let Some(rules) = &cli.rules {
+        paths.rules_file = rules.clone();
+    }
+    if let Some(dir) = &cli.cache_dir {
+        paths.scan_cache_dir = dir.clone();
+    }
     let root_of = |path: &Option<PathBuf>| match path {
         Some(path) => resolve(path),
         None => Ok(home.clone()),
     };
-
-    let rules_path = cli
-        .rules
-        .clone()
-        .unwrap_or_else(|| UserRules::default_path(&home));
+    let source = |saved_scan: bool| match saved_scan {
+        true => ScanSource::PreferSaved,
+        false => ScanSource::Fresh,
+    };
 
     match &cli.command {
         Command::Rules { action, json } => {
-            cmd_rules(action.as_ref(), *json, &rules_path, &home, out)?;
+            cmd_rules(action.as_ref(), *json, &paths.rules_file, &home, out)?;
             Ok(true)
         }
-        Command::Scan { path, top } => {
-            cmd_scan(&root_of(path)?, *top, platform, out)?;
+        Command::Scan { path, top, json, saved_scan } => {
+            let scan = scan(&root_of(path)?, source(*saved_scan), &paths)?;
+            cmd_scan(&scan, &home, *top, *json, platform, out)?;
             Ok(true)
         }
-        Command::Junk { path, json, filters } => {
-            let (rules, _) = effective_rules(&rules_path)?;
-            filters.check_rules(&rules)?;
-            cmd_junk(&root_of(path)?, &home, *json, filters, &rules, out)?;
+        Command::Junk { path, json, filters, saved_scan } => {
+            let rules = load_rules(&paths.rules_file)?;
+            let filter = filters.filter(RiskFilter::Any);
+            validate(&filter, &rules)?;
+            let scan = scan(&root_of(path)?, source(*saved_scan), &paths)?;
+            cmd_junk(&scan, &home, *json, &filter, &rules, out)?;
             Ok(true)
         }
         Command::Clean {
             path,
             filters,
             include_medium,
+            saved_scan,
             execute,
             yes,
         } => {
-            let (rules, user) = effective_rules(&rules_path)?;
-            filters.check_rules(&rules)?;
-            let user_note = (!user.is_empty()).then(|| {
-                format!(
-                    "User rules in effect: {} ({} override(s), {} ignore(s), {} extra rule(s))",
-                    rules_path.display(),
-                    user.overrides().len(),
-                    user.ignores().len(),
-                    rules.rules.iter().filter(|rule| rule.user_defined).count()
-                )
-            });
-            let risk_defaulted = filters.risk.is_empty() && !*include_medium;
-            let mut filters = filters.clone();
-            if *include_medium {
-                filters.risk = vec![RiskLevel::Low, RiskLevel::Medium];
-            } else if filters.risk.is_empty() {
-                filters.risk = vec![RiskLevel::Low];
+            let rules = load_rules(&paths.rules_file)?;
+            let risks = match include_medium {
+                true => app::parse_risks("low,medium")?,
+                false => Filter::default_for_clean().risks,
+            };
+            let filter = filters.filter(risks);
+            validate(&filter, &rules)?;
+            let root = root_of(path)?;
+
+            // Everything known before the scan is said before the scan.
+            writeln!(out, "{}", describe(&filter))?;
+            if filter.include_not_regenerable {
+                writeln!(
+                    out,
+                    "Items that cannot be recreated are included (--include-not-regenerable)."
+                )?;
             }
+            let extra = rules.list().iter().filter(|rule| rule.user_defined).count();
+            let (overrides, ignores) = (rules.overrides().len(), rules.ignores().len());
+            if overrides + ignores + extra > 0 {
+                writeln!(
+                    out,
+                    "User rules in effect: {} ({overrides} override(s), {ignores} ignore(s), \
+                     {extra} extra rule(s))",
+                    rules.path().display()
+                )?;
+            }
+            if filter.risks.allows(RiskLevel::High) {
+                writeln!(out, "{HIGH_RISK_WARNING}")?;
+            }
+            writeln!(out)?;
+            out.flush()?;
+
+            let scan = scan(&root, source(*saved_scan), &paths)?;
             let opts = CleanOptions {
-                filters,
-                risk_defaulted,
+                filter,
+                risk_defaulted: filters.risk.is_none() && !*include_medium,
                 rules,
-                user_note,
                 execute: *execute,
                 yes: *yes,
             };
-            cmd_clean(&root_of(path)?, &home, &db, opts, platform, input, out)
+            cmd_clean(&scan, &home, &paths, opts, platform, input, out)
         }
         Command::History => {
-            cmd_history(&home, &db, out)?;
+            cmd_history(&home, &paths.history_db, out)?;
             Ok(true)
         }
     }
@@ -355,7 +379,8 @@ pub fn run(
 
 // --- scan ---
 
-fn scan_with_progress(root: &Path) -> ScanResult {
+/// Scans `root`, or with `PreferSaved` takes its saved scan. A finished scan is saved.
+fn scan(root: &Path, source: ScanSource, paths: &DataPaths) -> CliResult<Scan> {
     let tty = std::io::stderr().is_terminal();
     let mut on_progress = |p: ScanProgress| {
         if tty {
@@ -369,8 +394,10 @@ fn scan_with_progress(root: &Path) -> ScanResult {
             );
         }
     };
-    let result = scanner::scan(
+    let scan = app::scan(
+        paths,
         root,
+        source,
         &ScanOptions::default(),
         &AtomicBool::new(false),
         &mut on_progress,
@@ -378,38 +405,126 @@ fn scan_with_progress(root: &Path) -> ScanResult {
     if tty {
         eprint!("\r\x1b[K");
     }
-    result
+    let scan = scan.ok_or("the scan was cancelled")?;
+    if let Some(error) = &scan.cache_error {
+        eprintln!("warning: {error}");
+    }
+    Ok(scan)
 }
 
-fn warn_incomplete(result: &ScanResult, out: &mut dyn Write) -> std::io::Result<()> {
-    if result.complete {
+/// Says that the data is a saved scan and how old it is. Nothing for a scan of this run.
+fn note_saved(scan: &Scan, out: &mut dyn Write) -> std::io::Result<()> {
+    if !scan.from_saved {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Using the scan saved {} ({} UTC); run without --saved-scan to rescan\n",
+        ago(scan.scanned_at),
+        utc(scan.scanned_at)
+    )
+}
+
+fn warn_incomplete(scan: &Scan, out: &mut dyn Write) -> std::io::Result<()> {
+    if scan.complete {
         return Ok(());
     }
     const SHOWN: usize = 5;
     writeln!(
         out,
         "WARNING: scan incomplete: {} location(s) could not be read, sizes below are a lower bound.",
-        result.errors.len()
+        scan.errors.len()
     )?;
-    for err in result.errors.iter().take(SHOWN) {
+    for err in scan.errors.iter().take(SHOWN) {
         writeln!(out, "  {}: {}", err.path.display(), err.message)?;
     }
-    if result.errors.len() > SHOWN {
-        writeln!(out, "  ... and {} more", result.errors.len() - SHOWN)?;
+    if scan.errors.len() > SHOWN {
+        writeln!(out, "  ... and {} more", scan.errors.len() - SHOWN)?;
     }
     writeln!(out)
 }
 
 fn cmd_scan(
-    root: &Path,
+    scan: &Scan,
+    home: &Path,
     top: usize,
+    json: bool,
     platform: &dyn Platform,
     out: &mut dyn Write,
 ) -> CliResult<()> {
-    let result = scan_with_progress(root);
-    let tree = &result.tree;
+    let tree = &scan.tree;
+    let root = &tree.root_path;
     let covered = tree.node(tree.root_id).allocated_size;
+    let categories = app::breakdown(tree, home);
+    let percent = |bytes: u64| bytes as f64 * 100.0 / covered.max(1) as f64;
+    let mut children: Vec<_> = tree
+        .children(tree.root_id)
+        .iter()
+        .map(|&id| tree.node(id))
+        .collect();
+    children.sort_by_key(|node| std::cmp::Reverse(node.allocated_size));
+    let total = children.len();
+    children.truncate(top);
+    let usage = platform.disk_usage(root)?;
+    let used = usage.total_bytes.saturating_sub(usage.free_bytes);
 
+    if json {
+        note_saved(scan, &mut std::io::stderr())?;
+        warn_incomplete(scan, &mut std::io::stderr())?;
+        let comma = |i: usize, len: usize| if i + 1 < len { "," } else { "" };
+        writeln!(out, "{{")?;
+        writeln!(out, "  \"root\": {},", json_str(&root.to_string_lossy()))?;
+        writeln!(out, "  \"from_saved_scan\": {},", scan.from_saved)?;
+        writeln!(out, "  \"scanned_at\": {},", json_str(&utc(scan.scanned_at)))?;
+        writeln!(out, "  \"complete\": {},", scan.complete)?;
+        writeln!(out, "  \"entries\": {},", tree.nodes.len())?;
+        writeln!(out, "  \"bytes\": {covered},")?;
+        writeln!(out, "  \"categories\": [")?;
+        for (i, entry) in categories.iter().enumerate() {
+            let folders: Vec<String> = entry
+                .folders
+                .iter()
+                .map(|folder| {
+                    format!(
+                        "{{\"path\": {}, \"bytes\": {}}}",
+                        json_str(&folder.path.to_string_lossy()),
+                        folder.bytes
+                    )
+                })
+                .collect();
+            writeln!(
+                out,
+                "    {{\"category\": {}, \"bytes\": {}, \"share_percent\": {:.1}, \
+                 \"folders\": [{}]}}{}",
+                json_str(entry.category.label()),
+                entry.bytes,
+                percent(entry.bytes),
+                folders.join(", "),
+                comma(i, categories.len())
+            )?;
+        }
+        writeln!(out, "  ],")?;
+        writeln!(out, "  \"largest\": [")?;
+        for (i, node) in children.iter().enumerate() {
+            writeln!(
+                out,
+                "    {{\"name\": {}, \"bytes\": {}}}{}",
+                json_str(&node.name.to_string_lossy()),
+                node.allocated_size,
+                comma(i, children.len())
+            )?;
+        }
+        writeln!(out, "  ],")?;
+        writeln!(
+            out,
+            "  \"volume\": {{\"used_bytes\": {used}, \"not_covered_bytes\": {}}}",
+            used.saturating_sub(covered)
+        )?;
+        writeln!(out, "}}")?;
+        return Ok(());
+    }
+
+    note_saved(scan, out)?;
     writeln!(
         out,
         "Scanned {}: {} entries, {} on disk\n",
@@ -418,14 +533,20 @@ fn cmd_scan(
         human(covered)
     )?;
 
-    let mut children: Vec<_> = tree
-        .children(tree.root_id)
-        .iter()
-        .map(|&id| tree.node(id))
-        .collect();
-    children.sort_by_key(|node| std::cmp::Reverse(node.allocated_size));
-    writeln!(out, "Largest {} of {} items:", top.min(children.len()), children.len())?;
-    for node in children.iter().take(top) {
+    writeln!(out, "Storage categories:")?;
+    for entry in categories.iter().filter(|entry| entry.bytes > 0) {
+        writeln!(
+            out,
+            "{:>10}  {:>5.1}%  {}",
+            human(entry.bytes),
+            percent(entry.bytes),
+            entry.category.label()
+        )?;
+    }
+    writeln!(out)?;
+
+    writeln!(out, "Largest {} of {total} items:", children.len())?;
+    for node in &children {
         writeln!(
             out,
             "{:>10}  {}",
@@ -435,10 +556,8 @@ fn cmd_scan(
     }
     writeln!(out)?;
 
-    warn_incomplete(&result, out)?;
+    warn_incomplete(scan, out)?;
 
-    let usage = platform.disk_usage(root)?;
-    let used = usage.total_bytes.saturating_sub(usage.free_bytes);
     writeln!(out, "Volume:")?;
     writeln!(out, "{:>10}  used on the volume", human(used))?;
     writeln!(out, "{:>10}  covered by this scan", human(covered))?;
@@ -452,65 +571,49 @@ fn cmd_scan(
 
 // --- junk ---
 
-/// Built-in rules with the user's file applied, and the file's contents. Fails closed: a file
-/// that cannot be read or applied is an error, never an empty file. Warnings go to stderr.
-fn effective_rules(path: &Path) -> CliResult<(RuleSet, UserRules)> {
-    let named = |err: RuleError| match err {
-        // The other variants already start with the path.
-        RuleError::Invalid(_) => format!("user rules file {}: {err}", path.display()),
-        _ => format!("user rules file {err}"),
-    };
-    let user = UserRules::load(path).map_err(named)?;
-    let (set, warnings) = RuleSet::builtin()?.with_user(&user).map_err(named)?;
-    for warning in warnings {
+/// The effective rules. Fails closed: a rules file that cannot be read or applied is an
+/// error, never the built-in rules alone. Warnings go to stderr.
+fn load_rules(path: &Path) -> CliResult<Rules> {
+    let rules = Rules::load(path);
+    if let Some(error) = rules.blocked() {
+        return Err(error.into());
+    }
+    for warning in rules.warnings() {
         eprintln!("warning: {warning}");
     }
-    Ok((set, user))
+    Ok(rules)
 }
 
-/// What `clean` may ever select, whatever the filters say: trashable, not irreplaceable and
-/// not Protected.
-fn cleanable(candidate: &JunkCandidate) -> bool {
-    candidate.cleanup_strategy == CleanupStrategy::MoveToTrash
-        && candidate.regenerability != Regenerability::NotRegenerable
-        && candidate.risk != RiskLevel::Protected
-}
-
-/// The candidates `clean` selects, and how many more match the filters but are not cleanable.
-fn select_for_clean(
-    candidates: Vec<JunkCandidate>,
-    filters: &Filters,
-) -> (Vec<JunkCandidate>, usize) {
-    let (selected, excluded): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .filter(|c| filters.matches(c))
-        .partition(cleanable);
-    (selected, excluded.len())
+/// A typo in `--rule` must not silently select nothing.
+fn validate(filter: &Filter, rules: &Rules) -> CliResult<()> {
+    let set = rules.rule_set().ok_or("the rules are not loaded")?;
+    Ok(app::validate_rule_ids(filter, set)?)
 }
 
 fn cmd_junk(
-    root: &Path,
+    scan: &Scan,
     home: &Path,
     json: bool,
-    filters: &Filters,
-    rules: &RuleSet,
+    filter: &Filter,
+    rules: &Rules,
     out: &mut dyn Write,
 ) -> CliResult<()> {
-    let result = scan_with_progress(root);
-    let mut candidates = detector::detect(&result.tree, rules, home);
-    candidates.retain(|c| filters.matches(c));
+    let mut candidates = rules.detect(&scan.tree, home);
+    candidates.retain(|c| app::matches(c, filter));
 
     if json {
-        warn_incomplete(&result, &mut std::io::stderr())?;
+        note_saved(scan, &mut std::io::stderr())?;
+        warn_incomplete(scan, &mut std::io::stderr())?;
         return Ok(write_json(&candidates, out)?);
     }
 
-    warn_incomplete(&result, out)?;
-    if !filters.is_empty() {
-        writeln!(out, "{}\n", filters.describe())?;
+    note_saved(scan, out)?;
+    warn_incomplete(scan, out)?;
+    if !lists_everything(filter) {
+        writeln!(out, "{}\n", describe(filter))?;
     }
     if candidates.is_empty() {
-        writeln!(out, "No junk candidates found under {}.", root.display())?;
+        writeln!(out, "No junk candidates found under {}.", scan.tree.root_path.display())?;
         return Ok(());
     }
 
@@ -519,7 +622,7 @@ fn cmd_junk(
         writeln!(
             out,
             "{:>10}  {:<9}  {:<26}  {}",
-            human(bytes_of(c)),
+            human(app::reclaimable_bytes(c)),
             risk_label(c.risk),
             c.rule_name,
             tilde(&c.path, home)
@@ -540,24 +643,42 @@ fn cmd_junk(
         writeln!(
             out,
             "{:>10}  {:<9}  {} item(s)",
-            human(of_risk.iter().map(|c| bytes_of(c)).sum()),
+            human(of_risk.iter().map(|c| app::reclaimable_bytes(c)).sum()),
             risk_label(risk),
             of_risk.len()
         )?;
     }
-    if !filters.is_empty() {
+    if !lists_everything(filter) {
         return Ok(());
     }
-    let default: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.risk == RiskLevel::Low && cleanable(c))
-        .collect();
-    writeln!(
-        out,
-        "\n`shift-out clean` would move {} item(s), {}, to the Trash by default (low risk, regenerable).",
-        default.len(),
-        human(default.iter().map(|c| bytes_of(c)).sum())
-    )?;
+    let default = app::select(
+        &candidates,
+        &Filter {
+            include_not_regenerable: filter.include_not_regenerable,
+            ..Filter::default_for_clean()
+        },
+    );
+    let count = default.selected.len();
+    let bytes = human(
+        default
+            .selected
+            .iter()
+            .map(|&ix| app::reclaimable_bytes(&candidates[ix]))
+            .sum(),
+    );
+    if filter.include_not_regenerable {
+        writeln!(
+            out,
+            "\n`shift-out clean --include-not-regenerable` would move {count} item(s), {bytes}, \
+             to the Trash (low risk, including items that cannot be recreated)."
+        )?;
+    } else {
+        writeln!(
+            out,
+            "\n`shift-out clean` would move {count} item(s), {bytes}, to the Trash by default \
+             (low risk, regenerable)."
+        )?;
+    }
     Ok(())
 }
 
@@ -613,56 +734,76 @@ const HIGH_RISK_WARNING: &str = "WARNING: HIGH RISK items are included (--risk h
 hold data you cannot get back; check every line.";
 
 struct CleanOptions {
-    /// `risk` is never empty here: `run` fills in the default.
-    filters: Filters,
+    filter: Filter,
     /// Neither `--risk` nor `--include-medium` was given.
     risk_defaulted: bool,
-    rules: RuleSet,
-    /// One line about the user's rules file, when it is not empty.
-    user_note: Option<String>,
+    rules: Rules,
     execute: bool,
     yes: bool,
 }
 
+/// One line with how many matching candidates the core left out, per reason.
+fn excluded_note(excluded: &[(usize, Exclusion)]) -> Option<String> {
+    let parts: Vec<String> = [
+        (Exclusion::Protected, "protected"),
+        (
+            Exclusion::NotMovedToTrash,
+            "not moved to the Trash (managed / inspect only)",
+        ),
+        (
+            Exclusion::NotRegenerable,
+            "cannot be recreated (add --include-not-regenerable to select them)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(reason, text)| {
+        let count = excluded.iter().filter(|(_, why)| *why == reason).count();
+        (count > 0).then(|| format!("{count} {text}"))
+    })
+    .collect();
+    (!parts.is_empty()).then(|| {
+        format!(
+            "{} matching item(s) are not cleaned automatically: {}; see `shift-out junk`.",
+            excluded.len(),
+            parts.join(", ")
+        )
+    })
+}
+
+/// The header (filters, user rules, high-risk warning) is already printed by `run`.
 fn cmd_clean(
-    root: &Path,
+    scan: &Scan,
     home: &Path,
-    db: &Path,
+    paths: &DataPaths,
     opts: CleanOptions,
     platform: &dyn Platform,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> CliResult<bool> {
-    let result = scan_with_progress(root);
-    let high = opts.filters.risk.contains(&RiskLevel::High);
-    writeln!(out, "{}", opts.filters.describe())?;
-    if let Some(note) = &opts.user_note {
-        writeln!(out, "{note}")?;
-    }
-    if high {
-        writeln!(out, "{HIGH_RISK_WARNING}")?;
-    }
-    writeln!(out)?;
-    warn_incomplete(&result, out)?;
-    let candidates = detector::detect(&result.tree, &opts.rules, home);
+    let root = &scan.tree.root_path;
+    let db = &paths.history_db;
+    note_saved(scan, out)?;
+    warn_incomplete(scan, out)?;
+    let candidates = opts.rules.detect(&scan.tree, home);
     // Risk levels that `--rule` alone would have reached, had the risk not defaulted to low.
     let mut other_risks: Vec<RiskLevel> = Vec::new();
-    if opts.risk_defaulted && !opts.filters.rule.is_empty() {
-        let any_risk = Filters {
-            risk: Vec::new(),
-            ..opts.filters.clone()
+    if opts.risk_defaulted && !opts.filter.rules.is_empty() {
+        let any_risk = Filter {
+            risks: RiskFilter::Any,
+            ..opts.filter.clone()
         };
-        other_risks.extend(
-            candidates
-                .iter()
-                .filter(|c| any_risk.matches(c) && cleanable(c))
-                .map(|c| c.risk),
-        );
+        let reachable = app::select(&candidates, &any_risk).selected;
+        other_risks.extend(reachable.iter().map(|&ix| candidates[ix].risk));
         other_risks.sort();
         other_risks.dedup();
     }
-    let (selected, excluded) = select_for_clean(candidates, &opts.filters);
-    let plan = cleaner::plan(&result.tree, &selected);
+    let selection = app::select(&candidates, &opts.filter);
+    let selected: Vec<JunkCandidate> = selection
+        .selected
+        .iter()
+        .map(|&ix| candidates[ix].clone())
+        .collect();
+    let plan = cleaner::plan(&scan.tree, &selected);
     let planned_bytes: u64 = plan.items.iter().map(|item| item.bytes).sum();
 
     if plan.items.is_empty() {
@@ -677,16 +818,35 @@ fn cmd_clean(
             )?;
         }
     }
-    let note_excluded = |out: &mut dyn Write| {
-        if excluded == 0 {
-            return Ok(());
-        }
-        writeln!(
-            out,
-            "{excluded} matching item(s) are not cleaned automatically (managed / inspect only / \
-             not regenerable); see `shift-out junk`."
-        )
+    let note_excluded = |out: &mut dyn Write| match excluded_note(&selection.excluded) {
+        Some(note) => writeln!(out, "{note}"),
+        None => Ok(()),
     };
+    // What the selection holds that deserves a second look: shown in the dry run summary and
+    // right above the prompt. The items the core selects only with the opt-in are the ones
+    // that cannot be recreated.
+    let mut warnings = String::new();
+    if selection.includes_high {
+        warnings += &format!("{HIGH_RISK_WARNING}\n");
+    }
+    let irreplaceable: Vec<&JunkCandidate> = selected
+        .iter()
+        .filter(|c| app::cleanability(c, false) == Err(Exclusion::NotRegenerable))
+        .collect();
+    if !irreplaceable.is_empty() {
+        warnings += &format!(
+            "WARNING: {} selected item(s) CANNOT BE RECREATED (--include-not-regenerable). \
+             Once the Trash is emptied they are gone for good:\n",
+            irreplaceable.len()
+        );
+        for c in &irreplaceable {
+            warnings += &format!(
+                "{:>10}  {}\n",
+                human(app::reclaimable_bytes(c)),
+                tilde(&c.path, home)
+            );
+        }
+    }
 
     if !opts.execute {
         let report = cleaner::execute(&plan, platform, root, home, true);
@@ -704,11 +864,10 @@ fn cmd_clean(
             human(would.iter().map(|(item, _)| item.bytes).sum())
         )?;
         note_excluded(out)?;
-        if high {
-            writeln!(out, "{HIGH_RISK_WARNING}")?;
-        }
+        write!(out, "{warnings}")?;
         writeln!(out, "Re-run with --execute to do it.")?;
         History::open(db)?.record(&report)?;
+        forget_saved_scan(&report, paths, root);
         return Ok(true);
     }
 
@@ -727,8 +886,8 @@ fn cmd_clean(
     note_excluded(out)?;
 
     if !opts.yes && !plan.items.is_empty() {
-        if high {
-            writeln!(out, "\n{HIGH_RISK_WARNING}")?;
+        if !warnings.is_empty() {
+            write!(out, "\n{warnings}")?;
         }
         write!(out, "\nType `yes` to move these items to the Trash: ")?;
         out.flush()?;
@@ -745,6 +904,7 @@ fn cmd_clean(
     let after = platform.disk_usage(root).ok();
     // Recorded before anything else can fail: the files have already moved.
     let recorded = History::open(db).and_then(|history| history.record(&report));
+    forget_saved_scan(&report, paths, root);
 
     writeln!(out, "\nResult:")?;
     print_outcomes(&report.results, None, home, out)?;
@@ -790,6 +950,13 @@ fn cmd_clean(
     }
     recorded?;
     Ok(failed == 0)
+}
+
+/// After every cleanup: the core removes the saved scan of `root` when the run was real.
+fn forget_saved_scan(report: &CleanupReport, paths: &DataPaths, root: &Path) {
+    if let Some(error) = app::forget_saved_scan_after(report, paths, root) {
+        eprintln!("warning: {error}");
+    }
 }
 
 /// Reasons and side effect of the candidate at `path`, as indented lines.
@@ -847,104 +1014,81 @@ fn cmd_rules(
         return Ok(());
     }
     // Also for the mutating actions: a file that is already broken is never rewritten.
-    let (set, mut user) = effective_rules(file)?;
-    let rule = |id: &str| set.rules.iter().find(|rule| rule.id == id);
+    let mut rules = load_rules(file)?;
+    let action = match action {
+        None => return Ok(list_rules(&rules, json, out)?),
+        Some(RulesAction::List { json: list_json }) => {
+            return Ok(list_rules(&rules, json || *list_json, out)?);
+        }
+        Some(action) => action,
+    };
+    let stored =
+        |path: &Path| app::ignore_form(path, home, &std::env::current_dir().unwrap_or_default());
+    let mut apply = |edit: RuleEdit| {
+        rules.apply(&edit).map_err(|err| match err {
+            RuleEditError::UnknownRule(_) => {
+                format!("{err}: nothing was changed. See `shift-out rules` for the ids")
+            }
+            RuleEditError::ProtectedRule(_) => format!("{err}. Nothing was changed"),
+            _ => err.to_string(),
+        })
+    };
 
     let changed = match action {
-        None => return Ok(list_rules(&set, &user, json, file, out)?),
-        Some(RulesAction::List { json: list_json }) => {
-            return Ok(list_rules(&set, &user, json || *list_json, file, out)?);
-        }
-        Some(RulesAction::Path) => unreachable!("handled above"),
-        Some(RulesAction::SetRisk { id, risk }) => {
-            let rule = rule(id).ok_or_else(|| {
-                format!("unknown rule id `{id}`: nothing was changed. See `shift-out rules` for the ids")
-            })?;
-            if rule.default_risk == RiskLevel::Protected {
-                return Err(format!(
-                    "`{id}` is a Protected rule; its risk cannot be changed. Nothing was changed"
-                )
-                .into());
+        RulesAction::Path | RulesAction::List { .. } => unreachable!("handled above"),
+        RulesAction::SetRisk { id, risk } => {
+            let edit = RuleEdit::SetRisk { rule: id.clone(), risk: *risk };
+            match apply(edit)? {
+                EditOutcome::RiskSet { from, to, default, .. } => format!(
+                    "{id}: risk {} -> {} (default {})",
+                    risk_label(from),
+                    risk_label(to),
+                    risk_label(default)
+                ),
+                other => unreachable!("setting a risk gave {other:?}"),
             }
-            user.set_risk(id, *risk);
-            format!(
-                "{id}: risk {} -> {} (default {})",
-                risk_label(rule.risk),
-                risk_label(*risk),
-                risk_label(rule.default_risk)
-            )
         }
-        Some(RulesAction::Reset { id }) => {
-            if !user.clear_risk(id) {
+        RulesAction::Reset { id } => match apply(RuleEdit::ClearRisk { rule: id.clone() })? {
+            EditOutcome::RiskCleared { default: Some(default), .. } => {
+                format!("{id}: override removed, risk is back to {}", risk_label(default))
+            }
+            EditOutcome::RiskCleared { default: None, .. } => format!("{id}: override removed"),
+            _ => {
                 writeln!(out, "No override for `{id}` in {}; nothing was changed.", file.display())?;
                 return Ok(());
             }
-            match rule(id) {
-                Some(rule) => format!(
-                    "{id}: override removed, risk is back to {}",
-                    risk_label(rule.default_risk)
-                ),
-                None => format!("{id}: override removed"),
-            }
-        }
-        Some(RulesAction::Ignore { path }) => {
-            let path = ignore_path(path, home)?;
-            if user.ignores().contains(&path) {
+        },
+        RulesAction::Ignore { path } => {
+            let path = stored(path)?;
+            if apply(RuleEdit::Ignore { path: path.clone() })? == EditOutcome::Unchanged {
                 writeln!(out, "{path} is already ignored; nothing was changed.")?;
                 return Ok(());
             }
-            user.add_ignore(&path)?;
             format!("Ignoring {path}")
         }
-        Some(RulesAction::Unignore { path }) => {
+        RulesAction::Unignore { path } => {
+            // The stored form first, then the path exactly as it was typed.
             let written = path.to_string_lossy().into_owned();
-            let stored = ignore_path(path, home)?;
-            if !user.remove_ignore(&stored) && !user.remove_ignore(&written) {
+            let stored = stored(path)?;
+            if apply(RuleEdit::Unignore { path: stored.clone() })? == EditOutcome::Unchanged
+                && apply(RuleEdit::Unignore { path: written })? == EditOutcome::Unchanged
+            {
                 writeln!(out, "{stored} is not in the ignore list; nothing was changed.")?;
                 return Ok(());
             }
             format!("No longer ignoring {stored}")
         }
     };
-    // Never save a file that would then fail to load.
-    RuleSet::builtin()?.with_user(&user)?;
-    user.save(file)?;
     writeln!(out, "{changed}\nSaved {}", file.display())?;
     Ok(())
 }
 
-/// The form an ignore path is stored in: absolute, or `~/...` when it is under `home`.
-/// Relative paths are resolved against the current directory. `..` is left in, so the core
-/// rejects it.
-fn ignore_path(path: &Path, home: &Path) -> CliResult<String> {
-    let path = if path.starts_with("~") || path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    // Drops `.` components and trailing slashes.
-    let path: PathBuf = path.components().collect();
-    let path = match path.strip_prefix(home) {
-        Ok(rest) if !rest.as_os_str().is_empty() => Path::new("~").join(rest),
-        _ => path,
-    };
-    Ok(path
-        .to_str()
-        .ok_or_else(|| format!("{}: not valid UTF-8", path.display()))?
-        .to_string())
-}
-
-fn list_rules(
-    set: &RuleSet,
-    user: &UserRules,
-    json: bool,
-    file: &Path,
-    out: &mut dyn Write,
-) -> std::io::Result<()> {
-    let overrides = user.overrides();
+fn list_rules(rules: &Rules, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let file = rules.path();
+    let overrides = rules.overrides();
     let overridden = |id: &str| overrides.iter().any(|(rule, _)| rule == id);
-    let rules = set.list();
-    let ignores = user.ignores();
+    let ignores = rules.ignores();
+    let rules = rules.list();
 
     if json {
         writeln!(out, "{{")?;
@@ -1036,10 +1180,6 @@ fn cmd_history(home: &Path, db: &Path, out: &mut dyn Write) -> CliResult<()> {
 
 // --- formatting ---
 
-fn bytes_of(candidate: &JunkCandidate) -> u64 {
-    candidate.estimated_reclaimable_bytes.unwrap_or(0)
-}
-
 /// Decimal units, like Finder and the macOS storage settings.
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -1061,6 +1201,21 @@ fn tilde(path: &Path, home: &Path) -> String {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
+}
+
+/// How long before `now` `then` was, in the largest whole unit.
+fn ago(then: SystemTime) -> String {
+    let secs = SystemTime::now()
+        .duration_since(then)
+        .map_or(0, |d| d.as_secs());
+    // A clock that went backwards counts as no time at all.
+    let (n, unit) = match secs {
+        0..60 => return "less than a minute ago".to_string(),
+        60..3600 => (secs / 60, "minute"),
+        3600..86_400 => (secs / 3600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn utc(time: SystemTime) -> String {
@@ -1165,130 +1320,64 @@ fn strategy_text(strategy: CleanupStrategy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    fn candidate(
-        risk: RiskLevel,
-        regenerability: Regenerability,
-        cleanup_strategy: CleanupStrategy,
-    ) -> JunkCandidate {
-        JunkCandidate {
-            node_id: 0,
-            path: PathBuf::from("/x"),
-            rule_id: "r".into(),
-            rule_name: "R".into(),
-            category: JunkCategory::Other,
-            risk,
-            reasons: Vec::new(),
-            side_effect: String::new(),
-            regenerability,
-            estimated_reclaimable_bytes: None,
-            cleanup_strategy,
-        }
-    }
-
-    fn filters(risk: &[RiskLevel]) -> Filters {
-        Filters {
-            risk: risk.to_vec(),
-            ..Filters::default()
-        }
+    #[test]
+    fn ago_uses_the_largest_whole_unit() {
+        let before = |secs| ago(SystemTime::now() - Duration::from_secs(secs));
+        assert_eq!(before(59), "less than a minute ago");
+        assert_eq!(before(60), "1 minute ago");
+        assert_eq!(before(3599), "59 minutes ago");
+        assert_eq!(before(3 * 3600 + 120), "3 hours ago");
+        assert_eq!(before(2 * 86_400), "2 days ago");
+        // A clock that went backwards is not an error.
+        assert_eq!(ago(SystemTime::now() + Duration::from_secs(600)), "less than a minute ago");
     }
 
     #[test]
-    fn clean_selection_by_risk_regenerability_and_strategy() {
-        use CleanupStrategy::*;
-        use Regenerability::*;
-        use RiskLevel::*;
-        // (risk, regenerability, strategy, selected when its own risk level is asked for)
-        let cases = [
-            (Low, Regenerable, MoveToTrash, true),
-            (Low, ConditionallyRegenerable, MoveToTrash, true),
-            (Low, Unknown, MoveToTrash, true),
-            (Low, NotRegenerable, MoveToTrash, false),
-            (Medium, Regenerable, MoveToTrash, true),
-            (Medium, NotRegenerable, MoveToTrash, false),
-            (High, Regenerable, MoveToTrash, true),
-            (High, ConditionallyRegenerable, MoveToTrash, true),
-            (High, NotRegenerable, MoveToTrash, false),
-            (High, Regenerable, InspectOnly, false),
-            (High, Regenerable, PermanentDelete, false),
-            (High, Regenerable, ManagedOperation(ManagedAction::DockerPrune), false),
-            (Low, Regenerable, InspectOnly, false),
-            (Low, Regenerable, PermanentDelete, false),
-            (Low, Regenerable, ManagedOperation(ManagedAction::EmptyTrash), false),
-            (Medium, Regenerable, ManagedOperation(ManagedAction::NpmCacheClean), false),
-        ];
-        for (risk, regenerability, strategy, expected) in cases {
-            let c = candidate(risk, regenerability, strategy);
-            let (selected, excluded) = select_for_clean(vec![c.clone()], &filters(&[risk]));
-            assert_eq!(selected.len(), usize::from(expected), "{c:?}");
-            assert_eq!(excluded, usize::from(!expected), "{c:?}");
-            // Every level asked for at once gives the same answer.
-            let (selected, _) = select_for_clean(vec![c.clone()], &filters(&[Low, Medium, High]));
-            assert_eq!(selected.len(), usize::from(expected), "{c:?}");
-            // A level that was not asked for is neither selected nor counted as excluded.
-            let other = if risk == Low { Medium } else { Low };
-            assert_eq!(select_for_clean(vec![c], &filters(&[other])), (Vec::new(), 0));
-        }
-    }
-
-    #[test]
-    fn protected_is_never_selected_even_if_the_filter_names_it() {
-        use RiskLevel::*;
-        let c = candidate(Protected, Regenerability::Regenerable, CleanupStrategy::MoveToTrash);
-        for risk in [vec![], vec![Protected], vec![Low, Medium, High]] {
-            let (selected, _) = select_for_clean(vec![c.clone()], &filters(&risk));
-            assert!(selected.is_empty(), "{risk:?}");
-        }
-    }
-
-    #[test]
-    fn min_size_and_rule_filters() {
-        let mut c = candidate(
-            RiskLevel::Low,
-            Regenerability::Regenerable,
-            CleanupStrategy::MoveToTrash,
+    fn excluded_note_counts_each_reason_and_names_the_flag() {
+        assert_eq!(excluded_note(&[]), None);
+        let note = excluded_note(&[
+            (0, Exclusion::NotMovedToTrash),
+            (3, Exclusion::NotRegenerable),
+            (4, Exclusion::NotMovedToTrash),
+        ])
+        .unwrap();
+        assert_eq!(
+            note,
+            "3 matching item(s) are not cleaned automatically: 2 not moved to the Trash \
+             (managed / inspect only), 1 cannot be recreated (add --include-not-regenerable to \
+             select them); see `shift-out junk`."
         );
-        c.estimated_reclaimable_bytes = Some(1000);
-        let with = |min_size, rule: &[&str]| Filters {
-            risk: Vec::new(),
-            min_size,
-            rule: rule.iter().map(|id| id.to_string()).collect(),
-        };
-        assert!(with(None, &[]).matches(&c));
-        assert!(with(Some(999), &[]).matches(&c));
-        assert!(with(Some(1000), &[]).matches(&c), "exactly equal is included");
-        assert!(!with(Some(1001), &[]).matches(&c));
-        assert!(with(None, &["r"]).matches(&c));
-        assert!(with(None, &["other", "r"]).matches(&c));
-        assert!(!with(None, &["other"]).matches(&c));
-        // Unknown size counts as 0.
-        c.estimated_reclaimable_bytes = None;
-        assert!(with(Some(0), &[]).matches(&c));
-        assert!(!with(Some(1), &[]).matches(&c));
+        let note = excluded_note(&[(1, Exclusion::Protected)]).unwrap();
+        assert!(note.contains(": 1 protected; see"), "{note}");
     }
 
     #[test]
-    fn size_parsing() {
-        for (text, bytes) in [
-            ("0", 0),
-            ("123456", 123_456),
-            ("42B", 42),
-            ("1KB", 1_000),
-            ("500MB", 500_000_000),
-            ("500mb", 500_000_000),
-            ("1GB", 1_000_000_000),
-            ("1.5gb", 1_500_000_000),
-            ("1.5 GB", 1_500_000_000),
-            ("0.5Kb", 500),
-            ("2TB", 2_000_000_000_000),
-        ] {
-            assert_eq!(parse_size(text), Ok(bytes), "{text}");
-        }
-        for text in [
-            "", "GB", "abc", "-1", "-1GB", "1.5", "1..5GB", "1XB", "1GiB", "1e3", "1 000", "inf",
-            "nan", "99999999999999TB", "99999999999999999999999",
-        ] {
-            assert!(parse_size(text).is_err(), "{text:?} should be rejected");
-        }
+    fn filters_become_the_core_filter() {
+        let cli = Cli::try_parse_from([
+            "shift-out", "clean", "--risk", "high,low", "--min-size", "1.5GB", "--rule", "a",
+            "--rule", "b", "--include-not-regenerable",
+        ])
+        .unwrap();
+        let Command::Clean { filters, .. } = cli.command else { panic!("not clean") };
+        let filter = filters.filter(RiskFilter::Any);
+        assert_eq!(
+            filter,
+            Filter {
+                risks: RiskFilter::Only(vec![RiskLevel::Low, RiskLevel::High]),
+                min_size: 1_500_000_000,
+                rules: vec!["a".into(), "b".into()],
+                include_not_regenerable: true,
+            }
+        );
+        assert_eq!(describe(&filter), "Filters: risk = low,high; min size = 1.5 GB; rules = a,b");
+        assert!(!lists_everything(&filter));
+
+        // Without options the caller's default risks apply and nothing else filters.
+        let none = Filters::default().filter(RiskFilter::Any);
+        assert_eq!(none, Filter::listing());
+        assert!(lists_everything(&none));
+        assert_eq!(describe(&none), "Filters: risk = any; min size = none; rules = any");
     }
 }
