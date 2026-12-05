@@ -2,6 +2,7 @@
 //! cleanup and the stale state afterwards. No UI types; the platform is always a parameter.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use shift_out_core::cleaner;
 use shift_out_core::detector::{self, RuleSet};
@@ -12,6 +13,7 @@ use shift_out_core::model::{
 use shift_out_core::platform::{DiskUsage, Platform};
 use shift_out_core::scanner::ScanResult;
 use shift_out_core::storage::History;
+use shift_out_core::storage::scan_cache::{self, CachedScan};
 
 pub const RISKS: [RiskLevel; 4] = [
     RiskLevel::Low,
@@ -51,6 +53,78 @@ pub struct Session {
     stale: bool,
     /// Set when a report could not be written to the history database.
     pub history_error: Option<String>,
+    /// When the scan ran; earlier than this launch if it was loaded from the scan cache.
+    pub scanned_at: SystemTime,
+    /// True when the scan was loaded from the scan cache instead of run in this launch.
+    pub from_cache: bool,
+    /// Where this root's scan is persisted, if anywhere.
+    cache_dir: Option<PathBuf>,
+    /// Set when the saved scan could not be written or deleted.
+    pub cache_error: Option<String>,
+}
+
+/// What `open` found for a root that nobody explicitly asked to rescan.
+pub enum Opened {
+    /// A saved scan: show it, do not scan.
+    Cached(Box<Session>),
+    /// Nothing usable is saved; only a scan can produce a session.
+    NeedsScan,
+}
+
+/// Looks for a saved scan of `root`. Junk candidates are detected again from the saved tree,
+/// never stored. Reads a large file: call it off the main thread.
+pub fn open(home: PathBuf, root: PathBuf, db: PathBuf, cache_dir: PathBuf) -> Opened {
+    let Ok(Some(cached)) = scan_cache::load(&cache_dir, &root) else {
+        return Opened::NeedsScan;
+    };
+    let result = ScanResult {
+        tree: cached.tree,
+        errors: cached.errors,
+        complete: cached.complete,
+    };
+    match Session::new(home, root, db, result) {
+        Ok(mut session) => {
+            session.scanned_at = cached.scanned_at;
+            session.from_cache = true;
+            session.cache_dir = Some(cache_dir);
+            Opened::Cached(Box::new(session))
+        }
+        Err(_) => Opened::NeedsScan,
+    }
+}
+
+/// The end of a scan, still off the main thread: saves it, replacing the saved scan of the
+/// same root, and builds the session. A cancelled scan is not saved.
+pub fn scanned(
+    home: PathBuf,
+    root: PathBuf,
+    db: PathBuf,
+    cache_dir: PathBuf,
+    result: ScanResult,
+    cancelled: bool,
+) -> Result<Session, String> {
+    let cached = CachedScan {
+        tree: result.tree,
+        errors: result.errors,
+        complete: result.complete,
+        scanned_at: SystemTime::now(),
+    };
+    let cache_error = match cancelled {
+        true => None,
+        false => scan_cache::save(&cache_dir, &cached)
+            .err()
+            .map(|err| format!("Could not save this scan for the next launch: {err}")),
+    };
+    let result = ScanResult {
+        tree: cached.tree,
+        errors: cached.errors,
+        complete: cached.complete,
+    };
+    let mut session = Session::new(home, root, db, result)?;
+    session.scanned_at = cached.scanned_at;
+    session.cache_dir = Some(cache_dir);
+    session.cache_error = cache_error;
+    Ok(session)
 }
 
 pub fn bytes_of(candidate: &JunkCandidate) -> u64 {
@@ -115,6 +189,10 @@ impl Session {
             stage: Stage::List,
             stale: false,
             history_error: None,
+            scanned_at: SystemTime::now(),
+            from_cache: false,
+            cache_dir: None,
+            cache_error: None,
         }
     }
 
@@ -239,6 +317,12 @@ impl Session {
         // Stale and recorded before anything else: the files have already moved.
         self.stale = true;
         self.record(&report);
+        // The saved scan describes the disk before this cleanup: the next launch must rescan.
+        if let Some(dir) = &self.cache_dir {
+            self.cache_error = scan_cache::remove(dir, &self.root)
+                .err()
+                .map(|err| format!("Could not delete the saved scan: {err}"));
+        }
         let available_delta = before
             .zip(after)
             .map(|(before, after)| after.available_bytes as i128 - before.available_bytes as i128);

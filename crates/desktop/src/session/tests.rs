@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use shift_out_core::model::{FileIdentity, JunkCategory, ManagedAction};
 use shift_out_core::platform::PlatformError;
 use shift_out_core::scanner::{self, ScanOptions};
+use shift_out_core::storage::scan_cache;
 use tempfile::TempDir;
 
 /// Moves "trashed" items into a tempdir and remembers them. Never the real Trash.
@@ -568,4 +569,205 @@ fn not_covered_is_volume_used_minus_scanned() {
         available_bytes: 5,
     };
     assert_eq!(session.not_covered(&tiny), 0);
+}
+
+// --- saved scans ---
+
+fn cache_dir(env: &Env) -> PathBuf {
+    env.side_dir.path().join("scan-cache")
+}
+
+fn scan_home(env: &Env) -> ScanResult {
+    scanner::scan(
+        &env.home(),
+        &ScanOptions::default(),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+}
+
+/// A session whose scan is saved in the env's cache directory, with the hand-built candidates.
+fn saved_session(env: &Env) -> Session {
+    let mut session = env.session();
+    let cached = CachedScan {
+        tree: session.result.tree.clone(),
+        errors: session.result.errors.clone(),
+        complete: session.result.complete,
+        scanned_at: session.scanned_at,
+    };
+    scan_cache::save(&cache_dir(env), &cached).unwrap();
+    session.cache_dir = Some(cache_dir(env));
+    session
+}
+
+fn is_saved(env: &Env) -> bool {
+    scan_cache::load(&cache_dir(env), &env.home())
+        .unwrap()
+        .is_some()
+}
+
+#[test]
+fn finished_scan_is_saved_and_opened_later_without_scanning() {
+    let env = Env::new();
+    let home = env.home();
+    assert!(matches!(
+        open(home.clone(), home.clone(), env.db(), cache_dir(&env)),
+        Opened::NeedsScan
+    ));
+
+    let fresh = scanned(
+        home.clone(),
+        home.clone(),
+        env.db(),
+        cache_dir(&env),
+        scan_home(&env),
+        false,
+    )
+    .unwrap();
+    assert!(!fresh.from_cache);
+    assert_eq!(fresh.cache_error, None);
+    assert!(!fresh.candidates.is_empty());
+
+    // The files change after the scan. What `open` returns is the saved scan, not a new one.
+    fs::write(home.join("Library/Caches/com.example.a/later.bin"), b"new").unwrap();
+    let Opened::Cached(cached) = open(home.clone(), home.clone(), env.db(), cache_dir(&env)) else {
+        panic!("a saved scan must be presented instead of asking for a scan");
+    };
+    assert!(cached.from_cache);
+    assert_eq!(cached.scanned_at, fresh.scanned_at);
+    assert_eq!(cached.result.tree, fresh.result.tree);
+    assert_eq!(cached.result.complete, fresh.result.complete);
+    assert_eq!(cached.candidates, fresh.candidates);
+    assert_eq!(cached.stage, Stage::List);
+    assert!(!cached.is_stale());
+
+    // Another root has nothing saved.
+    let other = home.join("Library");
+    assert!(matches!(
+        open(home, other, env.db(), cache_dir(&env)),
+        Opened::NeedsScan
+    ));
+}
+
+#[test]
+fn cancelled_scan_is_not_saved() {
+    let env = Env::new();
+    let home = env.home();
+    scanned(
+        home.clone(),
+        home,
+        env.db(),
+        cache_dir(&env),
+        scan_home(&env),
+        true,
+    )
+    .unwrap();
+    assert!(!is_saved(&env));
+}
+
+#[test]
+fn rescan_overwrites_the_saved_scan() {
+    let env = Env::new();
+    let home = env.home();
+    let scan = |env: &Env| {
+        scanned(
+            home.clone(),
+            home.clone(),
+            env.db(),
+            cache_dir(env),
+            scan_home(env),
+            false,
+        )
+        .unwrap()
+    };
+    scan(&env);
+    fs::write(home.join("Library/Caches/com.example.a/later.bin"), b"new").unwrap();
+    let rescanned = scan(&env);
+
+    let Opened::Cached(cached) = open(home.clone(), home.clone(), env.db(), cache_dir(&env)) else {
+        panic!("the rescan must be saved");
+    };
+    assert_eq!(cached.result.tree, rescanned.result.tree);
+    assert!(
+        cached
+            .tree()
+            .find(&home.join("Library/Caches/com.example.a/later.bin"))
+            .is_some()
+    );
+    assert_eq!(fs::read_dir(cache_dir(&env)).unwrap().count(), 1);
+}
+
+#[test]
+fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_removes_it() {
+    let env = Env::new();
+    let mut session = saved_session(&env);
+    assert!(is_saved(&env));
+
+    session.review(&env.platform).unwrap();
+    assert!(is_saved(&env));
+    session.cancel_review();
+    session.review(&env.platform).unwrap();
+    assert!(is_saved(&env));
+
+    session.confirm(&env.platform).unwrap();
+    assert!(!env.platform.trashed.borrow().is_empty());
+    assert!(!is_saved(&env));
+    assert_eq!(session.cache_error, None);
+    let home = env.home();
+    assert!(matches!(
+        open(home.clone(), home, env.db(), cache_dir(&env)),
+        Opened::NeedsScan
+    ));
+}
+
+#[test]
+fn cleaning_from_a_saved_scan_skips_what_changed_since() {
+    let env = Env::new();
+    let home = env.home();
+    scanned(
+        home.clone(),
+        home.clone(),
+        env.db(),
+        cache_dir(&env),
+        scan_home(&env),
+        false,
+    )
+    .unwrap();
+    // After the scan was saved, one cache folder is replaced by a different one.
+    let replaced = home.join("Library/Caches/com.example.a");
+    fs::rename(&replaced, home.join("Library/Caches/moved-away")).unwrap();
+    fs::create_dir(&replaced).unwrap();
+    fs::write(replaced.join("precious"), b"not what was scanned").unwrap();
+
+    let Opened::Cached(mut session) = open(home.clone(), home, env.db(), cache_dir(&env)) else {
+        panic!("expected the saved scan");
+    };
+    for index in 0..session.candidates.len() {
+        if !session.is_checked(index) {
+            session.toggle(index);
+        }
+    }
+    session.review(&env.platform).unwrap();
+    session.confirm(&env.platform).unwrap();
+
+    assert!(replaced.join("precious").exists());
+    assert!(
+        !env.platform
+            .trashed
+            .borrow()
+            .iter()
+            .any(|path| path.starts_with(&replaced))
+    );
+    // The replaced folder was a candidate; revalidation saw another inode and skipped it.
+    let report = session.report().unwrap();
+    let outcome = report
+        .results
+        .iter()
+        .find(|(item, _)| item.path == replaced);
+    assert!(
+        matches!(outcome, Some((_, ItemOutcome::Skipped(_)))),
+        "{outcome:?}"
+    );
+    // The rest of the saved selection was still cleaned.
+    assert!(!env.platform.trashed.borrow().is_empty());
 }

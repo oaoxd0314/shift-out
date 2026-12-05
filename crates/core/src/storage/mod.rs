@@ -7,6 +7,8 @@ use rusqlite::{Connection, params};
 
 use crate::model::{CleanupPlanId, CleanupReport, CleanupStrategy, ItemOutcome, ManagedAction};
 
+pub mod scan_cache;
+
 #[cfg(test)]
 mod tests;
 

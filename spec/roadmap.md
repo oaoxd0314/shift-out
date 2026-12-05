@@ -59,6 +59,7 @@
 - [ ] Developer 畫面
 - [x] Cleanup Review 與 History 畫面
 - [x] 接上背景掃描
+- [x] 掃描結果存檔（scan cache），啟動時直接顯示上次的結果，不重掃
 
 產出：完整的桌面版 MVP。
 
@@ -70,6 +71,7 @@
 - [ ] 清除前檢查 App 是否在執行
 - [ ] 記憶體 layout：子節點連續 id 範圍、檔名共用 byte arena
 - [ ] Desktop 的清除移出 main thread
+- [ ] Scan cache：checksum、舊存檔（已不存在的根目錄）的清理、CLI 是否也使用
 - [ ] App 殘留偵測（Applications 畫面）
 - [ ] 重複檔案偵測（Duplicates 畫面）
 - [ ] Scanner 效能最佳化與平行走訪比較

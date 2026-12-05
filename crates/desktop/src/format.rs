@@ -50,6 +50,19 @@ pub fn utc(time: SystemTime) -> String {
     )
 }
 
+/// How long before `now` something happened, in the largest whole unit.
+pub fn ago(then: SystemTime, now: SystemTime) -> String {
+    // A clock that went backwards reads as "just now".
+    let secs = now.duration_since(then).map_or(0, |d| d.as_secs());
+    let (count, unit) = match secs {
+        0..60 => return "just now".to_string(),
+        60..3600 => (secs / 60, "minute"),
+        3600..86_400 => (secs / 3600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+}
+
 pub fn elapsed(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
@@ -125,6 +138,21 @@ mod tests {
             "~/Library/Caches"
         );
         assert_eq!(tilde(Path::new("/private/var/vm"), home), "/private/var/vm");
+    }
+
+    #[test]
+    fn ago_uses_the_largest_whole_unit() {
+        let then = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let after = |secs: u64| ago(then, then + Duration::from_secs(secs));
+        assert_eq!(after(0), "just now");
+        assert_eq!(after(59), "just now");
+        assert_eq!(after(60), "1 minute ago");
+        assert_eq!(after(3599), "59 minutes ago");
+        assert_eq!(after(3600), "1 hour ago");
+        assert_eq!(after(3 * 3600 + 20), "3 hours ago");
+        assert_eq!(after(86_400), "1 day ago");
+        assert_eq!(after(9 * 86_400), "9 days ago");
+        assert_eq!(ago(then, then - Duration::from_secs(500)), "just now");
     }
 
     #[test]

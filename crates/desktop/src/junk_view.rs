@@ -389,6 +389,14 @@ impl ShiftOut {
     fn review_screen(&self, report: &CleanupReport, cx: &mut Context<Self>) -> Div {
         let (would, bytes) = session::tally(report, |o| *o == ItemOutcome::WouldTrash);
         let can_run = would > 0;
+        // A scan that was not taken in this launch: say how old the list is.
+        let saved_scan = self.session.as_ref().filter(|s| s.from_cache).map(|s| {
+            ui::notice(format!(
+                "These items come from a saved scan taken {} ({} UTC), not from a scan in this session. Each item is checked against the disk again before it is moved; anything that changed since is skipped.",
+                crate::format::ago(s.scanned_at, std::time::SystemTime::now()),
+                crate::format::utc(s.scanned_at),
+            ))
+        });
         div()
             .size_full()
             .flex()
@@ -398,6 +406,7 @@ impl ShiftOut {
             .child(div().text_color(rgb(ui::MUTED)).child(
                 "This was a dry run: nothing has been changed. These are the items and what would happen to each.",
             ))
+            .children(saved_scan)
             .child(self.outcome_list(report, cx))
             .child(
                 div()

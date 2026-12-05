@@ -10,7 +10,7 @@
 | Application | Scan session、狀態、清除流程的協調 | 不含 UI 程式碼 |
 | Core Engine | Scanner、Shared Index、Disk Analyzer、Junk Detector、Cleanup Engine | 不依賴 GPUI，不直接呼叫 OS-specific API |
 | Platform | POSIX 與 macOS FFI | 透過 trait 提供給 Core |
-| Persistence | SQLite（設定、清除紀錄）、TOML（規則） | |
+| Persistence | SQLite（設定、清除紀錄）、TOML（規則）、scan cache（掃描結果的二進位檔） | |
 
 所有東西跑在同一個 process，層與層之間用 Rust 型別、channel 與 async task 溝通，沒有 IPC。
 
@@ -73,6 +73,21 @@ pub struct FileTree {
 
 `JunkCandidate` 與 `CleanupPlan` 分別定義在 [junk-detection.md](junk-detection.md) 與 [cleanup.md](cleanup.md)。
 
+## Scan cache
+
+掃描結果存檔，讓 Desktop 不必每次啟動都重掃。實作在 `core` 的 `storage::scan_cache`（`save` / `load` / `remove`），只有 Desktop 使用，CLI 不用。
+
+- **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
+- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
+- **隱私**：檔案包含掃描範圍內的所有檔名，所以只留在本機、權限 0600。寫入是先寫同目錄的暫存檔、`fsync`、再 rename，不會留下寫到一半的檔。
+- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 1），整數用 LEB128，結尾有 end marker。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
+- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。沒有 checksum，所以數值被改掉但結構仍一致的損毀偵測不到。
+- **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
+- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）之後刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
+- **Desktop 的流程**：`session::scanned`（掃完後存檔並建立 session）與 `session::open`（有存檔就回傳 session，沒有就回報需要掃描）都在背景 thread 執行。存檔寫入或刪除失敗只顯示訊息，不影響這次的掃描結果。
+
+實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 71–97 ms、載入約 83 ms、檔案 55.9 MB（每個節點約 56 bytes）。
+
 ## Scanner
 
 - 在背景 worker 執行，不阻塞 UI thread。
@@ -128,7 +143,7 @@ pub trait Platform {
 | 事件 | Bounded channel |
 | 原生整合 | libc、`trash` crate（NSFileManager） |
 | 規則 | TOML + Serde |
-| 持久化 | SQLite（rusqlite） |
+| 持久化 | SQLite（rusqlite）；scan cache 是自己寫的二進位格式 |
 | 內容雜湊 | BLAKE3（只用於重複檔案偵測） |
 | 錯誤處理 | thiserror |
 | Logging | tracing（預設不記錄完整路徑；尚未加入） |
@@ -167,7 +182,7 @@ pub trait Platform {
 
 實作現況：
 
-- 旭日圖 layout（`sunburst`）、目錄瀏覽與選取（`explore`）、類別統計（`categories`）、掃描與清除的 session 邏輯（`session`）是不含 gpui 型別的純 Rust module，有單元測試。Rendering 只在 `main` 與各 `*_view` module。
+- 旭日圖 layout（`sunburst`）、目錄瀏覽與選取（`explore`）、類別統計（`categories`）、掃描、scan cache 的存取與清除的 session 邏輯（`session`）是不含 gpui 型別的純 Rust module，有單元測試。Rendering 只在 `main` 與各 `*_view` module。
 - 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`Session::confirm`），只能從 Review 畫面的確認按鈕走到。
 - 已知限制：清除目前在 main thread 執行，執行期間視窗會凍結。掃描是在背景執行。
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。

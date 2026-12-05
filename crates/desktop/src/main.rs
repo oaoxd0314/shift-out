@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, App, Application, Bounds, Context, PathPromptOptions, TitlebarOptions, Window,
@@ -30,7 +30,7 @@ use shift_out_core::storage::HistoryEntry;
 
 use explore::DirView;
 use format::human;
-use session::Session;
+use session::{Opened, Session};
 use ui::Button;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,6 +51,10 @@ struct Running {
 struct ShiftOut {
     home: PathBuf,
     db: PathBuf,
+    /// Saved scans, one file per root, next to the history database.
+    cache_dir: PathBuf,
+    /// Generation of the saved-scan lookup in flight, if any.
+    loading: Option<u64>,
     view: View,
     /// Scan root shown in the header; the next Scan/Rescan uses it.
     root: PathBuf,
@@ -73,8 +77,11 @@ struct ShiftOut {
 impl ShiftOut {
     fn new() -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+        let data = home.join("Library/Application Support/shift-out");
         ShiftOut {
-            db: home.join("Library/Application Support/shift-out/history.db"),
+            db: data.join("history.db"),
+            cache_dir: data.join("scan-cache"),
+            loading: None,
             usage: MacOs.disk_usage(&home).ok(),
             root: home.clone(),
             home,
@@ -92,10 +99,50 @@ impl ShiftOut {
         }
     }
 
+    /// Shows the saved scan of `root` if there is one. Without one, scans only when
+    /// `scan_if_missing` (the user picked this root); at launch the app waits for the button.
+    fn open_root(&mut self, root: PathBuf, scan_if_missing: bool, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.loading = Some(generation);
+        let (home, db, cache_dir) = (self.home.clone(), self.db.clone(), self.cache_dir.clone());
+        let task_root = root.clone();
+        let load = cx
+            .background_executor()
+            .spawn(async move { session::open(home, task_root, db, cache_dir) });
+        cx.spawn(async move |this, cx| {
+            let opened = load.await;
+            this.update(cx, |this, cx| {
+                // An explicit scan started meanwhile wins.
+                if this.loading != Some(generation) {
+                    return;
+                }
+                this.loading = None;
+                match opened {
+                    Opened::Cached(session) => {
+                        this.message = None;
+                        this.root = session.root.clone();
+                        this.show_session(*session);
+                    }
+                    Opened::NeedsScan if scan_if_missing => this.start_scan(root, cx),
+                    Opened::NeedsScan => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn start_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
+        self.loading = None;
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -111,12 +158,13 @@ impl ShiftOut {
             progress: progress.clone(),
         });
 
-        // The scan and junk detection run on the thread pool.
-        let (home, db) = (self.home.clone(), self.db.clone());
+        // The scan, saving it for the next launch and junk detection run on the thread pool.
+        let (home, db, cache_dir) = (self.home.clone(), self.db.clone(), self.cache_dir.clone());
         let scan = cx.background_executor().spawn(async move {
             let mut on_progress = |p: ScanProgress| *progress.lock().unwrap() = Some(p);
             let result = scanner::scan(&root, &ScanOptions::default(), &cancel, &mut on_progress);
-            Session::new(home, root, db, result)
+            let cancelled = cancel.load(Ordering::Relaxed);
+            session::scanned(home, root, db, cache_dir, result, cancelled)
         });
         cx.spawn(async move |this, cx| {
             let outcome = scan.await;
@@ -171,18 +219,21 @@ impl ShiftOut {
         }
         self.running = None;
         match outcome {
-            Ok(session) => {
-                self.usage = MacOs.disk_usage(&session.root).ok();
-                let root_id = session.tree().root_id;
-                self.categories = categories::breakdown(session.tree(), &self.home);
-                self.category = None;
-                self.session = Some(session);
-                self.focused = None;
-                self.show_dir(root_id);
-            }
+            Ok(session) => self.show_session(session),
             Err(err) => self.message = Some(format!("Scan failed: {err}")),
         }
         cx.notify();
+    }
+
+    /// Puts a session on screen, whether it was just scanned or loaded from the saved scan.
+    fn show_session(&mut self, session: Session) {
+        self.usage = MacOs.disk_usage(&session.root).ok();
+        let root_id = session.tree().root_id;
+        self.categories = categories::breakdown(session.tree(), &self.home);
+        self.category = None;
+        self.session = Some(session);
+        self.focused = None;
+        self.show_dir(root_id);
     }
 
     /// Rebuilds the cached chart and rows; called only when the directory changes.
@@ -226,7 +277,8 @@ impl ShiftOut {
             if let Ok(Ok(Some(paths))) = picked.await
                 && let Some(path) = paths.into_iter().next()
             {
-                this.update(cx, |this, cx| this.start_scan(path, cx)).ok();
+                this.update(cx, |this, cx| this.open_root(path, true, cx))
+                    .ok();
             }
         })
         .detach();
@@ -303,10 +355,20 @@ impl ShiftOut {
         let scanned = self.session.as_ref().filter(|s| s.root == self.root);
         let (total, status) = match (&self.running, scanned) {
             (Some(_), _) => (None, "Scanning…"),
+            (None, _) if self.loading.is_some() => (None, "Loading saved scan…"),
             (None, Some(s)) if s.result.complete => (Some(s.covered()), "Scan completed"),
             (None, Some(s)) => (Some(s.covered()), "Scan incomplete"),
             (None, None) => (None, "Not scanned"),
         };
+        // When the data is from; a scan of an earlier launch is called out as saved.
+        let age = scanned
+            .filter(|_| self.running.is_none() && self.loading.is_none())
+            .map(|s| {
+                let ago = format::ago(s.scanned_at, SystemTime::now());
+                let saved = if s.from_cache { " (saved scan)" } else { "" };
+                format!(" · Scanned {ago}{saved}")
+            })
+            .unwrap_or_default();
         let total = match (total, &self.usage) {
             (Some(covered), _) => format!("{} scanned", human(covered)),
             (None, Some(usage)) => format!("{} volume", human(usage.total_bytes)),
@@ -379,13 +441,18 @@ impl ShiftOut {
                             .child(
                                 div()
                                     .text_color(rgb(ui::MUTED))
-                                    .child(format!("{total} · {status}")),
+                                    .child(format!("{total} · {status}{age}")),
                             ),
                     )
                     .child(scan_button),
             )
             .children(volume)
-            .children(self.message.clone().map(ui::notice))
+            .children(
+                self.message
+                    .clone()
+                    .or_else(|| self.session.as_ref().and_then(|s| s.cache_error.clone()))
+                    .map(ui::notice),
+            )
     }
 
     fn progress_panel(&self, running: &Running) -> AnyElement {
@@ -431,6 +498,9 @@ impl Render for ShiftOut {
         let body = match (self.view, &self.running) {
             (View::History, _) => self.history_view(cx),
             (_, Some(running)) => self.progress_panel(running),
+            (_, None) if self.loading.is_some() => {
+                ui::empty_state("Loading the saved scan…").into_any_element()
+            }
             (View::Analyzer, None) => self.analyzer_view(cx),
             (View::Junk, None) => self.junk_view(cx),
         };
@@ -469,7 +539,15 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| ShiftOut::new()),
+            |_, cx| {
+                cx.new(|cx| {
+                    let mut app = ShiftOut::new();
+                    // The default root is not scanned at launch; its saved scan is shown.
+                    let root = app.root.clone();
+                    app.open_root(root, false, cx);
+                    app
+                })
+            },
         )
         .unwrap();
         cx.on_window_closed(|cx| cx.quit()).detach();

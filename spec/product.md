@@ -72,6 +72,13 @@ CLI（binary 名稱 `shift-out`）的指令：
   - 只算掃描範圍內的東西，而且 home 底下的 dot 目錄（`.npm`、`.cargo`、`.cache`…）算在 Developer；macOS 把它們算在 Documents。所以數字不會與 macOS 設定完全一致。
 - Junk Inspector 的流程：候選清單 → Review Cleanup（dry run）→ 明確確認 → 結果 → 重新掃描。真正的清除只能從確認按鈕觸發；清除後這次掃描視為過期，必須重新掃描才能再清。
 - History：清除紀錄，dry run 也列出。
+- 掃描結果會存在本機（scan cache），下次啟動不用重掃：
+  - 掃描完成（不含被取消的）就存檔，每個掃描根目錄一份，重掃會覆蓋。
+  - 啟動時如果預設根目錄（home）有存檔就直接顯示，不掃描；沒有存檔時維持原本行為，等使用者按 Scan。用「Choose Folder…」選的資料夾有存檔也直接顯示，沒有才掃。
+  - Header 的掃描狀態後面顯示資料是什麼時候的，例如 `Scan completed · Scanned 3 hours ago (saved scan)`；`(saved scan)` 表示這份資料不是這次啟動掃的。Rescan 按鈕照舊，會重掃並覆蓋存檔。
+  - 候選項目不存檔，每次都從載入的檔案樹重新辨識。
+  - 可以直接用存檔的資料清除（清除前會逐項重新驗證，見 [cleanup.md](cleanup.md)）；資料不是這次啟動掃的時候，Review 畫面會顯示掃描時間。真正清除之後存檔會刪掉。
+  - CLI 不使用 scan cache，每次都重掃。
 
 ## 不做
 
