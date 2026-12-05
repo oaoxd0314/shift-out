@@ -119,7 +119,7 @@ Sidebar 有四個畫面：Disk Analyzer、Junk Inspector、History、Settings。
 - 每個項目在被移除前都會再檢查一次，不論是永久刪除還是移到垃圾桶：還存在、是同一個檔案、仍在掃描的資料夾內、不是 symlink。任何一項不符就跳過並回報。
 - 寫死的 denylist 不能被任何規則覆蓋：`/`、`/Users`、`/System`、`/usr`、`/bin`、`/sbin`、`/Applications`、home 目錄本身、`~/Library` 本身，以及「重點」列出的六個使用者資料夾。
 - 規則是宣告式的。規則檔不能執行指令，shift-out 也不會要求 root。
-- `clean` 不會選到 protected 的項目、無法重新產生的項目，以及清除方式不是移除檔案的項目（由工具自己管理的，以及只列出供檢視的）。
+- `clean` 不會選到 protected 的項目、無法重新產生的項目（除非加上 `--include-not-regenerable`），以及清除方式不是移除檔案的項目（由工具自己管理的，以及只列出供檢視的）。
 - 刪除不會跟隨 symlink，也不會離開項目所在的 volume：快取資料夾裡的 link 被刪掉的是 link 本身，它指向的東西不動。被鎖定的檔案（`uchg` 或 `schg` flag）不會被動，並會回報。
 
 ## 架構

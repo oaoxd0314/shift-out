@@ -119,7 +119,7 @@ The sidebar has four views: Disk Analyzer, Junk Inspector, History and Settings.
 - Every item is checked again right before it is removed, whether it is deleted or moved to the Trash: it still exists, it is the same file, it is still inside the scanned folder and it is not a symlink. Anything that fails is skipped and reported.
 - A fixed denylist cannot be overridden by any rule: `/`, `/Users`, `/System`, `/usr`, `/bin`, `/sbin`, `/Applications`, your home folder itself, `~/Library` itself, and the six user folders listed under Highlights.
 - Rules are declarative. A rules file cannot run commands, and shift-out never asks for root.
-- `clean` never selects protected items, items that cannot be recreated, or items not cleaned by removing their files (those a tool manages, and those listed for inspection only).
+- `clean` never selects protected items, items that cannot be recreated unless `--include-not-regenerable` is given, or items not cleaned by removing their files (those a tool manages, and those listed for inspection only).
 - Deleting never follows a symlink and never leaves the volume the item is on: a link inside a cache folder is removed as a link and what it points to stays. Locked files (the `uchg` or `schg` flag) are left alone and reported.
 
 ## Architecture
