@@ -3,10 +3,12 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use shift_out_core::app;
+use shift_out_core::app::{self, CleanupRun, Tally};
 use shift_out_core::model::{
-    CleanupStrategy, ItemOutcome, JunkCandidate, Regenerability, RiskLevel,
+    CleanupStrategy, Disposal, ItemOutcome, JunkCandidate, Regenerability, RiskLevel,
 };
+
+use crate::session::Warnings;
 
 /// The label of the Junk Inspector's opt-in switch, also named where it is the way out.
 pub const INCLUDE_NOT_REGENERABLE: &str = "Include items that cannot be regenerated";
@@ -96,7 +98,7 @@ pub fn regenerability_text(regenerability: Regenerability) -> &'static str {
 
 pub fn strategy_text(strategy: CleanupStrategy) -> String {
     match strategy {
-        CleanupStrategy::Remove => "Move to Trash".to_string(),
+        CleanupStrategy::Remove => "Remove its files".to_string(),
         CleanupStrategy::InspectOnly => "Inspect only".to_string(),
         CleanupStrategy::ManagedOperation(action) => format!(
             "Managed by {} (not run by this version)",
@@ -132,10 +134,197 @@ pub fn outcome_parts(outcome: &ItemOutcome) -> (&'static str, Option<&str>) {
     }
 }
 
+/// The disposal of a run as the History screen names it, like the CLI's `history`.
+pub fn disposal_label(disposal: Disposal) -> &'static str {
+    match disposal {
+        Disposal::Delete => "Delete",
+        Disposal::Trash => "Trash",
+    }
+}
+
+/// "1 item", "3 items".
+pub fn items(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "item" } else { "items" })
+}
+
+// --- the confirm dialog ---
+
+pub const CONFIRM_CANCEL: &str = "Cancel";
+pub const CONFIRM_TRASH: &str = "Move to Trash instead";
+pub const CONFIRM_DELETE: &str = "Delete permanently";
+
+/// The label of the review's remove button, which opens the confirm dialog.
+pub fn remove_label(count: usize) -> String {
+    format!("Remove {}…", items(count))
+}
+
+/// What the confirm dialog says before a real run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmText {
+    pub title: String,
+    /// What a permanent deletion means, with the total size.
+    pub body: String,
+    /// One line per warning of the review, repeated here.
+    pub warnings: Vec<String>,
+    /// What the Trash alternative does and does not do.
+    pub trash_hint: String,
+}
+
+pub fn confirm_text(would: Tally, warnings: Warnings) -> ConfirmText {
+    let mut lines = Vec::new();
+    if warnings.includes_high {
+        lines.push(
+            "High risk items are included: deleting them can lose data or break an app."
+                .to_string(),
+        );
+    }
+    if warnings.not_regenerable > 0 {
+        lines.push(format!(
+            "{} cannot be regenerated: nothing recreates {} after the deletion.",
+            items(warnings.not_regenerable),
+            if warnings.not_regenerable == 1 {
+                "it"
+            } else {
+                "them"
+            }
+        ));
+    }
+    ConfirmText {
+        title: format!("Delete {} permanently?", items(would.items)),
+        body: format!(
+            "{} in total. The items are deleted for good: they do not go to the Trash and cannot be restored.",
+            human(would.bytes)
+        ),
+        warnings: lines,
+        trash_hint: format!(
+            "\"{CONFIRM_TRASH}\" keeps the items in the Trash. That frees no space until the Trash is emptied."
+        ),
+    }
+}
+
+// --- the result notice ---
+
+/// What the notice above the candidate list says about the last real run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultNotice {
+    /// What was removed and what that freed.
+    pub headline: String,
+    /// "2 skipped, 1 failed", when any item was not removed. The Details action goes with it.
+    pub problems: Option<String>,
+    /// The observed change of free space, then what could not be recorded or forgotten.
+    pub lines: Vec<String>,
+}
+
+pub fn result_notice(run: &CleanupRun) -> ResultNotice {
+    let summary = &run.summary;
+    let headline = match run.report.disposal {
+        Disposal::Delete => format!(
+            "Deleted {}, {} freed",
+            items(summary.deleted.items),
+            human(run.freed_bytes())
+        ),
+        Disposal::Trash => format!(
+            "Moved {} to the Trash; space is freed when the Trash is emptied",
+            items(summary.trashed.items)
+        ),
+    };
+    let problems: Vec<String> = [
+        (summary.skipped, "skipped"),
+        (summary.failed, "failed"),
+        (summary.not_executed, "not executed"),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
+    let mut lines = Vec::new();
+    if let Some(change) = run.available_change {
+        lines.push(format!(
+            "Observed change in available space: {}{} (an observation: other processes and snapshots affect it too).",
+            if change < 0 { "-" } else { "+" },
+            human(change.unsigned_abs() as u64)
+        ));
+    }
+    if let Some(error) = &run.history_error {
+        lines.push(format!(
+            "The run could not be written to the history: {error}"
+        ));
+    }
+    if let Some(error) = &run.saved_scan_error {
+        lines.push(format!("The saved scan could not be removed: {error}"));
+    }
+    ResultNotice {
+        headline,
+        problems: (!problems.is_empty()).then(|| problems.join(", ")),
+        lines,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn confirm_text_states_the_permanent_deletion_and_repeats_the_warnings() {
+        let would = Tally {
+            items: 12,
+            bytes: 3_400_000_000,
+        };
+        let plain = confirm_text(would, Warnings::default());
+        assert_eq!(plain.title, "Delete 12 items permanently?");
+        assert_eq!(
+            plain.body,
+            "3.4 GB in total. The items are deleted for good: they do not go to the Trash and cannot be restored."
+        );
+        assert!(plain.warnings.is_empty());
+        assert_eq!(
+            plain.trash_hint,
+            "\"Move to Trash instead\" keeps the items in the Trash. That frees no space until the Trash is emptied."
+        );
+
+        let one = Tally {
+            items: 1,
+            bytes: 10,
+        };
+        let warned = confirm_text(
+            one,
+            Warnings {
+                includes_high: true,
+                not_regenerable: 1,
+            },
+        );
+        assert_eq!(warned.title, "Delete 1 item permanently?");
+        assert_eq!(
+            warned.warnings,
+            [
+                "High risk items are included: deleting them can lose data or break an app.",
+                "1 item cannot be regenerated: nothing recreates it after the deletion.",
+            ]
+        );
+        let two = confirm_text(
+            would,
+            Warnings {
+                includes_high: false,
+                not_regenerable: 2,
+            },
+        );
+        assert_eq!(
+            two.warnings,
+            ["2 items cannot be regenerated: nothing recreates them after the deletion."]
+        );
+        assert_eq!(remove_label(12), "Remove 12 items…");
+        assert_eq!(remove_label(1), "Remove 1 item…");
+    }
+
+    #[test]
+    fn strategy_and_disposal_wording_follows_the_cli() {
+        assert_eq!(strategy_text(CleanupStrategy::Remove), "Remove its files");
+        assert_eq!(disposal_label(Disposal::Delete), "Delete");
+        assert_eq!(disposal_label(Disposal::Trash), "Trash");
+        assert_eq!(outcome_parts(&ItemOutcome::Deleted).0, "Deleted");
+        assert_eq!(outcome_parts(&ItemOutcome::WouldDelete).0, "Would delete");
+    }
 
     #[test]
     fn human_uses_decimal_units() {

@@ -68,6 +68,8 @@ pub fn execute(
 
 CLI 預設是 `Delete`，`--trash` 改用 `Trash`。
 
+Desktop 預設也是 `Delete`：確認對話框的 `Delete permanently` 用 `Delete`，同一個對話框的 `Move to Trash instead` 用 `Trash`。
+
 每個項目的結果是 `ItemOutcome`：
 
 | 結果 | 意義 |
@@ -100,7 +102,7 @@ CLI 預設是 `Delete`，`--trash` 改用 `Trash`。
 
 - 唯一會執行的處理方式是 `Remove`。
 - `ManagedOperation`（Docker、pnpm、npm、simulator、local snapshot、清空垃圾桶）與 `InspectOnly` 的項目一律回報 `NotExecuted`，什麼都不做。選取規則也不會讓這些項目進入 plan。
-- 永久刪除不可復原。真正的清除一定要有明確的確認：CLI 是 `--execute` 加上輸入 `yes`（或 `--yes`），確認提示用大寫寫明這是永久刪除、無法復原；Desktop 是 Review 畫面的確認按鈕。
+- 永久刪除不可復原。真正的清除一定要有明確的確認：CLI 是 `--execute` 加上輸入 `yes`（或 `--yes`），確認提示用大寫寫明這是永久刪除、無法復原；Desktop 是 Review 畫面的 `Remove N items…` 開啟的確認對話框，對話框寫明項目會被永久刪除、不進垃圾桶、無法復原，按下 `Delete permanently`（或 `Move to Trash instead`）才開始。
 - 不要求 root，沒有 privileged helper。刪不掉或移不動的項目（例如權限不足）回報 `Failed`。
 - Protected 項目一律拒絕（`Skipped`）。
 - 失敗的操作不自動重試。
@@ -163,7 +165,7 @@ Denylist 的每一次比對（完全相符與 prefix、系統路徑與 home 路�
 - 資料來自存檔時，client 顯示掃描時間（Desktop 在 Review 畫面，CLI 在輸出裡）。
 - 真正清除（非 dry run）時先刪除該根目錄的存檔，再開始移除項目；dry run 不刪。這確保下次不會拿清除前的資料出來用，清除中途被中斷也一樣。
 - 存檔刪除失敗只顯示訊息；留下來的舊存檔下次仍會經過同樣的重新驗證。
-- Desktop 在一次真正的清除後把這次掃描視為過期，必須重掃才能再清。
+- Desktop 在移除結束後自動重新掃描同一個根目錄，再辨識一次 junk。從按下確認到這次重新掃描完成為止，畫面上的掃描視為過期，不能用來清除；重新掃描被停止時維持過期，要等一次掃描完成。
 
 ## 執行一次清除（`app::run_cleanup`）
 

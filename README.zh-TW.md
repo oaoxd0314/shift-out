@@ -11,7 +11,7 @@
 ## 重點
 
 - 預設是 dry run，在你確認前什麼都不會變。
-- CLI 的清除是永久刪除，空間立即釋放。加上 `--trash` 則移到垃圾桶，清空垃圾桶後空間才會釋放。桌面版的清除是移到垃圾桶。
+- 清除是永久刪除，CLI 與桌面版都一樣，空間立即釋放。CLI 加上 `--trash`、或在桌面版的確認對話框按 Move to Trash instead，則移到垃圾桶，清空垃圾桶後空間才會釋放。
 - 不碰專案資料夾（`node_modules`、`target`、build output），也不碰 `~/Documents`、`~/Desktop`、`~/Downloads`、`~/Pictures`、`~/Movies`、`~/Music`。
 - 需要用工具自己的指令清理的項目（Docker、pnpm store、模擬器）只會列出來並附上該執行的指令，不會被清除。
 - 全部在本機執行，路徑與掃描結果都不會離開你的 Mac。
@@ -108,8 +108,9 @@ Sidebar 有四個畫面：Disk Analyzer、Junk Inspector、History、Settings。
 1. 按 Scan Home，或按 Choose Folder… 選別的資料夾。掃描只讀取，不改任何東西。結果會存下來，下次啟動直接載入；要更新就按 Rescan。
 2. Disk Analyzer 顯示各類別的用量、旭日圖與目前資料夾的內容。點圖上的區塊或資料夾往下看。這個畫面不能刪任何東西。
 3. Junk Inspector 列出候選項目的 SIZE、RISK、RULE、PATH。點一列可以看到 Why 與 Side effect。勾選想清的項目，或用 Select chip（Low、Medium）與 Size chip（All、≥ 1 GB、≥ 100 MB）。Never clean this 會把該路徑加進 ignore 清單。
-4. 按 Review Cleanup 看勾選項目的 dry run，再按 Move N items to Trash 確認。整個 App 只有這個按鈕會移動東西。
-5. History 列出過去的紀錄。Settings 編輯規則檔：把規則設成 Default、Low、Medium、High 或 Protected，用 Remove 移除 ignore 的路徑，手動改過檔案之後按 Reload。
+4. 按 Review Cleanup 看勾選項目的 dry run，再按 Remove N items…。這時會跳出對話框再問一次「Delete N items permanently?」：Delete permanently 永久刪除並立即釋放空間，Move to Trash instead 把項目留在垃圾桶直到你清空它，Cancel 或 Escape 回到 Review。整個 App 只有這兩個按鈕會移除東西。
+5. 接著是載入畫面，分成三個步驟：1 Removing、2 Rescanning、3 Finding junk，有一條進度條與目前處理的項目或資料夾。移除不能取消；Stop rescan 只會略過重新掃描。完成後回到候選清單，清單來自新的掃描，篩選條件維持不變，上方有一則通知說明結果，例如「Deleted 12 items, 3.4 GB freed」。有項目被跳過或失敗時，按 Details 看逐項結果。
+6. History 列出過去的紀錄與每次執行的 disposal（Delete 或 Trash）。Settings 編輯規則檔：把規則設成 Default、Low、Medium、High 或 Protected，用 Remove 移除 ignore 的路徑，手動改過檔案之後按 Reload。
 
 ## 安全
 

@@ -1,22 +1,30 @@
-//! Junk Inspector: candidate list with reasons, the dry-run review, and the result.
+//! Junk Inspector: candidate list with reasons, the dry-run review, the confirm dialog, the
+//! loading screen of a run, and the result notice with its details.
 
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use gpui::{AnyElement, Context, Div, div, prelude::*, px, rgb, uniform_list};
-use shift_out_core::model::{CleanupReport, ItemOutcome};
+use gpui::{AnyElement, Context, Div, Stateful, Window, div, prelude::*, px, rgb, uniform_list};
+use shift_out_core::app::CleanupRun;
+use shift_out_core::cleaner::RunMode;
+use shift_out_core::model::{CleanupReport, Disposal};
 use shift_out_core::platform::Platform;
 use shift_out_core::platform::macos::MacOs;
 
 use crate::format::{
-    INCLUDE_NOT_REGENERABLE, human, not_selectable_text, outcome_parts, regenerability_text,
+    self, INCLUDE_NOT_REGENERABLE, human, not_selectable_text, outcome_parts, regenerability_text,
     risk_label, strategy_text, tilde,
 };
+use crate::progress::{self, Bar, Step};
 use crate::quick_select::{self, ChipState, SIZE_STEPS};
-use crate::session::{self, Session, Stage, Warnings};
+use crate::session::{self, CleanupOutcome, Session, Stage, Warnings};
 use crate::settings_view::{edit_error_text, rules_error_panel};
 use crate::ui::{self, Button};
 use crate::{ShiftOut, View};
 
+/// The main action of the candidate list.
+const REVIEW: &str = "Review Cleanup";
 const ROW_HEIGHT: f32 = 30.0;
 const OUTCOME_ROW_HEIGHT: f32 = 46.0;
 /// Widths of the fixed columns of the candidate list, shared by its header and its rows.
@@ -27,6 +35,10 @@ const RISK_WIDTH: f32 = 80.0;
 const RULE_WIDTH: f32 = 230.0;
 /// Two rows of rule chips; more scroll.
 const RULE_FILTER_HEIGHT: f32 = 68.0;
+/// Widest the loading screen of a run gets.
+const RUN_PANEL_WIDTH: f32 = 680.0;
+/// How often the window repaints while items are being removed.
+const REMOVAL_REPAINT: Duration = Duration::from_millis(100);
 
 /// The mark of a chip that is the option in use, so the state is not shown by colour alone.
 fn active_mark() -> Div {
@@ -70,14 +82,34 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// Handler of the destructive button on the review screen, and of nothing else. The run
-    /// itself happens on the thread pool; the session stays in its cleaning stage, which
-    /// refuses a second confirm, until the result comes back.
-    fn confirm_cleanup(&mut self, cx: &mut Context<Self>) {
+    /// The remove button of the review: opens the confirm dialog. Removes nothing.
+    fn open_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session {
+            self.message = session.open_confirm().err();
+            // Escape is a key event: it goes to whatever has the focus.
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    /// Cancel and Escape in the confirm dialog: back to the review, nothing changed.
+    pub(crate) fn close_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session
+            && session.is_confirming()
+        {
+            session.close_confirm();
+            cx.notify();
+        }
+    }
+
+    /// Handler of the two run buttons of the confirm dialog, and of nothing else. The removal
+    /// happens on the thread pool; the session stays in its removing stage, which refuses a
+    /// second run, until the result comes back and the rescan starts.
+    fn start_cleanup(&mut self, mode: RunMode, cx: &mut Context<Self>) {
         let Some(session) = &mut self.session else {
             return;
         };
-        let job = match session.begin_cleanup() {
+        let job = match session.confirm(mode) {
             Ok(job) => job,
             Err(error) => {
                 self.message = Some(error);
@@ -86,22 +118,47 @@ impl ShiftOut {
             }
         };
         self.message = None;
-        let run = cx
-            .background_executor()
-            .spawn(async move { job.run(&MacOs) });
+        // The worker leaves each progress value in the slot and goes on; the window reads
+        // the slot when it repaints.
+        let slot = Arc::new(Mutex::new(None));
+        self.removal = Some(slot.clone());
+        let run = cx.background_executor().spawn(async move {
+            job.run(&MacOs, &mut |progress| {
+                *slot.lock().unwrap() = Some(progress);
+            })
+        });
         cx.spawn(async move |this, cx| {
             let outcome = run.await;
-            this.update(cx, |this, cx| {
-                if let Some(session) = &mut this.session {
-                    session.finish_cleanup(outcome);
-                    this.message = session.history_error.clone();
-                    this.usage = MacOs.disk_usage(&session.root).ok();
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.finish_removal(outcome, cx))
+                .ok();
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REMOVAL_REPAINT).await;
+                let removing = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.removing()
+                });
+                if !removing.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The removal is over: the rescan of the same root starts at once.
+    fn finish_removal(&mut self, outcome: CleanupOutcome, cx: &mut Context<Self>) {
+        self.removal = None;
+        if let Some(session) = &mut self.session
+            && session.finish_removal(outcome)
+        {
+            let root = session.root.clone();
+            self.usage = MacOs.disk_usage(&root).ok();
+            self.scan(root, cx);
+        }
         cx.notify();
     }
 
@@ -132,6 +189,9 @@ impl ShiftOut {
             )
             .into_any_element();
         };
+        if let Some(step) = Step::of(&session.stage) {
+            return self.run_panel(session, step, cx);
+        }
         // Fail closed: with a broken rules file there are no candidates and nothing to review.
         if let Some(error) = session.rules.blocked() {
             return div()
@@ -153,21 +213,26 @@ impl ShiftOut {
                 )
                 .into_any_element();
         }
-        let body = match &session.stage {
-            Stage::List => self.candidate_list(session, cx),
-            Stage::Review {
-                report, warnings, ..
-            } => self.review_screen(report, *warnings, None, cx),
-            Stage::Cleaning {
-                report,
-                warnings,
-                count,
-            } => self.review_screen(report, *warnings, Some(*count), cx),
-            Stage::Done {
-                report,
-                available_delta,
-            } => self.result_screen(report, *available_delta, cx),
+        let listing = session.stage == Stage::List;
+        let body = match (&session.stage, session.last_cleanup()) {
+            (
+                Stage::Review {
+                    report, warnings, ..
+                }
+                | Stage::Confirm {
+                    report, warnings, ..
+                },
+                _,
+            ) => self.review_screen(session, report, *warnings, cx),
+            (Stage::Details, Some(run)) => self.details_screen(run, cx),
+            _ => self.candidate_list(session, cx),
         };
+        // Above the list: what the last cleanup did, and that this scan is from before it.
+        let result = session
+            .last_cleanup()
+            .filter(|_| listing)
+            .map(|run| self.result_notice(run, cx));
+        let stale = (listing && session.is_stale()).then(|| self.stale_bar(cx));
         div()
             .size_full()
             .px_6()
@@ -176,8 +241,238 @@ impl ShiftOut {
             .flex_col()
             .gap_2()
             .children(session.rules.warnings().iter().cloned().map(ui::notice))
+            .children(result)
+            .children(stale)
             .child(div().flex_1().min_h(px(0.)).child(body))
             .into_any_element()
+    }
+
+    // --- the run ---
+
+    /// The loading screen of a cleanup run: the three steps, one bar and what the step in
+    /// progress is doing. It replaces the whole Junk Inspector until the list is back.
+    fn run_panel(&self, session: &Session, step: Step, cx: &mut Context<Self>) -> AnyElement {
+        let removal = self
+            .removal
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().clone());
+        let bar = progress::bar(step, removal.as_ref());
+        let title = match &session.stage {
+            Stage::Removing {
+                disposal: Disposal::Delete,
+                count,
+            } => format!("Deleting {} permanently…", format::items(*count)),
+            Stage::Removing {
+                disposal: Disposal::Trash,
+                count,
+            } => format!("Moving {} to the Trash…", format::items(*count)),
+            Stage::FindingJunk => "Finding junk in the new scan…".to_string(),
+            _ => "Rescanning…".to_string(),
+        };
+        // Beside the bar: the count of a removal and its percentage; no number otherwise.
+        let status = match step {
+            Step::Removing => progress::removal_text(removal.as_ref()),
+            Step::Rescanning => "Scanning: the total is not known until it ends".to_string(),
+            Step::FindingJunk => "Matching the rules against the new scan".to_string(),
+        };
+        let percent = match bar {
+            Bar::Determinate(_) => bar.percent().map(|percent| format!("{percent}%")),
+            Bar::Indeterminate => None,
+        };
+        let lines: Vec<Div> = match (step, &self.running) {
+            (Step::Removing, _) => {
+                let current = removal.and_then(|p| p.current).map_or_else(
+                    || "…".to_string(),
+                    |path| progress::path_text(&path, &session.home, progress::PATH_CHARS),
+                );
+                vec![ui::labelled_line("Current item", current)]
+            }
+            (Step::Rescanning, Some(running)) => self.scan_lines(running),
+            _ => Vec::new(),
+        };
+        let footer = match step {
+            Step::Removing => div().text_color(rgb(ui::TEXT_SECONDARY)).child(
+                "A removal cannot be cancelled. Scanning, rule changes and closing the window wait until it has finished.",
+            ),
+            Step::Rescanning | Step::FindingJunk => div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    ui::button("stop-rescan", "Stop rescan", Button::Secondary, true)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
+                )
+                .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
+                    "The removal is done. Stopping only skips the rescan: the list stays out of date until the next scan.",
+                )),
+        };
+        div()
+            .size_full()
+            .px_6()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(RUN_PANEL_WIDTH))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_xl().child(title))
+                    .child(ui::step_indicator(step))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(ui::progress_bar("run-bar", bar))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(status)
+                                    .children(percent),
+                            ),
+                    )
+                    .child(div().flex().flex_col().gap_2().children(lines))
+                    .child(footer),
+            )
+            .into_any_element()
+    }
+
+    // --- confirm dialog ---
+
+    /// The confirm dialog, while the session has it open. Laid over the whole window by the
+    /// root; its two run buttons are the only way a real run starts.
+    pub(crate) fn confirm_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let session = self.session.as_ref().filter(|s| s.is_confirming())?;
+        let text = format::confirm_text(session.would_remove(), session.warnings());
+        let mut body = vec![div().child(text.body).into_any_element()];
+        body.extend(text.warnings.into_iter().map(|line| {
+            div()
+                .text_color(rgb(ui::WARNING))
+                .child(format!("Warning: {line}"))
+                .into_any_element()
+        }));
+        body.push(
+            div()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(text.trash_hint)
+                .into_any_element(),
+        );
+        let actions =
+            vec![
+                ui::button(
+                    "confirm-cancel",
+                    format::CONFIRM_CANCEL,
+                    Button::Secondary,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.close_confirm(cx))),
+                ui::button(
+                    "confirm-trash",
+                    format::CONFIRM_TRASH,
+                    Button::Secondary,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start_cleanup(RunMode::Real(Disposal::Trash), cx)
+                })),
+                ui::button(
+                    "confirm-delete",
+                    format::CONFIRM_DELETE,
+                    Button::Danger,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start_cleanup(RunMode::Real(Disposal::Delete), cx)
+                })),
+            ];
+        Some(ui::modal("confirm-dialog", text.title, body, actions))
+    }
+
+    // --- result notice ---
+
+    /// What the last cleanup did, above the candidate list until it is dismissed.
+    fn result_notice(&self, run: &CleanupRun, cx: &mut Context<Self>) -> Div {
+        let notice = format::result_notice(run);
+        let problems = notice.problems.map(|problems| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().text_color(rgb(ui::WARNING)).child(problems))
+                .child(
+                    ui::button("result-details", "Details", Button::Secondary, true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(session) = &mut this.session {
+                                session.open_details();
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+        });
+        div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(ui::SURFACE))
+            .border_1()
+            .border_color(rgb(ui::BORDER_STRONG))
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(notice.headline)
+                    .children(problems)
+                    .children(
+                        notice
+                            .lines
+                            .into_iter()
+                            .map(|line| div().text_color(rgb(ui::TEXT_SECONDARY)).child(line)),
+                    ),
+            )
+            .child(
+                ui::button("result-dismiss", "Dismiss", Button::Secondary, true).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(session) = &mut this.session {
+                            session.dismiss_notice();
+                        }
+                        cx.notify();
+                    }),
+                ),
+            )
+    }
+
+    /// The scan on screen is from before the last cleanup: nothing can be cleaned from it.
+    fn stale_bar(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                ui::button("stale-rescan", "Rescan", Button::Primary, true).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let root = this.root.clone();
+                        this.start_scan(root, cx);
+                    }),
+                ),
+            )
+            .child(div().text_color(rgb(ui::WARNING)).child(
+                "This list is out of date: it is from the scan before the cleanup. Rescan before cleaning again.",
+            ))
     }
 
     // --- list ---
@@ -277,12 +572,14 @@ impl ShiftOut {
                             })
                             .child(format!("{count} selected · {}", human(bytes)))
                             .child(
-                                ui::button("review", "Review Cleanup", Button::Primary, can_review)
-                                    .when(can_review, |b| {
+                                ui::button("review", REVIEW, Button::Primary, can_review).when(
+                                    can_review,
+                                    |b| {
                                         b.on_click(
                                             cx.listener(|this, _, _, cx| this.review_cleanup(cx)),
                                         )
-                                    }),
+                                    },
+                                ),
                             ),
                     ),
             )
@@ -800,24 +1097,25 @@ impl ShiftOut {
             .collect()
     }
 
-    /// The dry run waiting for the confirm, or, with `cleaning` (the number of items being
-    /// moved), the same list while the real run is in progress: nothing on it can be clicked.
+    /// The dry run of a permanent deletion: what would happen to each item, the warnings,
+    /// and the button that opens the confirm dialog. Nothing here removes anything.
     fn review_screen(
         &self,
+        session: &Session,
         report: &CleanupReport,
         warnings: Warnings,
-        cleaning: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (would, bytes) = session::tally(report, |o| *o == ItemOutcome::WouldTrash);
-        let idle = cleaning.is_none();
-        let can_run = would > 0 && idle;
+        let would = session.would_remove();
+        // With the dialog open the screen behind it is covered; its buttons are off as well.
+        let idle = !session.is_confirming();
+        let can_run = would.items > 0 && idle;
         // A scan that was not taken in this launch: say how old the list is.
-        let saved_scan = self.session.as_ref().filter(|s| s.scan.from_saved).map(|s| {
+        let saved_scan = session.scan.from_saved.then(|| {
             ui::notice(format!(
-                "These items come from a saved scan taken {} ({} UTC), not from a scan in this session. Each item is checked against the disk again before it is moved; anything that changed since is skipped.",
-                crate::format::ago(s.scan.scanned_at, std::time::SystemTime::now()),
-                crate::format::utc(s.scan.scanned_at),
+                "These items come from a saved scan taken {} ({} UTC), not from a scan in this session. Each item is checked against the disk again before it is removed; anything that changed since is skipped.",
+                format::ago(session.scan.scanned_at, std::time::SystemTime::now()),
+                format::utc(session.scan.scanned_at),
             ))
         });
         let high = warnings.includes_high.then(|| {
@@ -834,33 +1132,18 @@ impl ShiftOut {
                     "{} of these items cannot be regenerated",
                     warnings.not_regenerable
                 ),
-                "Nothing recreates them once the Trash is emptied. They are marked \"Cannot be regenerated\" in the list.",
+                "Nothing recreates them once they are deleted. They are marked \"Cannot be regenerated\" in the list.",
             )
         });
-        let (title, lead) = match cleaning {
-            None => (
-                "Review cleanup",
-                "This was a dry run: nothing has been changed. These are the items and what would happen to each.".to_string(),
-            ),
-            Some(count) => (
-                "Cleaning…",
-                format!(
-                    "Moving {count} {} to the Trash. Scanning, rule changes and closing the window wait until this has finished.",
-                    if count == 1 { "item" } else { "items" }
-                ),
-            ),
-        };
-        let confirm_label = match cleaning {
-            None => format!("Move {would} items to Trash"),
-            Some(count) => format!("Cleaning {count} items…"),
-        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_xl().child(title))
-            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(lead))
+            .child(div().text_xl().child("Review cleanup"))
+            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
+                "This was a dry run: nothing has been changed. These are the items and what would happen to each.",
+            ))
             .children(saved_scan)
             .children(high)
             .children(irreplaceable)
@@ -873,9 +1156,10 @@ impl ShiftOut {
                     .justify_between()
                     .gap_4()
                     .child(format!(
-                        "{would} of {} items, {}, would be moved to the Trash.",
-                        report.results.len(),
-                        human(bytes)
+                        "{} of {}, {}, would be deleted permanently.",
+                        would.items,
+                        format::items(report.results.len()),
+                        human(would.bytes)
                     ))
                     .child(
                         div()
@@ -894,70 +1178,52 @@ impl ShiftOut {
                             )
                             .child(
                                 ui::button(
-                                    "review-confirm",
-                                    confirm_label,
+                                    "review-remove",
+                                    format::remove_label(would.items),
                                     Button::Danger,
                                     can_run,
                                 )
                                 .when(can_run, |b| {
-                                    b.on_click(
-                                        cx.listener(|this, _, _, cx| this.confirm_cleanup(cx)),
-                                    )
+                                    b.on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_confirm(window, cx)
+                                    }))
                                 }),
                             ),
                     ),
             )
     }
 
-    fn result_screen(
-        &self,
-        report: &CleanupReport,
-        available_delta: Option<i128>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (trashed, trashed_bytes) = session::tally(report, |o| *o == ItemOutcome::Trashed);
-        let (skipped, _) = session::tally(report, |o| matches!(o, ItemOutcome::Skipped(_)));
-        let (failed, _) = session::tally(report, |o| matches!(o, ItemOutcome::Failed(_)));
-        let (not_executed, _) =
-            session::tally(report, |o| matches!(o, ItemOutcome::NotExecuted(_)));
-        let observed = available_delta.map(|delta| {
-            format!(
-                "Observed change in available space: {}{} (an observation, not a guarantee: other processes and snapshots affect it).",
-                if delta < 0 { "-" } else { "+" },
-                human(delta.unsigned_abs() as u64)
-            )
-        });
+    /// The per-item results of the last cleanup. Reached only from the result notice.
+    fn details_screen(&self, run: &CleanupRun, cx: &mut Context<Self>) -> Div {
+        let notice = format::result_notice(run);
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_xl().child("Cleanup result"))
-            .child(self.outcome_list(report, cx))
-            .child(format!(
-                "Moved to the Trash: {trashed} items, {} · Skipped: {skipped} · Failed: {failed} · Not executed: {not_executed}",
-                human(trashed_bytes)
-            ))
-            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
-                "The items are in the Trash. Space is freed only after you empty the Trash.",
-            ))
-            .children(observed.map(|text| div().text_color(rgb(ui::TEXT_SECONDARY)).child(text)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(ui::button("result-rescan", "Rescan", Button::Primary, true).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let root = this.root.clone();
-                            this.start_scan(root, cx);
-                        }),
-                    ))
                     .child(
-                        div()
-                            .text_color(rgb(ui::TEXT_SECONDARY))
-                            .child("This scan is now out of date. Rescan before cleaning again."),
-                    ),
+                        ui::button("details-back", "Back", Button::Secondary, true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(session) = &mut this.session {
+                                    session.close_details();
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().text_xl().child("Cleanup result")),
+            )
+            .child(self.outcome_list(&run.report, cx))
+            .child(notice.headline)
+            .children(
+                notice
+                    .problems
+                    .map(|problems| div().text_color(rgb(ui::WARNING)).child(problems)),
             )
     }
 }

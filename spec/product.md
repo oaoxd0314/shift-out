@@ -212,28 +212,42 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 
 ### Junk Inspector
 
-流程：候選清單、`Review Cleanup`（dry run）、明確確認、清除中、結果、重新掃描。真正的清除只能從 Review 畫面的確認按鈕觸發；清除一開始，這次掃描就視為過期，必須重新掃描才能再清。
+流程：候選清單、`Review Cleanup`（dry run）、`Remove N items…`、確認對話框、載入畫面（移除、重新掃描、辨識 junk 三個步驟）、回到候選清單。真正的清除只能從確認對話框的 `Delete permanently` 或 `Move to Trash instead` 觸發。預設是永久刪除，空間立即釋放；移到垃圾桶是對話框裡另外選的做法。
 
 - 候選清單的欄位：SIZE、RISK、RULE、PATH，由大到小。
-- 可以勾選的項目依照上面的「選取規則」：處理方式是移到垃圾桶、而且不是 Protected。Low、Medium、High 都可以勾選。Protected、inspect-only、managed、permanent delete 的項目列在清單裡但不能勾選，詳細面板會說明原因。
-- 掃描完成時自動勾選的是預設選取（`app::select` 加 `Filter::default_for_clean()`）：Low、移到垃圾桶、而且不是 `not_regenerable` 的項目。
+- 可以勾選的項目依照上面的「選取規則」：處理方式是 `remove`、而且不是 Protected。Low、Medium、High 都可以勾選。Protected、inspect-only、managed 的項目列在清單裡但不能勾選，詳細面板會說明原因。
+- 掃描完成時自動勾選的是預設選取（`app::select` 加 `Filter::default_for_clean()`）：Low、處理方式是 `remove`、而且不是 `not_regenerable` 的項目。
 - 清單上方的篩選列有三行，合起來就是一個 `app::Filter`（最小容量、規則 id、是否包含 `not_regenerable`），三個條件同時成立；風險等級由快速選取 chip 在按下時帶入。所以同一組條件下，畫面選到的項目與 CLI 的 `--risk`、`--min-size`、`--rule`、`--include-not-regenerable` 選到的完全相同。
   - 第一行，快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium、High），沒有可勾選項目的等級不顯示。chip 顯示等級，以及該等級在目前篩選下可勾選的項目數、總大小與狀態（none selected、some selected、all selected）。點一下勾選這些項目；這些項目已經全選時再點則全部取消。chip 只會動到目前篩選顯示、而且可以勾選的列。該等級在目前篩選下沒有可勾選項目時，chip 留在原位，顯示「0 items」且不能點。旁邊的 `Clear` 清空所有勾選，包含被篩選隱藏的項目；再旁邊有一行說明「Select applies to the rows shown」。
   - 第二行左邊，大小篩選 chip：`All`、`≥ 10 MB`、`≥ 100 MB`、`≥ 500 MB`、`≥ 1 GB`、`≥ 5 GB`、`≥ 10 GB`（十進位單位，剛好等於門檻的項目算在內）。使用中的那一個有底色與一個實心方點。重新掃描後沿用原本選的大小。
   - 第二行右邊，「Include items that cannot be regenerated」開關：一個方框加上文字 `· On` 或 `· Off`，預設關閉。關閉時 `not_regenerable` 的項目不能勾選，chip 也不會選到，詳細面板說明原因並指出這個開關；開啟後才能勾選，chip 也會算進去。開啟本身不勾選任何項目；關閉會取消這些項目的勾選。
   - 第三行，規則篩選 chip：`All rules`，加上這次掃描裡有候選項目的每個規則 id 與它在目前大小篩選下的項目數，順序與清單相同（最大項目所屬的規則在前）。點規則 chip 加入或移出篩選，可以同時選多個；`All rules` 清空規則篩選。使用中的 chip 有底色與實心方點。chip 最多顯示兩列，超過的部分上下捲動。修改規則檔後，已經沒有候選項目的規則會自動從篩選裡移除。
 - 篩選只決定清單顯示哪些列與 chip 作用的範圍，切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filters」。沒有任何列符合時顯示「No candidates match the size and rule filters.」。
-- 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因（Not selectable）。原因的句子來自 core 的 `app::exclusion_reason`，與 CLI 的 `junk` 清單裡 `not selectable:` 那一行相同；managed 項目會寫出該自己執行的指令。原因是不能重新產生時，句子後面接著指出畫面上的開關。
+- 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因（Not selectable）。Cleanup 寫的是處理方式，`remove` 的項目是 `Remove its files`，用詞與 CLI 相同。原因的句子來自 core 的 `app::exclusion_reason`，與 CLI 的 `junk` 清單裡 `not selectable:` 那一行相同；managed 項目會寫出該自己執行的指令。原因是不能重新產生時，句子後面接著指出畫面上的開關。
 - 詳細面板的「Never clean this」：把該項目的路徑加進使用者規則檔的 ignore 清單（寫法與 CLI 的 `rules ignore` 相同：home 底下的路徑存成 `~/...`，其他存絕對路徑），存檔後立刻重新辨識。
-- Review 畫面列出每個項目在 dry run 的結果與副作用，以及會移到垃圾桶的項目數與容量；按鈕是 `Cancel` 與 `Move N items to Trash`。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。
+- Review 畫面是永久刪除的 dry run（`app::run_cleanup` 加 `RunMode::DryRun(Disposal::Delete)`）：列出每個項目的結果（`Would delete`，或 `Skipped` 與原因）與副作用，以及會被永久刪除的項目數與容量；按鈕是 `Cancel` 與 danger 樣式的 `Remove N items…`。`Remove N items…` 只開啟確認對話框，不移除任何東西；dry run 沒有任何項目通過檢查時不能按。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。
   - 選取裡有 High 項目時（`Selection.includes_high`），清單上方有一個 danger 色邊框的警告框，標題是「Warning: High risk items are selected」。
-  - 選取裡有 `not_regenerable` 項目時，清單上方有一個警告框寫出數量（「N of these items cannot be regenerated」），並說明清空垃圾桶後無法再產生；這些項目各自的那一列第二行以「Cannot be regenerated ·」開頭。
-- 按下確認後，清除在背景執行，視窗照常重畫與回應。這段期間畫面標題是「Cleaning…」，並寫出正在移動的項目數，清單維持 Review 的內容；`Cancel` 與確認按鈕都不能按（確認按鈕顯示 `Cleaning N items…`），header 的 `Rescan` 不能按，Settings 的 Reload、Remove 與風險選項不能按並顯示說明，視窗不能關閉。清除無法中途取消。清除結束後自動切到結果畫面。Review 的 dry run 只做檔案狀態檢查，直接在按下時完成。
-- 結果畫面分開顯示：已移到垃圾桶的項目數與容量、Skipped、Failed、Not executed 的數量、觀測到的可用空間變化，並說明清空垃圾桶後空間才會釋放。畫面上有 `Rescan` 按鈕。
+  - 選取裡有 `not_regenerable` 項目時，清單上方有一個警告框寫出數量（「N of these items cannot be regenerated」），並說明刪除後無法再產生；這些項目各自的那一列第二行以「Cannot be regenerated ·」開頭。
+- 確認對話框是 modal：蓋住整個視窗，後面的畫面變暗，sidebar、header 與 Review 畫面都不能點；點對話框外面沒有作用。
+  - 標題是「Delete N items permanently?」。
+  - 內文第一行寫出總容量，以及這些項目會被永久刪除、不進垃圾桶、無法復原。選取裡有 High 項目、有 `not_regenerable` 項目時各多一行以 `Warning:` 開頭的警告。最後一行說明 `Move to Trash instead` 把項目留在垃圾桶，清空垃圾桶前空間不會釋放。
+  - 三個按鈕：`Cancel`（回到 Review，什麼都沒變）、`Move to Trash instead`（同一個流程，disposal 是 `Trash`）、`Delete permanently`（danger 樣式，disposal 是 `Delete`）。真正的清除只有這兩個按鈕能啟動。
+  - Escape 等同 `Cancel`。沒有預設按鈕，Return 不會確認。
+- 按下 `Delete permanently` 或 `Move to Trash instead` 之後，Junk Inspector 整個換成載入畫面，直到回到候選清單：
+  - 步驟列有三個步驟：`1 Removing`、`2 Rescanning`、`3 Finding junk`。每個步驟有一個方框與一行狀態文字：做完的是填滿的方框與 `done`，進行中的是方框裡一個實心方點與 `in progress`，還沒輪到的是空框與 `waiting`。
+  - 畫面上只有一條進度條。Removing 時它顯示確定的進度：已處理項目的容量除以 plan 的總容量（plan 的容量是 0 時用項目數），旁邊寫 `Removing 3 of 12` 與百分比，下面是目前項目的路徑（home 寫成 `~`，太長時從中間截短，頭尾都留著）。Rescanning 與 Finding junk 的總量未知，進度條是一個由左往右重複移動的色塊，不顯示百分比；Rescanning 時下面是掃描的進度文字（已掃描的項目數、已發現的容量、經過時間、目前的資料夾）。
+  - Removing 不能取消，視窗不能關閉。Rescanning 與 Finding junk 有 `Stop rescan`（header 的 `Cancel` 作用相同）：它只停止重新掃描，移除已經完成。這兩個步驟視窗可以關閉。
+  - 三個步驟期間，header 的 `Rescan`、開啟另一個資料夾、Review、勾選、「Include items that cannot be regenerated」開關，以及 Settings 的 Reload、Remove 與風險選項都不能用；第二次清除也無法開始。
+  - 移除、重新掃描與辨識都在背景執行，視窗照常重畫與回應；移除的進度每 100 ms 讀一次。Review 的 dry run 只做檔案狀態檢查，直接在按下時完成。
+- 重新掃描與辨識完成後自動回到候選清單，沒有必經的結果畫面：清單來自新的掃描，被移除的項目不在裡面；勾選是預設選取；大小篩選、規則篩選與「Include items that cannot be regenerated」開關維持清除前的值（已經沒有候選項目的規則從規則篩選移除）。清單上方有一則結果通知，按 `Dismiss` 關掉：
+  - 第一行是 `Deleted N items, X freed`；移到垃圾桶時是 `Moved N items to the Trash; space is freed when the Trash is emptied`。
+  - 有項目被跳過、失敗或未執行時多一行，例如 `2 skipped, 1 failed`，旁邊的 `Details` 開啟逐項結果的畫面（每個項目的結果、原因與副作用），畫面上有 `Back`。這個畫面只能從結果通知進入。
+  - 取得到時，一行觀測到的可用空間變化；寫入清除紀錄失敗、刪除存檔失敗時各一行錯誤訊息。
+- 重新掃描被停止，或沒有產生掃描結果時，回到候選清單的過期狀態：清單還是清除前那次掃描的內容，上方除了結果通知還有 `Rescan` 按鈕與一行「This list is out of date: it is from the scan before the cleanup. Rescan before cleaning again.」。這個狀態下不能勾選、不能 Review、不能清除，直到一次掃描完成；完成後篩選與結果通知同樣保留。
 
 ### History
 
-清除紀錄，每個項目一列：時間（UTC）、模式（Dry run 或 Cleanup）、結果、大小、路徑與原因。Dry run 也列出，CLI 寫入的紀錄也在這裡。
+清除紀錄，每個項目一列：時間（UTC）、模式（Dry run 或 Cleanup）、disposal（`Delete` 或 `Trash`，該次執行用的是哪一種，與 CLI 的 `history` 相同）、結果、大小、路徑與原因。Dry run 也列出，CLI 寫入的紀錄也在這裡。
 
 ### Settings
 
@@ -243,7 +257,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 - Ignore 清單，每一項有 `Remove`。
 - 規則清單：名稱、id、原本風險、有效風險，以及每條規則的風險選項 `Default`、`Low`、`Medium`、`High`、`Protected`（`Default` 是移除 override）。原本風險是 Protected 的規則沒有選項。使用者自訂的規則標示 user-defined。
 - 每次修改都先存檔，再用記憶體裡的檔案樹重新辨識（不重掃），並清空所有勾選、退出進行中的 Review。存檔失敗就顯示錯誤，狀態不變。透過這裡的修改會重寫整個檔案，手寫的註解會消失。
-- 清除進行中不能修改規則：Reload、Remove 與風險選項都不能按，頁面上方顯示「A cleanup is running. The rules can be changed when it has finished.」。
+- 清除的三個步驟（移除、重新掃描、辨識 junk）期間不能修改規則：Reload、Remove 與風險選項都不能按，頁面上方顯示「A cleanup is running. The rules can be changed when it has finished.」。
 
 ### 使用者規則檔的套用
 

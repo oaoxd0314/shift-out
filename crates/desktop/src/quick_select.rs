@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn high_chip_selects_the_high_candidates_that_are_moved_to_the_trash() {
+    fn high_chip_selects_the_high_candidates_that_are_removable() {
         let mut session = session();
         assert_eq!(chip(&session, High).state, ChipState::None);
 

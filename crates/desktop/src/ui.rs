@@ -1,7 +1,14 @@
 //! Design tokens and the few shared widgets. Every colour of the app is defined here.
 
-use gpui::{Div, ElementId, Hsla, Rgba, SharedString, Stateful, div, prelude::*, px, rgb, rgba};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, Div, ElementId, Hsla, Rgba, SharedString, Stateful, div,
+    prelude::*, px, relative, rgb, rgba,
+};
 use shift_out_core::model::{ItemOutcome, RiskLevel};
+
+use crate::progress::{self, Bar, STEPS, Step, StepState};
 
 // --- brand (fixed; every other token is derived from these four) ---
 
@@ -49,6 +56,14 @@ pub const SELECTED_ALPHA: u32 = 0x14;
 /// Selection and focus tint: Mint at low alpha, over the page or a surface.
 pub fn selected() -> Rgba {
     rgba((ACCENT << 8) | SELECTED_ALPHA)
+}
+
+/// Alpha of [`scrim`], out of 255 (about 70%).
+pub const SCRIM_ALPHA: u32 = 0xB3;
+
+/// The dimming layer between a modal dialog and the screen behind it: black, see-through.
+pub fn scrim() -> Rgba {
+    rgba(SCRIM_ALPHA)
 }
 
 // --- semantic, at about the saturation and lightness of Mint ---
@@ -231,6 +246,159 @@ pub fn alert(tone: u32, title: impl Into<SharedString>, body: impl Into<SharedSt
         .gap_1()
         .child(div().text_color(rgb(tone)).child(title.into()))
         .child(body.into())
+}
+
+/// Width of the label column of [`labelled_line`].
+pub const LINE_LABEL_WIDTH: f32 = 130.0;
+
+/// One "label  value" line of a progress screen; the value is cut at the end of the line.
+pub fn labelled_line(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .gap_3()
+        .child(
+            div()
+                .w(px(LINE_LABEL_WIDTH))
+                .flex_none()
+                .text_color(rgb(TEXT_SECONDARY))
+                .child(label),
+        )
+        .child(div().min_w(px(0.)).truncate().child(value))
+}
+
+/// Width of a modal dialog.
+pub const DIALOG_WIDTH: f32 = 520.0;
+
+/// A modal dialog over the whole window: a dimming layer that takes every pointer event, so
+/// nothing behind it can be hovered, clicked or scrolled, and a panel in the middle. A click
+/// on the dimming layer does nothing; only the `actions` close the dialog. The parent has to
+/// be `relative()` and this its last child.
+pub fn modal(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    body: Vec<AnyElement>,
+    actions: Vec<Stateful<Div>>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .bg(scrim())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(DIALOG_WIDTH))
+                .p_5()
+                .rounded_md()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER_STRONG))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().text_lg().child(title.into()))
+                .children(body)
+                .child(div().pt_2().flex().justify_end().gap_2().children(actions)),
+        )
+}
+
+/// The steps of a cleanup run in a row. Each carries its number and name, a box that is
+/// filled (done), holds a mark (the one in progress) or is empty (waiting), and the state in
+/// words, so the current step is not shown by colour alone.
+pub fn step_indicator(current: Step) -> Div {
+    let step = |step: Step| {
+        let state = step.state(current);
+        let frame = div()
+            .size(px(16.))
+            .flex_none()
+            .rounded_sm()
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center();
+        let frame = match state {
+            StepState::Done => frame.bg(rgb(ACCENT)).border_color(rgb(ACCENT)),
+            StepState::Current => frame
+                .border_color(rgb(TEXT))
+                .child(div().size(px(8.)).rounded_sm().bg(rgb(TEXT))),
+            StepState::Waiting => frame.border_color(rgb(BORDER_STRONG)),
+        };
+        let name = rgb(match state {
+            StepState::Current => TEXT,
+            StepState::Done | StepState::Waiting => TEXT_SECONDARY,
+        });
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(frame)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_color(name).child(format!(
+                        "{} {}",
+                        step.number(),
+                        step.name()
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(state.text()),
+                    ),
+            )
+    };
+    let mut row = div().flex_none().flex().items_center().gap_3();
+    for (n, &item) in STEPS.iter().enumerate() {
+        if n > 0 {
+            row = row.child(
+                div()
+                    .w(px(32.))
+                    .h(px(1.))
+                    .flex_none()
+                    .bg(rgb(BORDER_STRONG)),
+            );
+        }
+        row = row.child(step(item));
+    }
+    row
+}
+
+/// Height of [`progress_bar`].
+pub const BAR_HEIGHT: f32 = 8.0;
+/// One pass of the moving block of an indeterminate bar.
+pub const BAR_PASS: Duration = Duration::from_millis(1400);
+
+/// One bar. Determinate: filled up to the fraction. Indeterminate: a block that keeps moving
+/// from left to right, with no fill level to read a share from.
+pub fn progress_bar(id: impl Into<ElementId>, bar: Bar) -> Div {
+    let track = div()
+        .w_full()
+        .h(px(BAR_HEIGHT))
+        .flex_none()
+        .rounded_sm()
+        .bg(rgb(TRACK))
+        .relative()
+        .overflow_hidden();
+    let fill = div().h_full().rounded_sm().bg(rgb(ACCENT));
+    match bar {
+        Bar::Determinate(fraction) => track.child(fill.w(relative(fraction.clamp(0.0, 1.0)))),
+        Bar::Indeterminate => track.child(fill.absolute().top_0().with_animation(
+            id,
+            Animation::new(BAR_PASS).repeat(),
+            |block, phase| {
+                let (left, width) = progress::indeterminate_block(phase);
+                block.left(relative(left)).w(relative(width))
+            },
+        )),
+    }
 }
 
 /// WCAG 2 contrast of the tokens. Pure arithmetic on the constants; no window.

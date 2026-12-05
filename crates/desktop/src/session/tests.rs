@@ -6,6 +6,11 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicBool;
 
 use shift_out_core::app::{RiskFilter, ScanSource};
+use shift_out_core::model::{Disposal, ItemOutcome};
+use shift_out_core::storage::History;
+
+use crate::format::result_notice;
+use crate::progress;
 use shift_out_core::detector::UserRules;
 use shift_out_core::model::{
     CleanupStrategy, FileIdentity, JunkCategory, ManagedAction, Regenerability,
@@ -14,10 +19,50 @@ use shift_out_core::platform::PlatformError;
 use shift_out_core::scanner::ScanOptions;
 use tempfile::TempDir;
 
-/// Moves "trashed" items into a tempdir and remembers them. Never the real Trash.
+/// Deletes and "trashes" only inside the fake home it was made for, and remembers every call.
+/// Never the real Trash, and never a path outside the test's own tempdir: each destructive
+/// call asserts that first.
 struct FakePlatform {
+    /// The fake home, a tempdir. The only place anything may be removed from.
+    home: PathBuf,
     trash: PathBuf,
+    deleted: RefCell<Vec<PathBuf>>,
     trashed: RefCell<Vec<PathBuf>>,
+    /// Paths whose removal fails, as a locked or unwritable item would.
+    failing: RefCell<Vec<PathBuf>>,
+}
+
+impl FakePlatform {
+    fn io(path: &Path, source: std::io::Error) -> PlatformError {
+        PlatformError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    /// Refuses, by panicking, to touch anything that is not strictly inside the fake home.
+    fn guard(&self, path: &Path) -> Result<(), PlatformError> {
+        assert!(
+            path.is_absolute() && path.starts_with(&self.home) && path != self.home,
+            "{path:?} is outside the test's tempdir {:?}",
+            self.home
+        );
+        assert!(
+            self.home
+                .starts_with(std::env::temp_dir().canonicalize().unwrap()),
+            "{:?} is not a tempdir",
+            self.home
+        );
+        if self.failing.borrow().iter().any(|failing| failing == path) {
+            return Err(Self::io(path, std::io::Error::other("refused by the test")));
+        }
+        Ok(())
+    }
+
+    /// Destructive calls received so far, of either kind.
+    fn calls(&self) -> usize {
+        self.deleted.borrow().len() + self.trashed.borrow().len()
+    }
 }
 
 impl Platform for FakePlatform {
@@ -25,15 +70,12 @@ impl Platform for FakePlatform {
         Ok(DiskUsage {
             total_bytes: 1_000_000_000,
             free_bytes: 400_000_000,
-            available_bytes: 300_000_000 + 1000 * self.trashed.borrow().len() as u64,
+            available_bytes: 300_000_000 + 1000 * self.calls() as u64,
         })
     }
 
     fn file_identity(&self, path: &Path) -> Result<FileIdentity, PlatformError> {
-        let meta = fs::symlink_metadata(path).map_err(|source| PlatformError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let meta = fs::symlink_metadata(path).map_err(|err| Self::io(path, err))?;
         Ok(FileIdentity {
             device_id: meta.dev(),
             inode: meta.ino(),
@@ -41,20 +83,25 @@ impl Platform for FakePlatform {
     }
 
     fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError> {
+        self.guard(path)?;
         let n = self.trashed.borrow().len();
         let name = path.file_name().unwrap().to_string_lossy();
-        fs::rename(path, self.trash.join(format!("{n}-{name}"))).map_err(|source| {
-            PlatformError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+        fs::rename(path, self.trash.join(format!("{n}-{name}")))
+            .map_err(|err| Self::io(path, err))?;
         self.trashed.borrow_mut().push(path.to_path_buf());
         Ok(())
     }
 
-    fn delete_permanently(&self, _path: &Path) -> Result<(), PlatformError> {
-        unimplemented!("the session moves to the Trash")
+    fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError> {
+        self.guard(path)?;
+        let meta = fs::symlink_metadata(path).map_err(|err| Self::io(path, err))?;
+        let removed = match meta.is_dir() {
+            true => fs::remove_dir_all(path),
+            false => fs::remove_file(path),
+        };
+        removed.map_err(|err| Self::io(path, err))?;
+        self.deleted.borrow_mut().push(path.to_path_buf());
+        Ok(())
     }
 
     fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), PlatformError> {
@@ -81,18 +128,8 @@ use RiskLevel::{High, Low, Medium, Protected};
 
 /// Hand-built candidates (no built-in rules involved), one per interesting combination.
 const CANDIDATES: &[(&str, RiskLevel, CleanupStrategy, Regenerability)] = &[
-    (
-        "Library/Caches/com.example.a",
-        Low,
-        Remove,
-        Regenerable,
-    ),
-    (
-        "Library/Caches/com.example.b",
-        Low,
-        Remove,
-        Regenerable,
-    ),
+    ("Library/Caches/com.example.a", Low, Remove, Regenerable),
+    ("Library/Caches/com.example.b", Low, Remove, Regenerable),
     ("Library/Logs/x", Medium, Remove, Regenerable),
     (
         "Library/Developer/Xcode/DerivedData",
@@ -137,12 +174,16 @@ impl Env {
         let trash = side_dir.path().join("trash");
         fs::create_dir(&trash).unwrap();
         Env {
+            platform: FakePlatform {
+                // /var/folders/... is a symlink on macOS; the real path is used throughout.
+                home: home_dir.path().canonicalize().unwrap(),
+                trash,
+                deleted: RefCell::new(Vec::new()),
+                trashed: RefCell::new(Vec::new()),
+                failing: RefCell::new(Vec::new()),
+            },
             home_dir,
             side_dir,
-            platform: FakePlatform {
-                trash,
-                trashed: RefCell::new(Vec::new()),
-            },
         }
     }
 
@@ -288,11 +329,35 @@ fn checked(session: &Session) -> Vec<usize> {
         .collect()
 }
 
-/// The confirm as the app runs it, on this thread: the job, then its result.
-fn confirm(session: &mut Session, platform: &dyn Platform) -> Result<(), String> {
-    let job = session.begin_cleanup()?;
-    session.finish_cleanup(job.run(platform));
+const DELETE: RunMode = RunMode::Real(Disposal::Delete);
+const TRASH: RunMode = RunMode::Real(Disposal::Trash);
+
+/// The remove button and one run button of the dialog, as the app runs them, on this thread:
+/// the dialog, the job, then its result. The session is left in its rescanning stage.
+fn run(session: &mut Session, platform: &dyn Platform, mode: RunMode) -> Result<(), String> {
+    session.open_confirm()?;
+    let job = session.confirm(mode)?;
+    assert!(session.finish_removal(job.run(platform, &mut |_| {})));
     Ok(())
+}
+
+/// "Delete permanently".
+fn confirm(session: &mut Session, platform: &dyn Platform) -> Result<(), String> {
+    run(session, platform, DELETE)
+}
+
+/// The rescan as the app does it: a new scan, a new session, put in the place of the old.
+fn rescan(env: &Env, previous: Session) -> Session {
+    env.session().after(previous)
+}
+
+fn rule_of(session: &Session, rel: &str) -> String {
+    session.candidates[index_of(session, rel)].rule_id.clone()
+}
+
+fn outcomes(session: &Session) -> Vec<ItemOutcome> {
+    let run = session.last_cleanup().expect("a run has finished");
+    run.report.results.iter().map(|(_, o)| o.clone()).collect()
 }
 
 #[test]
@@ -348,7 +413,7 @@ fn not_regenerable_needs_the_switch_and_is_unchecked_when_it_goes_off() {
 }
 
 #[test]
-fn medium_trashable_is_selectable_but_unchecked() {
+fn medium_removable_is_selectable_but_unchecked() {
     let env = Env::new();
     let mut session = env.session();
     let derived = index_of(&session, "Library/Developer/Xcode/DerivedData");
@@ -362,7 +427,7 @@ fn medium_trashable_is_selectable_but_unchecked() {
 }
 
 #[test]
-fn high_trashable_is_checkable_and_flagged_in_the_review() {
+fn high_removable_is_checkable_and_flagged_in_the_review() {
     let env = Env::new();
     let mut session = env.session();
     let high = index_of(&session, "code/proj/node_modules");
@@ -438,7 +503,7 @@ fn managed_inspect_only_and_protected_can_never_be_selected() {
                 "Library/Application Support/MobileSync/Backup", // inspect only
                 Exclusion::NotRemovable,
             ),
-            ("Documents", Exclusion::Protected), // protected, even if trashable
+            ("Documents", Exclusion::Protected), // protected, even if removable
         ] {
             let index = index_of(&session, rel);
             assert_eq!(session.cleanability(index), Err(reason), "{rel}");
@@ -561,17 +626,20 @@ fn dry_run_review_changes_nothing_on_disk() {
     session.review(&env.platform).unwrap();
 
     assert_eq!(env.listing(), before);
-    assert!(env.platform.trashed.borrow().is_empty());
+    assert_eq!(env.platform.calls(), 0);
     assert!(!session.is_stale());
     let report = session.report().unwrap();
     assert!(report.dry_run);
+    // The review is the dry run of a permanent deletion, the default disposal.
+    assert_eq!(report.disposal, Disposal::Delete);
     assert_eq!(report.results.len(), 2);
     assert!(
         report
             .results
             .iter()
-            .all(|(_, outcome)| *outcome == ItemOutcome::WouldTrash)
+            .all(|(_, outcome)| *outcome == ItemOutcome::WouldDelete)
     );
+    assert_eq!(session.would_remove().items, 2);
     // The review screen can show each item's side effect.
     for (item, _) in &report.results {
         let effect = session.side_effect_of(&item.path).unwrap();
@@ -581,6 +649,8 @@ fn dry_run_review_changes_nothing_on_disk() {
     let history = env.history();
     assert_eq!(history.len(), 2);
     assert!(history.iter().all(|entry| entry.dry_run));
+    assert!(history.iter().all(|e| e.disposal == Disposal::Delete));
+    assert!(env.is_saved(), "a dry run keeps the saved scan");
 
     // Cancel goes back to the list and still changes nothing.
     session.cancel_review();
@@ -607,40 +677,45 @@ fn confirm_without_review_is_refused_and_changes_nothing() {
     let before = env.listing();
 
     assert!(confirm(&mut session, &env.platform).is_err());
+    for mode in [DELETE, TRASH] {
+        assert!(session.confirm(mode).is_err());
+    }
 
+    assert_eq!(session.stage, Stage::List);
     assert_eq!(env.listing(), before);
-    assert!(env.platform.trashed.borrow().is_empty());
+    assert_eq!(env.platform.calls(), 0);
     assert!(!session.is_stale());
 }
 
 #[test]
-fn confirmed_run_trashes_exactly_the_selected_items() {
+fn confirmed_run_deletes_exactly_the_selected_items() {
     let env = Env::new();
     let mut session = env.session();
     // Low defaults plus one Medium the user ticked.
     session.toggle(index_of(&session, "Library/Developer/Xcode/DerivedData"));
 
     session.review(&env.platform).unwrap();
-    assert!(env.platform.trashed.borrow().is_empty());
+    assert_eq!(env.platform.calls(), 0);
     confirm(&mut session, &env.platform).unwrap();
 
     let home = env.home();
-    let mut trashed = env.platform.trashed.borrow().clone();
-    trashed.sort();
+    let mut deleted = env.platform.deleted.borrow().clone();
+    deleted.sort();
     assert_eq!(
-        trashed,
+        deleted,
         [
             home.join("Library/Caches/com.example.a"),
             home.join("Library/Caches/com.example.b"),
             home.join("Library/Developer/Xcode/DerivedData"),
         ]
     );
+    assert!(env.platform.trashed.borrow().is_empty());
     for gone in [
         "Library/Caches/com.example.a",
         "Library/Caches/com.example.b",
         "Library/Developer/Xcode/DerivedData",
     ] {
-        assert!(!env.exists(gone), "{gone} should be in the fake Trash");
+        assert!(!env.exists(gone), "{gone} should be deleted");
     }
     for kept in [
         "code/proj/node_modules/pkg/index.js",
@@ -655,22 +730,20 @@ fn confirmed_run_trashes_exactly_the_selected_items() {
         assert!(env.exists(kept), "{kept} must be untouched");
     }
 
-    let Stage::Done {
-        report,
-        available_delta,
-    } = &session.stage
-    else {
-        panic!("not done")
-    };
-    assert!(!report.dry_run);
-    assert_eq!(tally(report, |o| *o == ItemOutcome::Trashed).0, 3);
-    // The fake platform reports 1000 more available bytes per trashed item.
-    assert_eq!(*available_delta, Some(3000));
-    // History holds the dry run and the real run of the same plan.
+    assert_eq!(session.stage, Stage::Rescanning);
+    let run = session.last_cleanup().unwrap();
+    assert!(!run.report.dry_run);
+    assert_eq!(run.summary.deleted.items, 3);
+    assert_eq!(outcomes(&session), vec![ItemOutcome::Deleted; 3]);
+    // The fake platform reports 1000 more available bytes per removed item.
+    assert_eq!(run.available_change, Some(3000));
+    assert_eq!((&run.history_error, &run.saved_scan_error), (&None, &None));
+    // History holds the dry run and the real run of the same plan, both as deletions.
     let history = env.history();
     assert_eq!(history.iter().filter(|entry| entry.dry_run).count(), 3);
     assert_eq!(history.iter().filter(|entry| !entry.dry_run).count(), 3);
-    assert!(history.iter().all(|entry| entry.plan_id == report.plan_id));
+    assert!(history.iter().all(|e| e.plan_id == run.report.plan_id));
+    assert!(history.iter().all(|e| e.disposal == Disposal::Delete));
 }
 
 #[test]
@@ -688,81 +761,505 @@ fn item_replaced_between_review_and_confirm_is_skipped() {
 
     assert!(a.join("new-and-precious").exists());
     assert_eq!(
-        *env.platform.trashed.borrow(),
+        *env.platform.deleted.borrow(),
         [env.home().join("Library/Caches/com.example.b")]
     );
-    let report = session.report().unwrap();
-    assert_eq!(tally(report, |o| matches!(o, ItemOutcome::Skipped(_))).0, 1);
+    assert_eq!(session.last_cleanup().unwrap().summary.skipped, 1);
+}
+
+// --- the run: review, confirm dialog, removing, rescanning, finding junk, list ---
+
+#[test]
+fn flow_goes_from_the_list_through_the_dialog_and_the_three_steps_back_to_the_list() {
+    let env = Env::new();
+    let mut session = env.session();
+    let home = env.home();
+    // The filter the user set up, and a selection that is not the default one.
+    let (cache_a, cache_b) = (
+        "Library/Caches/com.example.a",
+        "Library/Caches/com.example.b",
+    );
+    let (logs, derived) = ("Library/Logs/x", "Library/Developer/Xcode/DerivedData");
+    session.set_min_size(1000);
+    session.toggle_rule(&rule_of(&session, cache_a));
+    session.toggle_rule(&rule_of(&session, derived));
+    session.set_include_not_regenerable(true);
+    session.toggle(index_of(&session, cache_b));
+    session.toggle(index_of(&session, logs));
+    assert_eq!(checked_paths(&session), [cache_a, logs]);
+    let filter = session.filter().clone();
+    let before = env.listing();
+
+    // List -> Review: the dry run.
+    assert_eq!(session.stage, Stage::List);
+    session.review(&env.platform).unwrap();
+    assert!(matches!(session.stage, Stage::Review { .. }));
+    assert_eq!(progress::Step::of(&session.stage), None);
+
+    // Review -> Confirm: the dialog is open and nothing has run.
+    session.open_confirm().unwrap();
+    assert!(session.is_confirming());
+    assert!(!session.is_busy() && !session.is_stale());
+    assert_eq!(session.would_remove().items, 2);
+    assert_eq!((env.platform.calls(), env.listing()), (0, before.clone()));
+
+    // Confirm -> Removing: the job exists, nothing has run yet.
+    let job = session.confirm(DELETE).unwrap();
+    assert_eq!(
+        session.stage,
+        Stage::Removing {
+            disposal: Disposal::Delete,
+            count: 2
+        }
+    );
+    assert_eq!(
+        progress::Step::of(&session.stage),
+        Some(progress::Step::Removing)
+    );
+    assert!(session.is_busy() && session.is_removing() && session.is_stale());
+    assert_eq!((env.platform.calls(), env.listing()), (0, before));
+    assert!(env.is_saved(), "the saved scan goes when the run starts");
+
+    // The job runs (in the app: on the thread pool) and reports its progress.
+    let mut seen = Vec::new();
+    let outcome = job.run(&env.platform, &mut |p| seen.push(p));
+    assert_eq!(seen.len(), 3, "once per item and once at the end");
+    let mut currents: Vec<PathBuf> = seen.iter().filter_map(|p| p.current.clone()).collect();
+    currents.sort();
+    assert_eq!(currents, [home.join(cache_a), home.join(logs)]);
+    assert_eq!((seen[0].done, seen[1].done), (0, 1));
+    assert!(
+        seen[..2]
+            .iter()
+            .all(|p| p.current.is_some() && p.total == 2)
+    );
+    assert_eq!(
+        (seen[2].done, seen[2].total, &seen[2].current),
+        (2, 2, &None)
+    );
+    let fractions: Vec<f32> = seen
+        .iter()
+        .map(|p| progress::removal_fraction(Some(p)))
+        .collect();
+    assert_eq!((fractions[0], fractions[2]), (0.0, 1.0));
+    assert!(fractions[0] < fractions[1] && fractions[1] < fractions[2]);
+    assert_eq!(progress::removal_text(Some(&seen[1])), "Removing 2 of 2");
+    assert!(!env.exists(cache_a) && !env.exists(logs));
+    assert!(env.exists(cache_b) && env.exists(derived));
+    assert!(!env.is_saved());
+    assert!(session.is_removing(), "until the result is handed back");
+
+    // Removing -> Rescanning -> Finding junk.
+    assert!(session.finish_removal(outcome));
+    assert_eq!(session.stage, Stage::Rescanning);
+    assert_eq!(
+        progress::Step::of(&session.stage),
+        Some(progress::Step::Rescanning)
+    );
+    assert!(session.is_busy() && session.is_rescanning() && !session.is_removing());
+    assert_eq!(outcomes(&session), vec![ItemOutcome::Deleted; 2]);
+    session.finding_junk();
+    assert_eq!(session.stage, Stage::FindingJunk);
+    assert_eq!(
+        progress::Step::of(&session.stage),
+        Some(progress::Step::FindingJunk)
+    );
+    assert!(session.is_busy() && session.is_rescanning());
+
+    // Finding junk -> List: the session of the new scan takes the place of the old one.
+    let removed_bytes = session.last_cleanup().unwrap().freed_bytes();
+    let mut fresh = rescan(&env, session);
+    assert_eq!(fresh.stage, Stage::List);
+    assert!(!fresh.is_busy() && !fresh.is_stale());
+    // The removed items are not candidates of the new scan.
+    assert!(!has(&fresh, cache_a) && !has(&fresh, logs));
+    assert!(has(&fresh, cache_b) && has(&fresh, derived));
+    // The selection is the core's default on the new candidates, not the one from before.
+    assert_eq!(
+        checked(&fresh),
+        app::select(&fresh.candidates, &Filter::default_for_clean()).selected
+    );
+    assert_eq!(checked_paths(&fresh), [cache_b]);
+    // The filter is the one from before the cleanup; the chip of the rule whose only
+    // candidate is gone is released.
+    assert_eq!(fresh.filter().min_size, filter.min_size);
+    assert!(fresh.filter().include_not_regenerable);
+    assert_eq!(fresh.filter().rules, [rule_of(&fresh, derived)]);
+    assert_eq!(filter.rules.len(), 2);
+    // The result notice sits above the list.
+    let notice = result_notice(fresh.last_cleanup().unwrap());
+    assert_eq!(
+        notice.headline,
+        format!(
+            "Deleted 2 items, {} freed",
+            crate::format::human(removed_bytes)
+        )
+    );
+    assert!(removed_bytes > 0);
+    assert_eq!(notice.problems, None);
+    // And the next cleanup can start from here.
+    assert!(fresh.review(&env.platform).is_ok());
 }
 
 #[test]
-fn session_is_stale_after_a_real_run_and_refuses_cleanup_until_rescan() {
+fn cancel_or_escape_in_the_dialog_returns_to_the_review_with_nothing_changed() {
+    let env = Env::new();
+    let mut session = env.session();
+    let before = env.listing();
+    session.review(&env.platform).unwrap();
+    let review = session.stage.clone();
+    let history = env.history().len();
+
+    session.open_confirm().unwrap();
+    assert!(session.is_confirming());
+    // The review's own Cancel is behind the dialog and does nothing meanwhile.
+    session.cancel_review();
+    assert!(session.is_confirming());
+    // Neither does a second click on the remove button, a review or a checkbox.
+    assert!(session.open_confirm().is_err());
+    assert!(session.review(&env.platform).is_err());
+    session.toggle(index_of(&session, "Library/Logs/x"));
+    assert!(session.is_confirming());
+
+    // Cancel and Escape are the same call.
+    session.close_confirm();
+    assert_eq!(session.stage, review);
+    assert!(!session.is_stale() && !session.is_busy());
+    assert_eq!(session.last_cleanup(), None);
+    assert_eq!(env.platform.calls(), 0);
+    assert_eq!(env.listing(), before);
+    assert!(env.is_saved());
+    assert_eq!(env.history().len(), history, "nothing more is recorded");
+    assert!(env.history().iter().all(|entry| entry.dry_run));
+    assert_eq!(checked_paths(&session).len(), 2);
+
+    // Closing twice is harmless, and the dialog can be opened again.
+    session.close_confirm();
+    assert_eq!(session.stage, review);
+    session.open_confirm().unwrap();
+    assert!(session.is_confirming());
+}
+
+#[test]
+fn a_real_run_starts_only_from_the_open_dialog_and_never_as_a_dry_run() {
+    let env = Env::new();
+    let mut session = env.session();
+    let before = env.listing();
+
+    // From the review, without the dialog: refused.
+    session.review(&env.platform).unwrap();
+    let review = session.stage.clone();
+    for mode in [DELETE, TRASH] {
+        let refused = session.confirm(mode).unwrap_err();
+        assert_eq!(
+            refused,
+            "Confirm the cleanup in the dialog before running it."
+        );
+    }
+    assert_eq!(session.stage, review);
+
+    // From the dialog, a dry-run mode is refused and the dialog stays open.
+    session.open_confirm().unwrap();
+    for mode in [
+        RunMode::DryRun(Disposal::Delete),
+        RunMode::DryRun(Disposal::Trash),
+    ] {
+        assert!(session.confirm(mode).is_err());
+    }
+    assert!(session.is_confirming());
+    assert_eq!((env.platform.calls(), env.listing()), (0, before));
+
+    // The dialog hands out one job; a second click gets none.
+    let job = session.confirm(DELETE).unwrap();
+    assert_eq!(
+        session.confirm(DELETE).unwrap_err(),
+        "A cleanup is already running."
+    );
+    assert_eq!(
+        session.confirm(TRASH).unwrap_err(),
+        "A cleanup is already running."
+    );
+    drop(job);
+    assert_eq!(env.platform.calls(), 0);
+}
+
+#[test]
+fn dialog_does_not_open_when_the_dry_run_found_nothing_removable() {
+    let env = Env::new();
+    let mut session = env.session();
+    // Both selected folders are replaced after the scan: the dry run skips them.
+    for rel in [
+        "Library/Caches/com.example.a",
+        "Library/Caches/com.example.b",
+    ] {
+        let path = env.home().join(rel);
+        fs::remove_dir_all(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+    }
+    session.review(&env.platform).unwrap();
+    assert_eq!(session.would_remove().items, 0);
+    let review = session.stage.clone();
+
+    assert!(session.open_confirm().is_err());
+    assert_eq!(session.stage, review);
+    assert_eq!(env.platform.calls(), 0);
+}
+
+#[test]
+fn move_to_trash_instead_trashes_through_the_platform_and_frees_nothing() {
     let env = Env::new();
     let mut session = env.session();
     session.review(&env.platform).unwrap();
-    confirm(&mut session, &env.platform).unwrap();
-    assert!(session.is_stale());
-    let after_first = env.listing();
-    let trashed_first = env.platform.trashed.borrow().len();
-    let done = session.stage.clone();
+    session.open_confirm().unwrap();
 
-    // Nothing in the stale session can start another cleanup.
-    assert!(session.review(&env.platform).is_err());
-    assert!(confirm(&mut session, &env.platform).is_err());
-    session.cancel_review();
-    let logs = index_of(&session, "Library/Logs/x");
-    session.toggle(logs);
-    assert!(!session.is_checked(logs));
-    assert_eq!(session.stage, done);
-    assert_eq!(env.listing(), after_first);
-    assert_eq!(env.platform.trashed.borrow().len(), trashed_first);
+    let job = session.confirm(TRASH).unwrap();
+    assert_eq!(
+        session.stage,
+        Stage::Removing {
+            disposal: Disposal::Trash,
+            count: 2
+        }
+    );
+    assert!(session.finish_removal(job.run(&env.platform, &mut |_| {})));
 
-    // A rescan is a new session: fresh, and cleanup works again.
-    let mut rescanned = env.session();
-    assert!(!rescanned.is_stale());
-    assert!(!rescanned.is_cleaning());
-    assert_eq!(rescanned.stage, Stage::List);
-    let logs = index_of(&rescanned, "Library/Logs/x");
-    rescanned.toggle(logs);
-    assert!(rescanned.review(&env.platform).is_ok());
+    let home = env.home();
+    let mut trashed = env.platform.trashed.borrow().clone();
+    trashed.sort();
+    assert_eq!(
+        trashed,
+        [
+            home.join("Library/Caches/com.example.a"),
+            home.join("Library/Caches/com.example.b"),
+        ]
+    );
+    assert!(env.platform.deleted.borrow().is_empty());
+    assert!(!env.exists("Library/Caches/com.example.a"));
+    // In the fake Trash, not gone.
+    assert_eq!(fs::read_dir(&env.platform.trash).unwrap().count(), 2);
+    assert_eq!(outcomes(&session), vec![ItemOutcome::Trashed; 2]);
+    let run = session.last_cleanup().unwrap();
+    assert_eq!(run.report.disposal, Disposal::Trash);
+    assert_eq!(run.freed_bytes(), 0);
+    let notice = result_notice(run);
+    assert_eq!(
+        notice.headline,
+        "Moved 2 items to the Trash; space is freed when the Trash is emptied"
+    );
+    assert_eq!(notice.problems, None);
+    // The real run is recorded as a Trash run; the review before it as a deletion dry run.
+    for entry in env.history() {
+        let expected = match entry.dry_run {
+            true => Disposal::Delete,
+            false => Disposal::Trash,
+        };
+        assert_eq!(entry.disposal, expected);
+    }
+    assert!(!env.is_saved());
 }
 
 #[test]
-fn cleanup_goes_from_review_through_cleaning_to_the_result() {
+fn result_notice_counts_skipped_and_failed_and_opens_the_details() {
     let env = Env::new();
-    let mut session = env.detected();
-    let before = env.listing();
-    let rules_file = fs::read(env.rules_path()).ok();
+    let mut session = env.session();
+    let home = env.home();
+    let (a, b, logs) = (
+        home.join("Library/Caches/com.example.a"),
+        home.join("Library/Caches/com.example.b"),
+        home.join("Library/Logs/x"),
+    );
+    session.toggle(index_of(&session, "Library/Logs/x"));
+    session.review(&env.platform).unwrap();
+    // After the review: one item is replaced (skipped), one cannot be removed (failed).
+    fs::remove_dir_all(&a).unwrap();
+    fs::create_dir(&a).unwrap();
+    env.platform.failing.borrow_mut().push(b.clone());
+    confirm(&mut session, &env.platform).unwrap();
+
+    assert_eq!(*env.platform.deleted.borrow(), std::slice::from_ref(&logs));
+    assert!(a.exists() && b.exists() && !logs.exists());
+    let run = session.last_cleanup().unwrap().clone();
+    let notice = result_notice(&run);
+    assert_eq!(
+        notice.headline,
+        format!(
+            "Deleted 1 item, {} freed",
+            crate::format::human(run.freed_bytes())
+        )
+    );
+    assert_eq!(notice.problems.as_deref(), Some("1 skipped, 1 failed"));
+    assert_eq!(
+        notice.lines,
+        [
+            "Observed change in available space: +1.0 KB (an observation: other processes and snapshots affect it too)."
+        ]
+    );
+
+    // Details is reached from the notice above the list, and only from there.
+    session.open_details();
+    assert_eq!(
+        session.stage,
+        Stage::Rescanning,
+        "not while the run is on screen"
+    );
+    let mut fresh = rescan(&env, session);
+    assert_eq!(fresh.report(), None);
+    fresh.open_details();
+    assert_eq!(fresh.stage, Stage::Details);
+    assert_eq!(fresh.report(), Some(&run.report));
+    // The rows still know each item's side effect, though the deleted one is no candidate.
+    assert!(!has(&fresh, "Library/Logs/x"));
+    assert_eq!(
+        fresh.side_effect_of(&logs),
+        Some("side effect of Library/Logs/x")
+    );
+    assert!(!fresh.is_not_regenerable(&logs));
+    // Nothing can be reviewed or checked from the details; Back returns to the list.
+    assert!(fresh.review(&env.platform).is_err());
+    fresh.close_details();
+    assert_eq!(fresh.stage, Stage::List);
+    assert_eq!(fresh.last_cleanup(), Some(&run));
+
+    // Dismissed: the notice is gone and so is the way to the details.
+    fresh.dismiss_notice();
+    assert_eq!(fresh.last_cleanup(), None);
+    fresh.open_details();
+    assert_eq!(fresh.stage, Stage::List);
+    assert!(fresh.review(&env.platform).is_ok());
+}
+
+#[test]
+fn result_notice_reports_a_history_error_and_only_real_problems() {
+    let env = Env::new();
+    let mut session = env.session();
+    // The history database cannot be opened: its path is a directory.
+    fs::create_dir(env.paths().history_db).unwrap();
 
     session.review(&env.platform).unwrap();
-    assert!(matches!(session.stage, Stage::Review { .. }));
-    assert!(!session.is_cleaning());
-    let reviewed = session.report().unwrap().clone();
-    let would = tally(&reviewed, |o| *o == ItemOutcome::WouldTrash).0;
-    assert!(would > 0);
+    assert!(session.history_error.is_some(), "the dry run says so too");
+    confirm(&mut session, &env.platform).unwrap();
 
-    // The confirm hands out the job and nothing has run yet.
-    let job = session.begin_cleanup().unwrap();
-    assert!(session.is_cleaning());
-    assert!(session.is_stale(), "stale from the moment the job exists");
-    let Stage::Cleaning { report, count, .. } = &session.stage else {
-        panic!("not cleaning")
-    };
-    assert_eq!((report, *count), (&reviewed, would));
-    assert_eq!(env.listing(), before);
-    assert!(env.platform.trashed.borrow().is_empty());
+    // The run itself stands.
+    assert_eq!(env.platform.deleted.borrow().len(), 2);
+    let run = session.last_cleanup().unwrap();
+    let error = run
+        .history_error
+        .clone()
+        .expect("the history is unwritable");
+    let notice = result_notice(run);
+    assert!(notice.headline.starts_with("Deleted 2 items, "));
+    assert_eq!(notice.problems, None);
+    assert_eq!(notice.lines.len(), 2);
+    assert!(notice.lines[0].starts_with("Observed change in available space: +2.0 KB"));
+    assert_eq!(
+        notice.lines[1],
+        format!("The run could not be written to the history: {error}")
+    );
+}
 
-    // While it runs: no second confirm, no review, no cancel, no selection change.
-    let second = session.begin_cleanup();
-    assert_eq!(second.unwrap_err(), "A cleanup is already running.");
-    assert!(session.review(&env.platform).is_err());
-    session.cancel_review();
-    session.toggle(0);
+#[test]
+fn not_regenerable_items_keep_their_mark_in_the_details() {
+    let env = Env::new();
+    let mut session = env.session();
     session.set_include_not_regenerable(true);
-    assert!(session.is_cleaning());
-    assert!(!session.filter().include_not_regenerable);
+    session.toggle(index_of(&session, "Library/Keep"));
+    session.review(&env.platform).unwrap();
+    assert_eq!(session.warnings().not_regenerable, 1);
+    confirm(&mut session, &env.platform).unwrap();
 
-    // While it runs: no rule edit of any kind, and the file is not touched.
+    let mut fresh = rescan(&env, session);
+    let keep = env.home().join("Library/Keep");
+    assert!(!keep.exists());
+    fresh.open_details();
+    assert!(fresh.is_not_regenerable(&keep));
+    assert!(!fresh.is_not_regenerable(&env.home().join("Library/Caches/com.example.a")));
+}
+
+#[test]
+fn stopped_rescan_lands_in_the_stale_list_and_refuses_cleaning_until_a_scan_completes() {
+    for stop_while_finding_junk in [false, true] {
+        let env = Env::new();
+        let mut session = env.session();
+        session.set_min_size(1000);
+        session.set_include_not_regenerable(true);
+        session.review(&env.platform).unwrap();
+        confirm(&mut session, &env.platform).unwrap();
+        if stop_while_finding_junk {
+            session.finding_junk();
+        }
+        let after_run = env.listing();
+        let removed = env.platform.calls();
+
+        // "Stop rescan", or a rescan that gave no scan.
+        session.rescan_stopped();
+        assert_eq!(session.stage, Stage::List);
+        assert!(session.is_stale());
+        assert!(!session.is_busy() && !session.is_removing() && !session.is_rescanning());
+        // The result notice is there; the removal itself stands.
+        let run = session.last_cleanup().unwrap().clone();
+        assert!(
+            result_notice(&run)
+                .headline
+                .starts_with("Deleted 2 items, ")
+        );
+
+        // Nothing in the stale session can start another cleanup or change the selection.
+        let stale = "This scan is out of date after the last cleanup. Rescan first.";
+        assert_eq!(session.review(&env.platform).unwrap_err(), stale);
+        assert_eq!(session.open_confirm().unwrap_err(), stale);
+        assert_eq!(session.confirm(DELETE).unwrap_err(), stale);
+        assert_eq!(session.confirm(TRASH).unwrap_err(), stale);
+        let logs = index_of(&session, "Library/Logs/x");
+        session.toggle(logs);
+        assert!(!session.is_checked(logs));
+        session.set_include_not_regenerable(false);
+        assert!(session.filter().include_not_regenerable);
+        assert_eq!(session.stage, Stage::List);
+        assert_eq!(env.listing(), after_run);
+        assert_eq!(env.platform.calls(), removed);
+        // The details of the run can still be read.
+        session.open_details();
+        assert_eq!(session.stage, Stage::Details);
+        session.close_details();
+
+        // A scan that completes: fresh, the filter and the notice are kept, cleaning works.
+        let mut rescanned = rescan(&env, session);
+        assert!(!rescanned.is_stale() && !rescanned.is_busy());
+        assert_eq!(rescanned.stage, Stage::List);
+        assert_eq!(rescanned.filter().min_size, 1000);
+        assert!(rescanned.filter().include_not_regenerable);
+        assert_eq!(rescanned.last_cleanup(), Some(&run));
+        let logs = index_of(&rescanned, "Library/Logs/x");
+        rescanned.toggle(logs);
+        assert!(rescanned.review(&env.platform).is_ok());
+    }
+}
+
+/// Everything a run refuses while it is on screen. `session` is in one of its three steps.
+fn assert_run_guards(session: &mut Session, env: &Env) {
+    let stage = session.stage.clone();
+    let listing = env.listing();
+    let calls = env.platform.calls();
+    let rules_file = fs::read(env.rules_path()).ok();
+    let filter = session.filter().clone();
+    let checked_before = checked(session);
+    assert!(session.is_busy());
+
+    // No second cleanup, by either button, and no review or dialog.
+    let running = "A cleanup is already running.";
+    assert_eq!(session.confirm(DELETE).unwrap_err(), running);
+    assert_eq!(session.confirm(TRASH).unwrap_err(), running);
+    assert_eq!(session.review(&env.platform).unwrap_err(), running);
+    assert_eq!(session.open_confirm().unwrap_err(), running);
+    session.cancel_review();
+    session.close_confirm();
+    // No toggle of a checkbox or of the include switch.
+    for index in 0..session.candidates.len() {
+        session.toggle(index);
+    }
+    session.set_include_not_regenerable(!filter.include_not_regenerable);
+    assert_eq!(checked(session), checked_before);
+    assert_eq!(*session.filter(), filter);
+    // No rule edit of any kind, and the file is not touched.
     let ignore = RuleEdit::Ignore {
         path: "~/Library/Caches/com.example.a".into(),
     };
@@ -771,45 +1268,127 @@ fn cleanup_goes_from_review_through_cleaning_to_the_result() {
     assert_eq!(session.reload_rules(), Err(EditError::CleanupRunning));
     assert_eq!(fs::read(env.rules_path()).ok(), rules_file);
     assert!(session.rules.ignores().is_empty());
-    assert!(session.is_cleaning());
-    assert!(env.platform.trashed.borrow().is_empty());
+    // No result screen and no dismissing while the run is on screen.
+    session.open_details();
+    session.close_details();
+    session.dismiss_notice();
 
-    // The job runs (in the app: on the thread pool) and its result ends the stage.
-    let outcome = job.run(&env.platform);
-    assert_eq!(env.platform.trashed.borrow().len(), would);
-    assert!(session.is_cleaning(), "until the result is handed back");
-    session.finish_cleanup(outcome);
-    let Stage::Done { report, .. } = &session.stage else {
-        panic!("not done")
-    };
-    assert!(!report.dry_run);
-    assert_eq!(report.plan_id, reviewed.plan_id);
-    assert_eq!(tally(report, |o| *o == ItemOutcome::Trashed).0, would);
-    assert!(!session.is_cleaning());
-    assert!(session.is_stale());
-    assert_eq!(session.history_error, None);
-
-    // The run is over and cannot be started again from this session.
-    let trashed = env.platform.trashed.borrow().len();
-    assert!(session.begin_cleanup().is_err());
-    assert_eq!(env.platform.trashed.borrow().len(), trashed);
-    // Rule edits work again; the stale candidates are left as they are.
-    assert_eq!(session.edit_rules(&ignore), Ok(()));
-    assert_eq!(session.rules.ignores(), ["~/Library/Caches/com.example.a"]);
+    assert_eq!(session.stage, stage);
+    assert_eq!(env.listing(), listing);
+    assert_eq!(env.platform.calls(), calls);
 }
 
 #[test]
-fn a_cleanup_result_is_ignored_outside_the_cleaning_stage() {
+fn guards_hold_while_removing_and_while_rescanning() {
+    let env = Env::new();
+    let mut session = env.detected();
+    session.review(&env.platform).unwrap();
+    session.open_confirm().unwrap();
+    let job = session.confirm(DELETE).unwrap();
+
+    // Removing: everything is refused, the window cannot be closed (`is_removing`), and
+    // there is no rescan to stop or to move on.
+    assert_run_guards(&mut session, &env);
+    assert!(session.is_removing(), "the window stays open");
+    session.rescan_stopped();
+    session.finding_junk();
+    assert!(session.is_removing());
+    assert_eq!(env.platform.calls(), 0);
+
+    // Rescanning: the same refusals; the window may be closed and the rescan may be stopped.
+    assert!(session.finish_removal(job.run(&env.platform, &mut |_| {})));
+    assert_eq!(session.stage, Stage::Rescanning);
+    assert_run_guards(&mut session, &env);
+    assert!(!session.is_removing(), "the window may be closed");
+    assert!(session.is_rescanning(), "the rescan may be stopped");
+    assert!(session.last_cleanup().is_some(), "the run's result is kept");
+
+    // Finding junk: as while rescanning.
+    session.finding_junk();
+    assert_eq!(session.stage, Stage::FindingJunk);
+    assert_run_guards(&mut session, &env);
+    assert!(!session.is_removing() && session.is_rescanning());
+
+    // Back in the list of a new scan, all of it works again.
+    let home = env.home();
+    let mut fresh = Session::new(home.clone(), home, env.paths(), env.scan()).after(session);
+    assert!(!fresh.is_busy());
+    let ignore = RuleEdit::Ignore {
+        path: "~/Library/Logs".into(),
+    };
+    assert_eq!(fresh.edit_rules(&ignore), Ok(()));
+    assert_eq!(fresh.rules.ignores(), ["~/Library/Logs"]);
+}
+
+#[test]
+fn a_removal_result_is_ignored_outside_the_removing_stage() {
     let env = Env::new();
     let mut first = env.session();
     first.review(&env.platform).unwrap();
-    let outcome = first.begin_cleanup().unwrap().run(&env.platform);
+    first.open_confirm().unwrap();
+    let outcome = first
+        .confirm(DELETE)
+        .unwrap()
+        .run(&env.platform, &mut |_| {});
 
     // Another session (a later scan) never takes a result it did not ask for.
     let mut other = env.session();
-    other.finish_cleanup(outcome);
+    assert!(!other.finish_removal(outcome));
     assert_eq!(other.stage, Stage::List);
     assert!(!other.is_stale());
+    assert_eq!(other.last_cleanup(), None);
+}
+
+#[test]
+fn an_ordinary_rescan_keeps_the_size_step_only() {
+    let env = Env::new();
+    let mut session = env.session();
+    session.set_min_size(1000);
+    session.toggle_rule(&rule_of(&session, "Library/Logs/x"));
+    session.set_include_not_regenerable(true);
+    session.toggle(index_of(&session, "Library/Logs/x"));
+
+    // No cleanup happened: the rule chips and the switch belong to the scan they were set on.
+    let fresh = rescan(&env, session);
+    assert_eq!(
+        *fresh.filter(),
+        Filter {
+            min_size: 1000,
+            ..Filter::listing()
+        }
+    );
+    assert_eq!(fresh.last_cleanup(), None);
+    assert_eq!(
+        checked(&fresh),
+        app::select(&fresh.candidates, &Filter::default_for_clean()).selected
+    );
+}
+
+#[test]
+fn a_session_of_another_root_takes_no_filter_and_no_notice_from_a_cleaned_one() {
+    let env = Env::new();
+    let mut session = env.session();
+    session.set_min_size(1000);
+    session.set_include_not_regenerable(true);
+    session.review(&env.platform).unwrap();
+    confirm(&mut session, &env.platform).unwrap();
+    session.rescan_stopped();
+
+    // Another folder is opened: its session is not the rescan of the cleaned one.
+    let other_root = env.home().join("Library");
+    let scan = app::scan(
+        &env.paths(),
+        &other_root,
+        ScanSource::Fresh,
+        &ScanOptions::default(),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    let other = Session::new(env.home(), other_root, env.paths(), scan).after(session);
+    assert_eq!(other.filter().min_size, 1000);
+    assert!(!other.filter().include_not_regenerable);
+    assert_eq!(other.last_cleanup(), None);
 }
 
 #[test]
@@ -886,18 +1465,26 @@ fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_removes_it() {
     assert!(env.is_saved());
     session.cancel_review();
     session.review(&env.platform).unwrap();
+    session.open_confirm().unwrap();
+    session.close_confirm();
     assert!(env.is_saved());
 
-    // Handing out the job forgets the saved scan, before anything has moved: a run that is
-    // cut short leaves no saved scan of the disk as it was.
-    let job = session.begin_cleanup().unwrap();
-    assert!(env.platform.trashed.borrow().is_empty());
+    // The core's run forgets the saved scan before it removes anything, so a run that is cut
+    // short leaves no saved scan of the disk as it was. The session does not do it itself.
+    session.open_confirm().unwrap();
+    let job = session.confirm(DELETE).unwrap();
+    assert_eq!(env.platform.calls(), 0);
+    let mut saved_at_first_item = None;
+    let outcome = job.run(&env.platform, &mut |p| {
+        if p.done == 0 && p.current.is_some() {
+            saved_at_first_item = Some((env.is_saved(), env.platform.calls()));
+        }
+    });
+    assert_eq!(saved_at_first_item, Some((false, 0)));
+    session.finish_removal(outcome);
+    assert_eq!(env.platform.calls(), 2);
     assert!(!env.is_saved());
-    assert_eq!(session.cache_error, None);
-    session.finish_cleanup(job.run(&env.platform));
-    assert!(!env.platform.trashed.borrow().is_empty());
-    assert!(!env.is_saved());
-    assert_eq!(session.cache_error, None);
+    assert_eq!(session.last_cleanup().unwrap().saved_scan_error, None);
     assert!(env.reopened().is_none());
 }
 
@@ -925,13 +1512,13 @@ fn cleaning_from_a_saved_scan_skips_what_changed_since() {
     assert!(replaced.join("precious").exists());
     assert!(
         !env.platform
-            .trashed
+            .deleted
             .borrow()
             .iter()
             .any(|path| path.starts_with(&replaced))
     );
     // The replaced folder was a candidate; revalidation saw another inode and skipped it.
-    let report = session.report().unwrap();
+    let report = &session.last_cleanup().unwrap().report;
     let outcome = report
         .results
         .iter()
@@ -941,7 +1528,7 @@ fn cleaning_from_a_saved_scan_skips_what_changed_since() {
         "{outcome:?}"
     );
     // The rest of the saved selection was still cleaned.
-    assert!(!env.platform.trashed.borrow().is_empty());
+    assert!(!env.platform.deleted.borrow().is_empty());
 }
 
 // --- the user's rules file ---
@@ -989,12 +1576,15 @@ fn assert_blocked(session: &mut Session, env: &Env) {
     assert_eq!(session.stage, Stage::List);
     for refused in [
         session.review(&env.platform),
+        session.open_confirm(),
         confirm(session, &env.platform),
+        session.confirm(DELETE).map(drop),
+        session.confirm(TRASH).map(drop),
     ] {
         assert!(refused.unwrap_err().contains(&error));
     }
     assert_eq!(session.stage, Stage::List);
-    assert!(env.platform.trashed.borrow().is_empty());
+    assert_eq!(env.platform.calls(), 0);
     assert!(env.history().is_empty());
 }
 
@@ -1038,6 +1628,8 @@ fn file_broken_during_a_review_stops_the_confirm() {
     let env = Env::new();
     let mut session = env.detected();
     session.review(&env.platform).unwrap();
+    // Even with the dialog already open.
+    session.open_confirm().unwrap();
     let before = env.listing();
 
     fs::write(env.rules_path(), "not toml at all [").unwrap();
@@ -1047,8 +1639,9 @@ fn file_broken_during_a_review_stops_the_confirm() {
     assert!(session.candidates.is_empty());
     assert_eq!(session.stage, Stage::List);
     assert!(confirm(&mut session, &env.platform).is_err());
+    assert!(session.confirm(DELETE).is_err());
     assert!(session.review(&env.platform).is_err());
-    assert!(env.platform.trashed.borrow().is_empty());
+    assert_eq!(env.platform.calls(), 0);
     assert_eq!(env.listing(), before);
 
     // Fixed by hand and reloaded: detection works again, with nothing checked.
@@ -1128,7 +1721,7 @@ fn edit_during_a_review_drops_the_review() {
 
     assert_eq!(session.stage, Stage::List);
     assert!(confirm(&mut session, &env.platform).is_err());
-    assert!(env.platform.trashed.borrow().is_empty());
+    assert_eq!(env.platform.calls(), 0);
 }
 
 #[test]

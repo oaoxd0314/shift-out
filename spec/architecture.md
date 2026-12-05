@@ -55,9 +55,9 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 - `Rules::user_is_empty` 回答使用者規則檔是不是什麼都沒改（沒有 override、沒有 ignore、沒有自訂規則）。
 - `Rules::load` 是 client 取得規則集的唯一途徑：檔案不存在等於空檔；讀不了、解析失敗或套用失敗（例如 override 內建的 Protected 規則）時進入 blocked 狀態，沒有規則集，`detect` 回傳空清單。警告另外回報，不擋。`Rules::apply` 的順序是修改、確認修改後的檔案載入得回來、存檔；任何一步失敗都不寫檔，blocked 狀態下一律拒絕，所以壞掉的檔案不會被蓋掉。
 - `ignore_form` 是 ignore 路徑唯一的正規化：相對路徑以目前目錄展開，去掉 `.` 與結尾的斜線，含 `..` 的路徑拒絕，home 底下的路徑寫成 `~/...`，其他寫成絕對路徑，home 本身維持絕對路徑。
-- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。清除時刪除該根目錄的存檔：`app::run_cleanup` 在真正執行的一開始呼叫 `forget_saved_scan`，然後才開始移除項目，所以清除中途被中斷也不會留下過期的存檔（CLI 走這條）。自己呼叫 `cleaner::execute` 的 client 有兩個入口：清除開始前呼叫 `forget_saved_scan`（Desktop 在按下確認、交出清除工作時呼叫），或拿著報告呼叫 `forget_saved_scan_after`（報告不是 dry run 才刪）。
+- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。清除時刪除該根目錄的存檔：`app::run_cleanup` 在真正執行的一開始呼叫 `forget_saved_scan`，然後才開始移除項目，所以清除中途被中斷也不會留下過期的存檔。CLI 與 Desktop 都走 `run_cleanup`，不自己呼叫 `forget_saved_scan` 或 `forget_saved_scan_after`。
 - `prune_saved_scans(paths)` 整理存檔目錄：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔，回傳刪掉的檔案數；失敗視為 0，不回報。只碰 `DataPaths::scan_cache_dir`。不能在同一個 process 正在存檔時呼叫：CLI 在會掃描的指令（`scan`、`junk`、`clean`）開始時呼叫一次；Desktop 每次啟動呼叫一次，在背景執行，而且每個讀取或寫入存檔的背景工作都先等它完成。
-- `app::run_cleanup(plan, platform, paths, root, home, mode, on_progress)` 是執行一次清除的入口（完整定義見 [cleanup.md](cleanup.md) 的「執行一次清除」）：真正執行時先刪除存檔，呼叫 `cleaner::execute`，寫入清除紀錄，回傳 `CleanupRun`（報告、`Summary`、觀測到的可用空間變化、紀錄與存檔的錯誤訊息）。`mode` 是 `RunMode::DryRun(Disposal)` 或 `RunMode::Real(Disposal)`；預設的 disposal 是 `Disposal::default()`，也就是 `Delete`。`summarize(report)` 把報告依結果計數：永久刪除的與移到垃圾桶的分開，前者才是釋放的空間（`CleanupRun::freed_bytes`）。CLI 的 dry run 與真正執行都走這個函式。
+- `app::run_cleanup(plan, platform, paths, root, home, mode, on_progress)` 是執行一次清除的入口（完整定義見 [cleanup.md](cleanup.md) 的「執行一次清除」）：真正執行時先刪除存檔，呼叫 `cleaner::execute`，寫入清除紀錄，回傳 `CleanupRun`（報告、`Summary`、觀測到的可用空間變化、紀錄與存檔的錯誤訊息）。`mode` 是 `RunMode::DryRun(Disposal)` 或 `RunMode::Real(Disposal)`；預設的 disposal 是 `Disposal::default()`，也就是 `Delete`。`summarize(report)` 把報告依結果計數：永久刪除的與移到垃圾桶的分開，前者才是釋放的空間（`CleanupRun::freed_bytes`）。CLI 與 Desktop 的 dry run 與真正執行都走這個函式。
 - `detector::detect`、`cleaner::plan`、`cleaner::execute`、`storage::History` 不屬於 `app`；`app` 決定的是傳進去的東西（規則集、被選到的候選項目、檔案樹的來源）。Cleanup Engine 的重新驗證與 denylist 不受 `app` 的任何選項影響，也不受 disposal 影響。
 - `app` 的測試在 core 裡，用 tempdir 與假的 `Platform`，不碰真的 Application Support 與垃圾桶。
 
@@ -184,19 +184,23 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 
 | Module | 內容 | 有沒有 gpui 型別 |
 |---|---|---|
-| `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task；資料位置來自 `app::DataPaths::for_home` | 有 |
-| `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件 | 有 |
-| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、清除中、結果、過期狀態。能不能勾選、預設勾選、規則的載入與修改、存檔的取用與刪除都呼叫 `shift_out_core::app` | 沒有 |
+| `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task、確認對話框的圖層與 Escape；資料位置來自 `app::DataPaths::for_home` | 有 |
+| `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件。`ui` 裡有 design token，以及按鈕、modal 對話框（`modal`）、步驟列（`step_indicator`）、進度條（`progress_bar`）這些自己刻的元件 | 有 |
+| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、確認對話框、Removing、Rescanning、Finding junk 三個步驟、過期狀態、結果通知與它的逐項結果。能不能勾選、預設勾選、規則的載入與修改都呼叫 `shift_out_core::app`；dry run 與真正的清除都是 `app::run_cleanup` | 沒有 |
+| `progress` | 載入畫面的計算：目前是哪個步驟與每個步驟的狀態、進度條的比例（確定或未知）、`Removing 3 of 12` 的文字、路徑從中間截短、未知進度的色塊位置 | 沒有 |
 | `quick_select` | 風險 chip、大小篩選、規則篩選的畫面狀態（chip 的數字與狀態、點一下要切換哪些列、哪些列顯示）；選到哪些項目由 `app::select`、顯示哪些列由 `app::matches` 決定 | 沒有 |
 | `explore` | Disk Analyzer 的畫面狀態（`Explorer`）：被算進去的類別（一個 `app::CategorySet`，每次掃描從全部開始）、目前的目錄、該目錄的旭日圖、區塊名稱與清單（`DirView`）、進入目錄、切換類別、`Include all`、目前目錄從畫面上消失時往上移、breadcrumb、清單的列與第一圈區塊的對應。每個項目的大小與哪些項目列出由 `app::FilteredView` 決定 | 沒有 |
 | `sunburst` | 旭日圖的 layout（極座標、角度）、hit testing，以及區塊名稱的位置（`labels`：哪些區塊寫名稱、截短成多長、彼此不重疊） | 沒有 |
-| `format` | 容量、時間、路徑的顯示格式 | 沒有 |
+| `format` | 容量、時間、路徑的顯示格式；處理方式、結果、disposal 的用詞；確認對話框與結果通知的文字 | 沒有 |
 
 - 沒有 gpui 型別的 module 是純 Rust，有單元測試。
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
-- 掃描、存檔、載入存檔與辨識在 GPUI 的 background executor 執行。Scanner 的進度寫進一個共用的 slot，UI 每 150 ms 讀一次並重畫，不逐項觸發 render。
-- Review 的 dry run 在 main thread 執行（每個項目只做幾次檔案狀態檢查）。真正的清除在 background executor 執行：確認按鈕呼叫 `Session::begin_cleanup`，session 進入 Cleaning 階段並交出一個 `CleanupJob`；job 在背景執行清除、寫入清除紀錄、刪除存檔，結果由 `Session::finish_cleanup` 收下。Cleaning 階段拒絕第二次確認、Review、勾選與規則檔的修改，也不能開始掃描或關閉視窗。
-- 真正的清除（`RunMode::Real` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`CleanupJob::run`）。`CleanupJob` 只能由 `Session::begin_cleanup` 建立，執行一次就消耗掉，而 `begin_cleanup` 只能從 Review 畫面的確認按鈕走到。
+- 掃描、存檔、載入存檔與辨識在 GPUI 的 background executor 執行。Scanner 的進度寫進一個共用的 slot，UI 每 150 ms 讀一次並重畫，不逐項觸發 render。移除的進度（`CleanupProgress`）用同一個做法：worker 的 callback 只把值放進 slot 就繼續，UI 每 100 ms 讀一次。
+- Review 的 dry run 在 main thread 執行（每個項目只做幾次檔案狀態檢查），呼叫 `app::run_cleanup` 加 `RunMode::DryRun(Disposal::Delete)`。
+- 一次清除在 `session` 裡是一串階段：`List` → `Review` → `Confirm`（對話框開著）→ `Removing` → `Rescanning` → `FindingJunk` → 新的 session 的 `List`。`Session::open_confirm` 開啟對話框，`close_confirm` 回到 `Review`；`Session::confirm(mode)` 只在 `Confirm` 階段有效，交出一個 `CleanupJob` 並進入 `Removing`；job 在 background executor 呼叫 `app::run_cleanup`，結果由 `Session::finish_removal` 收下並進入 `Rescanning`；接著 `main` 用 `app::scan` 加 `ScanSource::Fresh` 重新掃描，走訪結束、開始辨識時 `Session::finding_junk` 進入 `FindingJunk`；新的掃描做成的 session 以 `Session::after(previous)` 接手，帶走篩選條件與結果通知。重新掃描被停止時 `Session::rescan_stopped` 回到 `List`，session 維持過期。
+- `Removing`、`Rescanning`、`FindingJunk` 三個階段拒絕第二次清除、Review、開啟對話框、勾選與規則檔的修改，`main` 在這三個階段不開始掃描、不開啟另一個根目錄。視窗只有 `Removing` 階段不能關閉。
+- Desktop 沒有自己的清除流程：不呼叫 `cleaner::execute`，不寫清除紀錄，不刪存檔，這些都在 `app::run_cleanup` 裡。`RunMode::Real` 在 Desktop 的程式裡只出現兩次，都在確認對話框的按鈕 handler（`junk_view` 的 `confirm_dialog`）：`Delete permanently` 傳 `RunMode::Real(Disposal::Delete)`，`Move to Trash instead` 傳 `RunMode::Real(Disposal::Trash)`。`Session::confirm` 拒絕 dry run 的 mode，`CleanupJob` 只能由它建立，執行一次就消耗掉。
+- 確認對話框是視窗根元素的最後一個子元素，絕對定位、蓋滿視窗，`occlude()` 擋掉它後面所有元素的 pointer 事件。視窗根元素持有 focus 並處理 Escape；沒有任何按鍵會確認。
 - 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
 - 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不往下走。Layout、區塊名稱與清單只在切換目錄或切換類別開關時重算（切換開關時重建一個 `FilteredView`），滑鼠移動不重算。
 - 旭日圖區塊上的名稱由 `sunburst::labels` 決定，是純計算：用估計的字寬（依字元種類），找出置中在區塊中點、一行高的水平方框在區塊內能放多寬；放得下整個名稱就寫整個名稱，放不下就截短加 `…`，少於三個字就不寫。依區塊大小由大到小放，與已經放好的方框相交的就不寫。畫的時候方框會裁掉超出的文字。
