@@ -5027,7 +5027,7 @@ dependencies = [
 
 [[package]]
 name = "shift-out-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "shift-out-core",
@@ -5036,7 +5036,7 @@ dependencies = [
 
 [[package]]
 name = "shift-out-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "rusqlite",
@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "shift-out-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui",
  "shift-out-core",
