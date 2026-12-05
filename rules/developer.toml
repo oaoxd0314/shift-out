@@ -52,10 +52,10 @@ path = "~/Library/Developer/Xcode/Archives"
 risk = "high"
 regenerability = "not_regenerable"
 reason = "Archived app builds with the dSYMs needed to symbolicate released versions"
-side_effect = "Crash logs of shipped builds can no longer be symbolicated; manage in Xcode Organizer"
+side_effect = "Every archived build and its dSYMs are gone for good: crash logs of shipped versions cannot be symbolicated and those builds cannot be exported or submitted again from Xcode Organizer; rebuilding from source does not reproduce the same dSYMs"
 
 [rules.cleanup]
-strategy = "inspect_only"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -304,10 +304,10 @@ path = "~/Library/Caches/pypoetry/virtualenvs"
 risk = "high"
 regenerability = "conditional"
 reason = "Python virtual environments Poetry created for projects (environments, not cache)"
-side_effect = "Projects lose their environment until `poetry install` is run again; remove with `poetry env remove`"
+side_effect = "Every Poetry project whose environment is kept here loses it and the packages installed in it; run `poetry install` in each project to recreate it, and packages installed by hand outside the lock file are not restored"
 
 [rules.cleanup]
-strategy = "inspect_only"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -515,10 +515,10 @@ path = "~/.ollama/models"
 risk = "high"
 regenerability = "conditional"
 reason = "Models pulled by the user with Ollama"
-side_effect = "Removed models must be pulled again; remove individual ones with `ollama rm`"
+side_effect = "Every Ollama model on this Mac is removed and must be pulled again with `ollama pull`; models you created or imported yourself with `ollama create` must be created again from their Modelfile and source files, and are lost if those are gone"
 
 [rules.cleanup]
-strategy = "inspect_only"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -534,10 +534,10 @@ path = "~/.android/avd"
 risk = "high"
 regenerability = "not_regenerable"
 reason = "Android emulator devices with their disk images and app data"
-side_effect = "Emulator devices and their data are lost; manage them in Android Studio Device Manager"
+side_effect = "Every Android emulator device is gone for good with its disk images, installed apps, app data and snapshots; devices must be created again in Android Studio Device Manager and start empty"
 
 [rules.cleanup]
-strategy = "inspect_only"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -629,8 +629,8 @@ path = "~/.lmstudio/models"
 risk = "high"
 regenerability = "conditional"
 reason = "Models downloaded by the user with LM Studio"
-side_effect = "Removed models must be downloaded again; delete individual ones in LM Studio's My Models"
+side_effect = "Every model downloaded with LM Studio is removed and must be downloaded again; model files you placed in this folder yourself are lost unless you keep another copy"
 
 [rules.cleanup]
-strategy = "inspect_only"
+strategy = "remove"
 requires_confirmation = true

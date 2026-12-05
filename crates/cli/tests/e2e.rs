@@ -1119,14 +1119,19 @@ fn clean_risk_selects_exactly_those_levels() {
 }
 
 #[test]
-fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
+fn clean_risk_high_warns_and_takes_irreplaceable_items_only_with_the_opt_in() {
+    const BACKUP: &str = "Library/Application Support/MobileSync/Backup";
+    const ARCHIVES: &str = "Library/Developer/Xcode/Archives";
+    const MODELS: &str = ".ollama/models";
     let env = Env::new();
-    // Built-in high-risk rules: both inspect only.
+    // Built-in high-risk rules: both removable, neither can be recreated.
     env.write("Library/Application Support/MobileSync/Backup/device/Manifest.db");
     env.write("Library/Developer/Xcode/Archives/2026/App.xcarchive/Info.plist");
     let high = env.junk_json(&["--risk", "high"]);
     assert_eq!(high.len(), 2);
-    assert!(high.iter().all(|c| c.risk == "high" && c.strategy == "inspect_only"));
+    assert!(high.iter().all(|c| {
+        c.risk == "high" && c.strategy == "remove" && c.regenerability == "not_regenerable"
+    }));
 
     assert!(env.dry_run(&["--risk", "high"]).is_empty());
     // Asked for, so it is announced under the filters; no High item is selected, so it is not
@@ -1136,7 +1141,14 @@ fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
     assert_eq!(out.matches(WARNING).count(), 1, "{out}");
     assert!(out.lines().nth(1).unwrap().starts_with(WARNING), "{out}");
     assert!(out.contains("Filters: risk = high;"), "{out}");
-    assert!(out.contains("2 matching item(s) are not cleaned automatically"), "{out}");
+    assert!(
+        out.contains(
+            "2 matching item(s) are not cleaned automatically: 2 cannot be recreated \
+             (add --include-not-regenerable to select them)"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("CANNOT BE RECREATED"), "{out}");
 
     let before = env.listing();
     let (ok, out) = env.run(&["clean", "--risk", "low,high", "--execute"], "no\n");
@@ -1146,6 +1158,7 @@ fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
     assert!(out.starts_with("Filters: risk = low,high;"), "{out}");
     assert_eq!(env.listing(), before);
 
+    // Without the opt-in a real run with High asked for leaves both in place.
     let expected = env.selected(&["low", "high"]);
     assert_eq!(sorted(expected.clone()), sorted(env.selected(&["low"])));
     let (ok, out) = env.run(&["clean", "--risk", "low,high", "--execute", "--yes"], "");
@@ -1155,22 +1168,59 @@ fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
     assert!(env.exists("Library/Developer/Xcode/Archives/2026/App.xcarchive/Info.plist"));
     assert!(env.exists("Library/Logs/x/app.log"));
 
+    // A built-in High rule whose item can be recreated is selected by `--risk high` alone;
+    // the opt-in adds the two that cannot. An inspect-only High item is never among them.
     // With a High item selected the warning is repeated in the dry run summary and right
     // above the prompt.
-    env.write_rules(&fixture_rule("fx-high", "high", "regenerable", REMOVE));
-    env.write(".fixture/fx-high/blob");
+    let env = Env::new();
+    env.write("Library/Application Support/MobileSync/Backup/device/Manifest.db");
+    env.write("Library/Developer/Xcode/Archives/2026/App.xcarchive/Info.plist");
+    env.write_rules(&fixture_rule("fx-inspect", "high", "regenerable", "strategy = \"inspect_only\""));
+    env.write(".fixture/fx-inspect/blob");
+    env.write(".ollama/models/blobs/sha256-a");
+    assert_eq!(env.dry_run(&["--risk", "high"]), [MODELS]);
     let (_, out) = env.run(&["clean", "--risk", "high"], "");
-    assert!(out.contains("\nwould delete ") && out.contains("  ~/.fixture/fx-high\n"), "{out}");
+    assert!(out.contains("\nwould delete ") && out.contains("  ~/.ollama/models\n"), "{out}");
     assert_eq!(out.matches(WARNING).count(), 2, "{out}");
     let summary = out.find("DRY RUN").unwrap();
     assert!(out.rfind(WARNING).unwrap() > summary, "{out}");
+    assert!(
+        out.contains(
+            "3 matching item(s) are not cleaned automatically: 1 not removable \
+             (managed / inspect only), 2 cannot be recreated (add --include-not-regenerable to \
+             select them)"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("CANNOT BE RECREATED"), "{out}");
+
+    let with = ["--risk", "high", "--include-not-regenerable"];
+    assert_eq!(sorted(env.dry_run(&with)), sorted(vec![MODELS.into(), BACKUP.into(), ARCHIVES.into()]));
+    let (_, out) = env.run(&[&["clean"], &with[..]].concat(), "");
+    assert_eq!(out.matches(WARNING).count(), 2, "{out}");
+    assert!(out.contains("WARNING: 2 selected item(s) CANNOT BE RECREATED"), "{out}");
+    assert!(
+        out.contains(
+            "1 matching item(s) are not cleaned automatically: 1 not removable \
+             (managed / inspect only); see `shift-out junk`."
+        ),
+        "{out}"
+    );
+
+    let before = env.listing();
+    let (ok, out) = env.run(&[&["clean"], &with[..], &["--execute"]].concat(), "no\n");
+    assert!(ok);
+    let prompt = out.find("Type `yes`").expect("prompt shown");
+    assert!(out[..prompt].contains("WARNING: 2 selected item(s) CANNOT BE RECREATED"), "{out}");
+    assert!(out.contains("Aborted: nothing was changed."), "{out}");
+    assert_eq!(env.listing(), before);
     let (ok, out) = env.run(&["clean", "--risk", "high", "--execute"], "no\n");
     assert!(ok);
     let prompt = out.find("Type `yes`").expect("prompt shown");
     let warning = out.rfind(WARNING).unwrap();
     assert!(warning < prompt && out[warning..prompt].lines().count() <= 3, "{out}");
     assert!(out.contains("Aborted: nothing was changed."), "{out}");
-    assert!(env.exists(".fixture/fx-high/blob"));
+    assert_eq!(env.listing(), before);
 }
 
 #[test]
@@ -2387,7 +2437,8 @@ fn rule_files_use_remove_and_the_old_strategy_ids_are_handled() {
     // Every built-in rule is listed with its strategy id; none carries an old one.
     let (_, json) = env.run(&["rules", "--json"], "");
     assert_eq!(json.matches("\"id\": ").count(), 48, "{json}");
-    assert_eq!(json.matches("\"cleanup_strategy\": \"remove\"").count(), 34, "{json}");
+    assert_eq!(json.matches("\"cleanup_strategy\": \"remove\"").count(), 40, "{json}");
+    assert_eq!(json.matches("\"cleanup_strategy\": \"inspect_only\"").count(), 2, "{json}");
     assert!(!json.contains("move_to_trash") && !json.contains("permanent_delete"), "{json}");
 
     // A user file written with `move_to_trash` still loads, as `remove`.

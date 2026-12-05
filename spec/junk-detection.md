@@ -170,8 +170,8 @@ pub enum CleanupStrategy {
 
 風險之外還有兩個條件決定一個候選項目能不能被清：
 
-- **處理方式**：兩個 client 都只會選 `remove` 的項目。`managed`、`inspect_only` 的項目會列出來，但不會被選取，Cleanup Engine 也不執行它們（見 [cleanup.md](cleanup.md)）。內建的 High 規則全部是 `inspect_only`。
-- **可否重建**：CLI 的 `clean` 永遠不選 `not_regenerable` 的項目。Desktop 開啟「Include items that cannot be regenerated」開關後才能勾選 `not_regenerable` 的項目，不會預設勾選；Review 畫面與確認對話框會寫出數量。
+- **處理方式**：兩個 client 都只會選 `remove` 的項目。`managed`、`inspect_only` 的項目會列出來，但不會被選取，Cleanup Engine 也不執行它們（見 [cleanup.md](cleanup.md)）。內建的 High 規則全部是 `remove`，所以都可以被選取與清除；內建規則裡只有兩條 Protected 規則是 `inspect_only`。
+- **可否重建**：`not_regenerable` 的項目預設選不到。CLI 的 `clean` 加上 `--include-not-regenerable` 才會選，輸出會警告並逐一列出；Desktop 開啟「Include items that cannot be regenerated」開關後才能勾選，不會預設勾選，Review 畫面與確認對話框會寫出數量。內建的 High 規則裡，`ios-device-backups`、`xcode-archives`、`android-avd` 是 `not_regenerable`，要同時要求 High 並開啟這個選項才選得到；`poetry-virtualenvs`、`ollama-models`、`lmstudio-models` 是 `conditional`，要求 High 就選得到。
 
 Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 
@@ -181,7 +181,7 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 - **祖先與子孫同時是候選項目**：祖先勝出、子孫丟掉，容量不重複計算。例外：子孫的風險比祖先高，或子孫的處理方式不是 Remove 而祖先是 Remove，這時丟掉祖先、保留子孫。
 - 結果中每個節點最多一個候選項目，候選項目之間不互相包含。
 
-例外那條會讓祖先整筆消失，連帶它底下可以清的部分也不列出。內建規則用 `exclude` 避開這個情況，不讓可清的祖先與不可清的子孫同時成為候選項目：`app-caches` 排除 `pypoetry`，改由 `poetry-cache` 把 `~/Library/Caches/pypoetry` 底下除了 `virtualenvs` 以外的子項目（`cache`、`artifacts`）各自列為 Low 的 Remove 項目，`virtualenvs` 則是 High 的 `poetry-virtualenvs`。`pypoetry` 本身不是候選項目，所以沒有任何可以被移除的項目包含 `virtualenvs`。
+例外那條會讓祖先整筆消失，連帶它底下可以清的部分也不列出。內建規則用 `exclude` 避開這個情況，不讓 Low 的祖先與風險較高的子孫同時成為候選項目：`app-caches` 排除 `pypoetry`，改由 `poetry-cache` 把 `~/Library/Caches/pypoetry` 底下除了 `virtualenvs` 以外的子項目（`cache`、`artifacts`）各自列為 Low 的 Remove 項目，`virtualenvs` 則是 High 的 `poetry-virtualenvs`。`pypoetry` 本身不是候選項目，所以沒有任何 Low 的項目包含 `virtualenvs`，只有要求 High 才會選到它。
 
 ## 內建規則
 
@@ -197,7 +197,7 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 | `user-logs` | User Logs | `logs` | `~/Library/Logs` 的每個直接子項目（排除 `com.apple.*`、`CoreSimulator`） | Medium | `not_regenerable` | Remove |
 | `system-logs` | System-wide Logs | `logs` | `/Library/Logs` 的每個直接子項目（排除 `com.apple.*`） | Medium | `not_regenerable` | Remove |
 | `user-trash` | Trash | `trash` | `~/.Trash` | Low | `not_regenerable` | Managed（`empty_trash`） |
-| `ios-device-backups` | iOS Device Backups | `backup` | `~/Library/Application Support/MobileSync/Backup` | High | `not_regenerable` | Inspect |
+| `ios-device-backups` | iOS Device Backups | `backup` | `~/Library/Application Support/MobileSync/Backup` | High | `not_regenerable` | Remove |
 | `vm-swap-sleepimage` | Swap and Sleep Image | `system` | `/private/var/vm` | Protected | `regenerable` | Inspect |
 | `system-temp-folders` | System Temporary Folders | `system` | `/private/var/folders` | Protected | `conditional` | Inspect |
 | `spotify-cache` | Spotify Cache | `cache` | `~/Library/Caches/com.spotify.client` | Medium | `conditional` | Remove |
@@ -215,7 +215,7 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 |---|---|---|---|---|---|---|
 | `xcode-derived-data` | Xcode Derived Data | `developer` | `~/Library/Developer/Xcode/DerivedData` | Medium | `regenerable` | Remove |
 | `xcode-ios-device-support` | Xcode iOS Device Support | `developer` | `~/Library/Developer/Xcode/iOS DeviceSupport` | Medium | `regenerable` | Remove |
-| `xcode-archives` | Xcode Archives | `developer` | `~/Library/Developer/Xcode/Archives` | High | `not_regenerable` | Inspect |
+| `xcode-archives` | Xcode Archives | `developer` | `~/Library/Developer/Xcode/Archives` | High | `not_regenerable` | Remove |
 | `core-simulator` | Simulator Data | `developer` | `~/Library/Developer/CoreSimulator/Devices` | Medium | `conditional` | Managed（`simctl_delete_unavailable`） |
 | `docker-desktop-data` | Docker Desktop Data | `developer` | `~/Library/Containers/com.docker.docker` | Medium | `conditional` | Managed（`docker_prune`） |
 | `pnpm-store` | pnpm Store | `developer` | `~/Library/pnpm/store` | Medium | `regenerable` | Managed（`pnpm_store_prune`） |
@@ -228,7 +228,7 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 | `core-simulator-logs` | Simulator Logs | `logs` | `~/Library/Logs/CoreSimulator` | Low | `regenerable` | Remove |
 | `xcode-ios-device-logs` | Xcode iOS Device Logs | `developer` | `~/Library/Developer/Xcode/iOS Device Logs` | Medium | `not_regenerable` | Remove |
 | `pnpm-cache` | pnpm Metadata Cache | `developer` | `~/Library/Caches/pnpm` | Low | `regenerable` | Remove |
-| `poetry-virtualenvs` | Poetry Virtualenvs | `developer` | `~/Library/Caches/pypoetry/virtualenvs` | High | `conditional` | Inspect |
+| `poetry-virtualenvs` | Poetry Virtualenvs | `developer` | `~/Library/Caches/pypoetry/virtualenvs` | High | `conditional` | Remove |
 | `poetry-cache` | Poetry Cache | `developer` | `~/Library/Caches/pypoetry` 的每個直接子項目（排除 `virtualenvs`） | Low | `regenerable` | Remove |
 | `homebrew-cache` | Homebrew Downloads | `developer` | `~/Library/Caches/Homebrew` | Low | `regenerable` | Remove |
 | `go-build-cache` | Go Build Cache | `developer` | `~/Library/Caches/go-build` | Low | `regenerable` | Remove |
@@ -239,13 +239,13 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 | `maven-repository` | Maven Local Repository | `developer` | `~/.m2/repository` | Medium | `conditional` | Remove |
 | `bun-install-cache` | Bun Install Cache | `developer` | `~/.bun/install/cache` | Medium | `regenerable` | Remove |
 | `huggingface-cache` | Hugging Face Cache | `developer` | `~/.cache/huggingface` | Medium | `regenerable` | Remove |
-| `ollama-models` | Ollama Models | `developer` | `~/.ollama/models` | High | `conditional` | Inspect |
-| `android-avd` | Android Virtual Devices | `developer` | `~/.android/avd` | High | `not_regenerable` | Inspect |
+| `ollama-models` | Ollama Models | `developer` | `~/.ollama/models` | High | `conditional` | Remove |
+| `android-avd` | Android Virtual Devices | `developer` | `~/.android/avd` | High | `not_regenerable` | Remove |
 | `android-cache` | Android SDK Cache | `developer` | `~/.android/cache` | Low | `regenerable` | Remove |
 | `npm-npx-cache` | npx Cache | `developer` | `~/.npm/_npx` | Medium | `regenerable` | Remove |
 | `uv-cache` | uv Cache | `developer` | `~/.cache/uv` | Medium | `regenerable` | Remove |
 | `puppeteer-browsers` | Puppeteer Browsers | `developer` | `~/.cache/puppeteer` | Medium | `regenerable` | Remove |
-| `lmstudio-models` | LM Studio Models | `developer` | `~/.lmstudio/models` | High | `conditional` | Inspect |
+| `lmstudio-models` | LM Studio Models | `developer` | `~/.lmstudio/models` | High | `conditional` | Remove |
 
 ## 使用者規則檔（`rules.local.toml`）
 

@@ -114,7 +114,7 @@ const FILES: &[&str] = &[
     "Library/Caches/com.example.b/sub/blob",
     "Library/Logs/x/app.log",
     "Library/Developer/Xcode/DerivedData/Proj-abc/build.o",
-    "Library/Application Support/MobileSync/Backup/device/manifest",
+    "Library/InspectOnly/device/manifest",
     "Library/Keep/irreplaceable.db",
     ".npm/_cacache/index/entry",
     "code/proj/node_modules/pkg/index.js",
@@ -145,7 +145,7 @@ const CANDIDATES: &[(&str, RiskLevel, CleanupStrategy, Regenerability)] = &[
         Regenerable,
     ),
     (
-        "Library/Application Support/MobileSync/Backup",
+        "Library/InspectOnly",
         High,
         InspectOnly,
         NotRegenerable,
@@ -531,7 +531,7 @@ fn managed_inspect_only_and_protected_can_never_be_selected() {
         for (rel, reason) in [
             (".npm/_cacache", Exclusion::NotRemovable), // managed
             (
-                "Library/Application Support/MobileSync/Backup", // inspect only
+                "Library/InspectOnly", // inspect only
                 Exclusion::NotRemovable,
             ),
             ("Documents", Exclusion::Protected), // protected, even if removable
@@ -755,7 +755,7 @@ fn confirmed_run_deletes_exactly_the_selected_items() {
         "Library/Logs/x/app.log",
         "Library/Keep/irreplaceable.db",
         ".npm/_cacache/index/entry",
-        "Library/Application Support/MobileSync/Backup/device/manifest",
+        "Library/InspectOnly/device/manifest",
         "Library/Caches",
     ] {
         assert!(env.exists(kept), "{kept} must be untouched");

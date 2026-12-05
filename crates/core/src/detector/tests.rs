@@ -291,10 +291,25 @@ fn detector_builtin_strategies_follow_spec() {
     managed("pnpm-store-xdg", ManagedAction::PnpmStorePrune);
     managed("npm-cache", ManagedAction::NpmCacheClean);
 
-    for id in ["ios-device-backups", "xcode-archives"] {
+    // High: removable, selected only when High is asked for.
+    for id in [
+        "ios-device-backups",
+        "xcode-archives",
+        "poetry-virtualenvs",
+        "ollama-models",
+        "android-avd",
+        "lmstudio-models",
+    ] {
         assert_eq!(by_rule(id).risk, RiskLevel::High, "{id}");
-        assert_eq!(by_rule(id).cleanup_strategy, CleanupStrategy::InspectOnly);
+        assert_eq!(by_rule(id).cleanup_strategy, CleanupStrategy::Remove, "{id}");
     }
+    // Inspect only is used by the Protected rules and by nothing else.
+    let inspect_only: Vec<&str> = found
+        .iter()
+        .filter(|c| c.cleanup_strategy == CleanupStrategy::InspectOnly)
+        .map(|c| c.rule_id.as_str())
+        .collect();
+    assert_eq!(inspect_only.len(), 2, "{inspect_only:?}");
     for id in ["vm-swap-sleepimage", "system-temp-folders"] {
         assert_eq!(by_rule(id).risk, RiskLevel::Protected, "{id}");
         assert_eq!(by_rule(id).cleanup_strategy, CleanupStrategy::InspectOnly);
@@ -420,7 +435,7 @@ fn detector_builtin_nested_candidates_resolve_sensibly() {
     );
 
     // Poetry: the folder itself is never a candidate; its cache folders and its
-    // environments (High, inspect only) are listed separately.
+    // environments (High) are listed separately.
     let poetry = "/Users/tester/Library/Caches/pypoetry";
     assert!(at(poetry).is_none());
     assert_eq!(
@@ -1416,13 +1431,13 @@ fn detector_poetry_cache_and_virtualenvs_are_separate_candidates() {
     let envs = &found[0];
     assert_eq!(envs.rule_id, "poetry-virtualenvs");
     assert_eq!(envs.risk, RiskLevel::High);
-    assert_eq!(envs.cleanup_strategy, CleanupStrategy::InspectOnly);
+    assert_eq!(envs.cleanup_strategy, CleanupStrategy::Remove);
     for cache in &found[1..] {
         assert_eq!(cache.rule_id, "poetry-cache");
         assert_eq!(cache.risk, RiskLevel::Low);
         assert_eq!(cache.regenerability, Regenerability::Regenerable);
         assert_eq!(cache.cleanup_strategy, CleanupStrategy::Remove);
-        // Nothing that can be trashed contains the environments.
+        // No Low item contains the environments.
         assert!(!envs.path.starts_with(&cache.path));
         assert!(!cache.path.to_str().unwrap().contains("virtualenvs"));
     }
@@ -1468,7 +1483,7 @@ fn detector_home_dot_directory_rules_match_only_their_target() {
             "lmstudio-models",
             ".lmstudio/models",
             RiskLevel::High,
-            CleanupStrategy::InspectOnly,
+            CleanupStrategy::Remove,
             &[
                 ".lmstudio/conversations/a.json",
                 ".lmstudio/extensions/backends/a",
@@ -1801,7 +1816,7 @@ fn detector_builtin_rules_use_the_remove_strategy_id() {
     let rules = RuleSet::builtin().unwrap();
     assert_eq!(rules.rules.len(), 48);
     let removable = |rule: &&Rule| rule.strategy == CleanupStrategy::Remove;
-    assert_eq!(rules.rules.iter().filter(removable).count(), 34);
+    assert_eq!(rules.rules.iter().filter(removable).count(), 40);
 }
 
 #[test]

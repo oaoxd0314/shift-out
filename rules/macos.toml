@@ -97,10 +97,10 @@ path = "~/Library/Application Support/MobileSync/Backup"
 risk = "high"
 regenerability = "not_regenerable"
 reason = "Local iPhone/iPad backups made by Finder"
-side_effect = "A deleted backup cannot be restored; manage backups in Finder instead"
+side_effect = "Every local iPhone and iPad backup on this Mac is gone for good and cannot be recreated from anything else; each device must be backed up again, and data that exists only in a backup (for example of a device that is lost or erased) is lost"
 
 [rules.cleanup]
-strategy = "inspect_only"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]

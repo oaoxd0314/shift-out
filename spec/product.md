@@ -145,7 +145,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 - `not_regenerable` 的項目（例如紀錄檔）要加 `--include-not-regenerable` 才會被選。加了之後，篩選條件那一行的下一行註明包含無法重新產生的項目；有選到這類項目時，dry run 的摘要與 `--execute` 的確認提示上方都顯示 `WARNING: N selected item(s) CANNOT BE RECREATED` 並逐一列出這些項目的大小與路徑；警告的後半句是 `Once deleted they are gone for good`，`--trash` 時是 `Once the Trash is emptied they are gone for good`。
 - `junk` 的 `--include-not-regenerable` 不影響列出的項目，只影響最後一行「`shift-out clean` 會永久刪除多少」的統計：加了就把 Low 的 `not_regenerable` 項目算進去，並在那一行寫出對應的 `clean` 指令。
 - 符合篩選條件但被排除的項目用一行註記，依原因分別列出數量：`protected`、`not removable (managed / inspect only)`、`cannot be recreated`；最後一種同時寫出 `--include-not-regenerable`。例：`2 matching item(s) are not cleaned automatically: 1 not removable (managed / inspect only), 1 cannot be recreated (add --include-not-regenerable to select them); see `shift-out junk`.`
-- 內建的 High 規則全部是 inspect-only，所以只用內建規則時 `--risk high` 選不到任何項目；它只對使用者調成 High 的規則或自訂規則有作用。
+- 內建的 High 規則（裝置備份、Xcode archive、模型、Android 虛擬裝置、Poetry 環境）處理方式都是 `remove`。`--risk high` 會選到其中 `conditional` 的項目（`poetry-virtualenvs`、`ollama-models`、`lmstudio-models`）；`not_regenerable` 的項目（`ios-device-backups`、`xcode-archives`、`android-avd`）還要加 `--include-not-regenerable` 才會被選。
 - `--include-medium` 是 `--risk low,medium` 的簡寫，兩者不能同時使用。
 - 輸出的第一行列出這次套用的篩選條件（風險、最小容量、規則），dry run 與 `--execute` 都一樣。這一段（篩選條件、使用者規則檔、High 警告）在掃描開始前就印出。
 - `--risk` 包含 `high` 時，篩選條件下方顯示明顯的警告；選取結果裡真的有 High 項目時，dry run 的摘要與 `--execute` 的確認提示上方再顯示一次。
