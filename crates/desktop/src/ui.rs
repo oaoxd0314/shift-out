@@ -1,6 +1,6 @@
 //! Design tokens and the few shared widgets. Every colour of the app is defined here.
 
-use gpui::{Div, ElementId, Hsla, Rgba, SharedString, Stateful, div, prelude::*, rgb, rgba};
+use gpui::{Div, ElementId, Hsla, Rgba, SharedString, Stateful, div, prelude::*, px, rgb, rgba};
 use shift_out_core::model::{ItemOutcome, RiskLevel};
 
 // --- brand (fixed; every other token is derived from these four) ---
@@ -70,14 +70,19 @@ pub const INFO: u32 = 0x8FB4E0;
 pub const DATAVIZ: [u32; 8] = [
     MINT, 0x8FB4E0, 0xE0BE8A, 0xB9A4E0, 0xB7CC7A, 0xD99BC4, 0x6CBFD0, 0xE5897B,
 ];
-/// "Other" sunburst segments and the space a scan did not cover: a neutral, Slate darkened.
-pub const DATAVIZ_NEUTRAL: u32 = 0x6F757E;
+/// "Other" sunburst segments and the space a scan did not cover: a neutral, Slate darkened
+/// only as far as [`ON_DATAVIZ`] text stays readable on it.
+pub const DATAVIZ_NEUTRAL: u32 = 0x7E848D;
+/// Text on a data-vis fill: the names on the sunburst's segments.
+pub const ON_DATAVIZ: u32 = ON_ACCENT;
 /// Storage categories, indexed by `Category as usize`. The legend always carries the name.
 pub const CATEGORIES: [u32; 6] = [
     DATAVIZ[0], DATAVIZ[1], DATAVIZ[2], DATAVIZ[3], DATAVIZ[4], DATAVIZ[5],
 ];
 /// How much darker each sunburst ring is than the one inside it (HSL lightness).
 pub const RING_STEP: f32 = 0.06;
+/// How much lighter a highlighted sunburst segment is (HSL lightness).
+pub const HOVER_STEP: f32 = 0.08;
 
 /// Sunburst segment colour: the hue of its innermost-ring ancestor, one step darker per
 /// ring outwards, lighter while hovered.
@@ -89,7 +94,8 @@ pub fn segment_color(group: usize, other: bool, ring: u8, hovered: bool) -> Hsla
     };
     let mut color: Hsla = rgb(base).into();
     let ring = if other { 0.0 } else { f32::from(ring) };
-    color.l = (color.l - RING_STEP * ring + if hovered { 0.08 } else { 0.0 }).clamp(0.0, 0.92);
+    color.l =
+        (color.l - RING_STEP * ring + if hovered { HOVER_STEP } else { 0.0 }).clamp(0.0, 0.92);
     color
 }
 
@@ -141,6 +147,27 @@ pub fn button(
         base.bg(rgb(SURFACE))
             .border_color(rgb(BORDER))
             .text_color(rgb(TEXT_DISABLED))
+    }
+}
+
+/// The box that shows whether something is included: filled, with a mark, when `checked`;
+/// an empty outline when not. Not a click target by itself; the element around it is.
+pub fn check_box(checked: bool) -> Div {
+    let frame = div()
+        .size(px(14.))
+        .flex_none()
+        .rounded_sm()
+        .border_1()
+        .flex()
+        .items_center()
+        .justify_center();
+    if checked {
+        frame
+            .bg(rgb(ACCENT))
+            .border_color(rgb(ACCENT))
+            .child(div().size(px(6.)).rounded_sm().bg(rgb(ON_ACCENT)))
+    } else {
+        frame.border_color(rgb(BORDER_STRONG))
     }
 }
 
@@ -371,6 +398,43 @@ mod tests {
             }
             assert_eq!(hex(segment_color(0, true, ring, false)), DATAVIZ_NEUTRAL);
         }
+    }
+
+    /// The names drawn on the sunburst: `ON_DATAVIZ` on every fill a segment can have, which
+    /// is every hue on every ring and the neutral, at rest and highlighted.
+    #[test]
+    fn segment_labels_are_readable_on_every_segment_colour() {
+        println!(
+            "{:<16} {:>4} {:<8} {:<7} {:>6}",
+            "segment", "ring", "state", "hex", "ratio"
+        );
+        let mut failed = Vec::new();
+        let mut check = |name: String, ring: u8, hovered: bool, color: Hsla| {
+            let color = hex(color);
+            let ratio = contrast(ON_DATAVIZ, color);
+            let state = if hovered { "hovered" } else { "at rest" };
+            println!("{name:<16} {ring:>4} {state:<8} #{color:06X} {ratio:>6.2}");
+            if ratio < 4.5 {
+                failed.push(format!("{name} ring {ring} {state}: {ratio:.2}"));
+            }
+        };
+        for hovered in [false, true] {
+            for ring in 0..3u8 {
+                for group in 0..DATAVIZ.len() {
+                    let color = segment_color(group, false, ring, hovered);
+                    check(format!("dataviz {group}"), ring, hovered, color);
+                }
+            }
+            // The neutral is the same on every ring.
+            let neutral = segment_color(0, true, 0, hovered);
+            check("dataviz neutral".to_string(), 0, hovered, neutral);
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+        // Ring 0 at rest is the token itself.
+        for (i, color) in DATAVIZ.iter().enumerate() {
+            assert_eq!(hex(segment_color(i, false, 0, false)), *color);
+        }
+        assert_eq!(hex(segment_color(0, true, 2, false)), DATAVIZ_NEUTRAL);
     }
 
     #[test]

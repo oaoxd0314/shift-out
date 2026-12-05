@@ -26,6 +26,11 @@ pub fn human(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// A share of 0..=1 as a percentage with one decimal, like the CLI's `scan`.
+pub fn percent(share: f32) -> String {
+    format!("{:.1}%", share * 100.0)
+}
+
 pub fn tilde(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
@@ -137,6 +142,13 @@ mod tests {
         assert_eq!(human(999), "999 B");
         assert_eq!(human(1500), "1.5 KB");
         assert_eq!(human(398_000_000_000), "398.0 GB");
+    }
+
+    #[test]
+    fn percent_has_one_decimal() {
+        assert_eq!(percent(0.0), "0.0%");
+        assert_eq!(percent(0.5714), "57.1%");
+        assert_eq!(percent(1.0), "100.0%");
     }
 
     #[test]

@@ -45,7 +45,7 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 | `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`user_is_empty`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
 | `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`prune_saved_scans` |
 | `app::cleanup` | 一次清除從頭到尾：刪除存檔、執行、寫入清除紀錄、統計各種結果與釋放的容量 | `run_cleanup`、`CleanupRun`（`freed_bytes`）、`summarize`、`Summary`、`Tally` |
-| `app::categories` | 類別容量的分類與統計、只算一部分類別時的檔案樹、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`FilteredView`、`CategorySet`、`Usage::entries`、`Entry`、`Rest`、`Category::parse`、`MAX_FOLDERS` |
+| `app::categories` | 類別容量的分類與統計、只算一部分類別時的檔案樹、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`Usage`、`FilteredView`、`CategorySet`、`Category::parse`、`MAX_FOLDERS` |
 | `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
 
 - 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是 `Remove`、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳 `Selection`：被選到的項目（`selected`）、符合篩選但不能清的項目與原因（`excluded`）、有沒有選到 High（`includes_high`），以及被選到的項目裡靠明確同意才選得到的那些（`not_regenerable`，`selected` 的子集）。
@@ -188,8 +188,8 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 | `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件 | 有 |
 | `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、清除中、結果、過期狀態。能不能勾選、預設勾選、規則的載入與修改、存檔的取用與刪除都呼叫 `shift_out_core::app` | 沒有 |
 | `quick_select` | 風險 chip、大小篩選、規則篩選的畫面狀態（chip 的數字與狀態、點一下要切換哪些列、哪些列顯示）；選到哪些項目由 `app::select`、顯示哪些列由 `app::matches` 決定 | 沒有 |
-| `explore` | Disk Analyzer 的瀏覽：畫面上的位置（`Location`：整個掃描裡的目錄、一個類別的第一層、從類別鑽進去的目錄）、該位置的旭日圖與清單、進入子目錄、選取與取消類別、breadcrumb。類別的第一層由 `app::Usage::entries` 組成 | 沒有 |
-| `sunburst` | 旭日圖的 layout（極座標、角度）與 hit testing；`layout_roots` 接受指定的第一圈（類別的項目），照給定的順序排、不合併 | 沒有 |
+| `explore` | Disk Analyzer 的畫面狀態（`Explorer`）：被算進去的類別（一個 `app::CategorySet`，每次掃描從全部開始）、目前的目錄、該目錄的旭日圖、區塊名稱與清單（`DirView`）、進入目錄、切換類別、`Include all`、目前目錄從畫面上消失時往上移、breadcrumb、清單的列與第一圈區塊的對應。每個項目的大小與哪些項目列出由 `app::FilteredView` 決定 | 沒有 |
+| `sunburst` | 旭日圖的 layout（極座標、角度）、hit testing，以及區塊名稱的位置（`labels`：哪些區塊寫名稱、截短成多長、彼此不重疊） | 沒有 |
 | `format` | 容量、時間、路徑的顯示格式 | 沒有 |
 
 - 沒有 gpui 型別的 module 是純 Rust，有單元測試。
@@ -198,7 +198,8 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - Review 的 dry run 在 main thread 執行（每個項目只做幾次檔案狀態檢查）。真正的清除在 background executor 執行：確認按鈕呼叫 `Session::begin_cleanup`，session 進入 Cleaning 階段並交出一個 `CleanupJob`；job 在背景執行清除、寫入清除紀錄、刪除存檔，結果由 `Session::finish_cleanup` 收下。Cleaning 階段拒絕第二次確認、Review、勾選與規則檔的修改，也不能開始掃描或關閉視窗。
 - 真正的清除（`RunMode::Real` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`CleanupJob::run`）。`CleanupJob` 只能由 `Session::begin_cleanup` 建立，執行一次就消耗掉，而 `begin_cleanup` 只能從 Review 畫面的確認按鈕走到。
 - 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
-- 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不再往下走。Layout 與清單只在切換目錄時重算。
+- 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不往下走。Layout、區塊名稱與清單只在切換目錄或切換類別開關時重算（切換開關時重建一個 `FilteredView`），滑鼠移動不重算。
+- 旭日圖區塊上的名稱由 `sunburst::labels` 決定，是純計算：用估計的字寬（依字元種類），找出置中在區塊中點、一行高的水平方框在區塊內能放多寬；放得下整個名稱就寫整個名稱，放不下就截短加 `…`，少於三個字就不寫。依區塊大小由大到小放，與已經放好的方框相交的就不寫。畫的時候方框會裁掉超出的文字。
 - 視窗預設 1180 × 780，最小 980 × 740。
 
 ### Desktop 的類別容量條
@@ -218,9 +219,9 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 從掃描根目錄往下走，一個節點的整棵子樹類別確定後就不再往下，不會走訪每個節點。掃描根目錄可以是 home、home 裡的資料夾或 `/`。
 - 橫跨多個類別的目錄（`/`、`/Users`、home、`~/Library`）自己佔的 block 算在該目錄本身的類別（依序是 Other、Other、Documents、System Data），所以各類別加總等於掃描根目錄的 allocated size。
 - 「組成資料夾」是整棵子樹都屬於該類別的最上層目錄：Documents 是 home 的直接子目錄；Developer 是 `~/Library/Developer` 與各個 dot 目錄；System Data 是 `~/Library` 的直接子目錄（`Developer` 除外）與系統根目錄。掃描根目錄本身就整個屬於某一類時，它自己是唯一的一筆。只列目錄，不列散檔；allocated size 是 0 的目錄不列。
-- `Usage::entries(max_folders)` 把一個類別表示成一層，是「類別裡有哪些資料夾」唯一的來源（Desktop 的旭日圖第一圈與清單用它）：前 `max_folders` 個資料夾各是一筆 `Entry::Folder`，帶 `NodeId`，client 可以從那裡往下鑽；其餘的合成最多一筆 `Entry::Other(Rest)`，放在最後，沒有 `NodeId`，不能往下鑽。`Rest` 記錄 `bytes`、被合併的資料夾數 `folders` 與它們的 `folder_bytes`，以及 `loose_bytes`。`loose_bytes` 是屬於該類別但不在任何組成資料夾裡的容量：橫跨多個類別的目錄正下方的散檔，以及那些目錄自己佔的 block；算法是類別總量減掉所有組成資料夾的加總。所以每一筆的 bytes 加總一定等於類別總量。沒有剩餘（沒有被合併的資料夾，`loose_bytes` 也是 0）時沒有 Other。`Rest::describe` 給出兩個 client 共用的說明文字（`4 more folders`、`4 more folders and loose files`、`loose files`）。Desktop 用 `MAX_FOLDERS`（10）。CLI 的 `scan --json` 在每個類別的 `folders` 列出 `Usage::folders` 的前 `MAX_FOLDERS` 個。
+- 組成資料夾在 `Usage::folders`，每一筆帶 `NodeId`、路徑與 bytes。屬於該類別但不在任何組成資料夾裡的容量（橫跨多個類別的目錄正下方的散檔，以及那些目錄自己佔的 block）只算在 `Usage::bytes` 裡，所以組成資料夾的加總可能小於類別總量。CLI 的 `scan --json` 在每個類別的 `folders` 列出 `Usage::folders` 的前 `MAX_FOLDERS`（10）個。
 - `CategorySet` 是一組類別，代表「被算進去的類別」：`all`、`none`、`toggle`、`contains`、`is_all`、`iter`（依 `Category::ALL` 的順序）。`CategorySet::parse` 讀逗號分隔的名稱（每個名稱由 `Category::parse` 讀），`Display` 以同樣的寫法輸出（`developer,system-data`，固定順序）；空集合沒有這種寫法。
-- `FilteredView::new(tree, home, included)` 是只算 `included` 這些類別時的檔案樹：目錄還是同一批，大小只算被算進去的部分。兩個 client 用它回答同樣的問題（CLI 的 `scan --category`、`scan --exclude-category`）。它不借用檔案樹，查詢時把同一棵樹傳進去：
+- `FilteredView::new(tree, home, included)` 是只算 `included` 這些類別時的檔案樹：目錄還是同一批，大小只算被算進去的部分。兩個 client 用它回答同樣的問題（CLI 的 `scan --category`、`scan --exclude-category`；Desktop 的 Disk Analyzer 的類別開關，旭日圖與清單都從它讀）。它不借用檔案樹，查詢時把同一棵樹傳進去：
   - `total()` 是掃描根目錄被算進去的容量，等於被算進去的各類別在 `breakdown` 裡的總量相加。
   - `size(tree, id)` 是任何節點被算進去的 allocated bytes。整棵子樹同一類的節點不是全算就是 0；橫跨多個類別的目錄（home、`~/Library`、home 的上層）是底下被算進去的部分相加，再加上它自己佔的 block（該目錄本身的類別被算進去時）。
   - `children(tree, id)` 是該目錄要顯示的子項目（檔案與目錄）與各自被算進去的大小，由大到小，同大小依名稱。被算進去的大小不是 0 的子項目才列出；本身就是 0 bytes 的項目（空檔案、空目錄）在它的類別被算進去時也列出，所以全部類別都算進去時，每個節點的大小與每個目錄的子項目和原本的檔案樹完全相同。

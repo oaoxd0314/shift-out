@@ -1,5 +1,5 @@
-//! Disk Analyzer: category bar, sunburst of the current directory, breadcrumb, and its
-//! children as a list.
+//! Disk Analyzer: category bar with its toggles, sunburst of the current directory,
+//! breadcrumb, and the directory's children as a list.
 
 use std::f64::consts::PI;
 use std::ops::Range;
@@ -10,16 +10,15 @@ use gpui::{
     Path, PathBuilder, Pixels, Point, canvas, div, point, prelude::*, px, relative, rgb,
     uniform_list,
 };
+use shift_out_core::app::CategorySet;
 
-use crate::explore::{self, DirView};
-use crate::format::human;
+use crate::explore::{self, DirView, LABEL, RING_BOUNDS};
+use crate::format::{human, percent};
 use crate::session::Session;
 use crate::sunburst::{self, Segment};
 use crate::ui::{self, Button};
 use crate::{ShiftOut, View};
 
-/// Ring boundaries in pixels from the centre: hole, then the outer edge of each ring.
-const RING_BOUNDS: [f64; explore::RINGS as usize + 1] = [72.0, 122.0, 166.0, 205.0];
 const CHART_SIZE: f32 = 420.0;
 const GAP: f64 = 2.0;
 const ROW_HEIGHT: f32 = 30.0;
@@ -77,7 +76,7 @@ fn offset(position: Point<Pixels>, center: Point<Pixels>) -> (f64, f64) {
 
 impl ShiftOut {
     pub(crate) fn analyzer_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(session), Some(view)) = (&self.session, &self.dir_view) else {
+        let (Some(session), Some(explorer)) = (&self.session, &self.explorer) else {
             return ui::empty_state(
                 "Scan your home folder to see where the space goes. Scanning only reads; nothing is changed.",
             )
@@ -98,6 +97,7 @@ impl ShiftOut {
             )
             .into_any_element();
         };
+        let view = explorer.view();
 
         let incomplete = (!session.scan.complete).then(|| {
             ui::notice(format!(
@@ -111,10 +111,10 @@ impl ShiftOut {
             )
         });
 
-        let trail = explore::breadcrumb(session.tree(), &self.categories, view.location);
+        let trail = explore::breadcrumb(session.tree(), view.dir);
         let last = trail.len() - 1;
         let breadcrumb = div().flex().flex_wrap().items_center().gap_1().children(
-            trail.into_iter().enumerate().map(|(i, (crumb, name))| {
+            trail.into_iter().enumerate().map(|(i, (dir, name))| {
                 let entry = div().id(("crumb", i)).px_1().rounded_sm().child(name);
                 let entry = if i == last {
                     entry
@@ -123,7 +123,7 @@ impl ShiftOut {
                         .text_color(rgb(ui::TEXT_SECONDARY))
                         .cursor_pointer()
                         .hover(|style| style.text_color(rgb(ui::TEXT)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_crumb(crumb, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_dir(dir, cx)))
                 };
                 div()
                     .flex()
@@ -136,9 +136,16 @@ impl ShiftOut {
             }),
         );
 
-        let hover_line = match self.hovered.and_then(|i| view.segments.get(i)) {
-            Some(segment) => format!("{} — {}", segment.name, human(segment.size)),
-            None => "Hover a segment for its size. Click a folder to open it.".to_string(),
+        // The full name: the chart's centre and the labels on the segments cut long ones.
+        let hover_line = match self.highlighted().and_then(|i| view.segments.get(i)) {
+            Some(segment) => format!(
+                "{} — {} · {}",
+                segment.name,
+                human(segment.size),
+                percent(view.share(segment.size))
+            ),
+            None => "Hover a segment for its name, size and share. Click a folder to open it."
+                .to_string(),
         };
 
         div()
@@ -150,7 +157,7 @@ impl ShiftOut {
             .gap_2()
             .children(incomplete)
             .children(stale)
-            .child(self.category_bar(session, cx))
+            .child(self.category_bar(session, explorer.included(), cx))
             .child(breadcrumb)
             .child(
                 div()
@@ -171,15 +178,41 @@ impl ShiftOut {
             .into_any_element()
     }
 
-    /// The one bar for the volume: the scan by category, used space the scan did not see, and
-    /// free space (the bar's background). The legend items select a category, which the chart
-    /// and the list then show; the legend is also the only place that states the not-covered
-    /// and free sizes.
-    fn category_bar(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self
-            .dir_view
+    /// The segment to highlight and describe: the one under the pointer, or the one of the
+    /// list row under the pointer.
+    fn highlighted(&self) -> Option<usize> {
+        self.hovered.or(self.hovered_row)
+    }
+
+    /// The pointer entered or left list row `row`: its first-ring segment is highlighted
+    /// while the pointer is over the row.
+    fn hover_row(&mut self, row: usize, hovered: bool, cx: &mut Context<Self>) {
+        let segment = self
+            .explorer
             .as_ref()
-            .and_then(|view| view.location.category());
+            .and_then(|explorer| explorer.view().segment_of_row(row));
+        // Leaving a row after the next one was entered must not clear the next one's.
+        let next = match hovered {
+            true => segment,
+            false if self.hovered_row == segment => None,
+            false => return,
+        };
+        if self.hovered_row != next {
+            self.hovered_row = next;
+            cx.notify();
+        }
+    }
+
+    /// The one bar for the volume: the scan by category, used space the scan did not see, and
+    /// free space (the bar's background). Each category of the legend is a toggle: the chart
+    /// and the list count the included categories only. The legend is also the only place
+    /// that states the not-covered and free sizes; those two are not toggles.
+    fn category_bar(
+        &self,
+        session: &Session,
+        included: CategorySet,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (not_covered, free) = match &self.usage {
             Some(usage) => (session.not_covered(usage), usage.free_bytes),
             None => (0, 0),
@@ -193,13 +226,11 @@ impl ShiftOut {
                 .bg(rgb(color))
         };
         let dot = |color: u32| div().size(px(8.)).flex_none().rounded_full().bg(rgb(color));
-        let size = |bytes: u64| {
-            div()
-                .text_color(rgb(ui::TEXT_SECONDARY))
-                .child(human(bytes))
-        };
+        let size = |bytes: u64, color: u32| div().text_color(rgb(color)).child(human(bytes));
         let used = || self.categories.iter().filter(|usage| usage.bytes > 0);
 
+        // An excluded category keeps its place and width in the track's colour, so the
+        // other segments do not move.
         let bar = div()
             .h(px(10.))
             .w_full()
@@ -207,9 +238,13 @@ impl ShiftOut {
             .rounded_sm()
             .overflow_hidden()
             .bg(rgb(ui::TRACK))
-            .children(
-                used().map(|usage| segment(usage.bytes, ui::CATEGORIES[usage.category as usize])),
-            )
+            .children(used().map(|usage| {
+                let color = match included.contains(usage.category) {
+                    true => ui::CATEGORIES[usage.category as usize],
+                    false => ui::TRACK,
+                };
+                segment(usage.bytes, color)
+            }))
             .child(segment(not_covered, ui::DATAVIZ_NEUTRAL));
 
         let legend = div()
@@ -219,6 +254,13 @@ impl ShiftOut {
             .gap_x_1()
             .children(used().map(|usage| {
                 let category = usage.category;
+                // Included or not is the box (checked or empty) and the text, not the
+                // colour of the dot.
+                let on = included.contains(category);
+                let (label, bytes) = match on {
+                    true => (ui::TEXT, ui::TEXT_SECONDARY),
+                    false => (ui::TEXT_SECONDARY, ui::TEXT_DISABLED),
+                };
                 div()
                     .id(("category", category as usize))
                     .px_2()
@@ -228,12 +270,12 @@ impl ShiftOut {
                     .gap_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(selected == Some(category), |d| d.bg(ui::selected()))
                     .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
+                    .child(ui::check_box(on))
                     .child(dot(ui::CATEGORIES[category as usize]))
-                    .child(category.label())
-                    .child(size(usage.bytes))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_category(category, cx)))
+                    .child(div().text_color(rgb(label)).child(category.label()))
+                    .child(size(usage.bytes, bytes))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_category(category, cx)))
             }))
             .children(self.usage.iter().flat_map(|usage| {
                 let plain = |color: u32, label: &'static str, bytes: u64| {
@@ -245,7 +287,7 @@ impl ShiftOut {
                         .gap_2()
                         .child(dot(color))
                         .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(label))
-                        .child(size(bytes))
+                        .child(size(bytes, ui::TEXT_SECONDARY))
                 };
                 let uncovered = (not_covered > 0).then(|| {
                     plain(
@@ -257,16 +299,84 @@ impl ShiftOut {
                 uncovered
                     .into_iter()
                     .chain([plain(ui::TRACK, "Free", usage.free_bytes)])
-            }));
+            }))
+            .children((!included.is_all()).then(|| self.include_all_button("include-all", cx)));
 
         div().flex().flex_col().gap_1().child(bar).child(legend)
     }
 
+    fn include_all_button(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::button(id, "Include all", Button::Secondary, true)
+            .text_xs()
+            .on_click(cx.listener(|this, _, _, cx| this.include_all_categories(cx)))
+    }
+
     fn chart(&self, view: Rc<DirView>, cx: &mut Context<Self>) -> impl IntoElement {
-        let hovered = self.hovered;
+        let frame = div()
+            .relative()
+            .flex_none()
+            .size(px(CHART_SIZE))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center();
+        if view.nothing_included {
+            return frame
+                .gap_4()
+                .child(
+                    div()
+                        .text_color(rgb(ui::TEXT_SECONDARY))
+                        .child("No category is included"),
+                )
+                .child(self.include_all_button("include-all-chart", cx));
+        }
+
+        let highlighted = self.highlighted();
         let entity = cx.entity();
-        let name = view.title.clone();
-        let size = view.size;
+        // The centre: the directory, or the segment under the pointer.
+        let (size, name, share) = match highlighted.and_then(|i| view.segments.get(i)) {
+            Some(segment) => (
+                segment.size,
+                segment.name.clone(),
+                Some(format!(
+                    "{} of this folder",
+                    percent(view.share(segment.size))
+                )),
+            ),
+            None => (view.size, view.title.clone(), None),
+        };
+        // Only a directory's segment opens on a click.
+        let opens = self
+            .hovered
+            .and_then(|i| view.segments.get(i))
+            .is_some_and(|segment| segment.dir.is_some());
+        // The names on the segments: boxes placed by the layout, drawn over the canvas.
+        // The canvas handles the pointer by position, so the boxes do not get in its way.
+        let labels: Vec<_> = view
+            .labels
+            .iter()
+            .map(|label| {
+                let (left, top, _, _) = label.rect();
+                // The layout keeps `pad` clear around the estimated text; the box takes it
+                // on both sides and cuts off text that is wider than estimated.
+                let pad = LABEL.pad as f32;
+                div()
+                    .absolute()
+                    .left(px(CHART_SIZE / 2.0 + left as f32 - pad))
+                    .top(px(CHART_SIZE / 2.0 + top as f32))
+                    .w(px(label.width as f32 + 2.0 * pad))
+                    .h(px(label.height as f32))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(LABEL.font_size as f32))
+                    .line_height(px(LABEL.line_height as f32))
+                    .text_color(rgb(ui::ON_DATAVIZ))
+                    .child(label.text.clone())
+            })
+            .collect();
 
         let chart = canvas(
             |_, _, _| {},
@@ -274,7 +384,7 @@ impl ShiftOut {
                 let center = bounds.center();
                 for (i, segment) in view.segments.iter().enumerate() {
                     if let Some(path) = segment_path(center, segment) {
-                        window.paint_path(path, segment_color(segment, hovered == Some(i)));
+                        window.paint_path(path, segment_color(segment, highlighted == Some(i)));
                     }
                 }
                 let (move_view, move_entity) = (view.clone(), entity.clone());
@@ -312,15 +422,10 @@ impl ShiftOut {
         .absolute()
         .size_full();
 
-        div()
-            .relative()
-            .flex_none()
-            .size(px(CHART_SIZE))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
+        frame
+            .when(opens, |d| d.cursor_pointer())
             .child(chart)
+            .children(labels)
             .child(
                 div()
                     .text_2xl()
@@ -334,6 +439,12 @@ impl ShiftOut {
                     .text_color(rgb(ui::TEXT_SECONDARY))
                     .child(name),
             )
+            .children(share.map(|share| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(ui::TEXT_SECONDARY))
+                    .child(share)
+            }))
     }
 
     fn dir_list(&self, view: &DirView, cx: &mut Context<Self>) -> impl IntoElement {
@@ -361,8 +472,8 @@ impl ShiftOut {
             .child(
                 div().flex_1().min_h(px(0.)).child(
                     uniform_list(
-                        // Keyed by location so the scroll position resets on navigation.
-                        ("dir-rows", view.location.key()),
+                        // Keyed by directory so the scroll position resets on navigation.
+                        ("dir-rows", view.dir as usize),
                         view.rows.len(),
                         cx.processor(|this, range: Range<usize>, _, cx| this.dir_rows(range, cx)),
                     )
@@ -372,42 +483,19 @@ impl ShiftOut {
     }
 
     fn dir_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(view) = &self.dir_view else {
+        let Some(view) = self.explorer.as_ref().map(|explorer| explorer.view()) else {
             return Vec::new();
         };
+        // The row of the highlighted first-ring segment.
+        let linked = self.highlighted().and_then(|i| view.row_of_segment(i));
         range
             .filter_map(|ix| view.rows.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let id = row.id;
-                // Only a real directory opens; a file and the "Other" entry of a category
-                // are inert.
-                let open = id.filter(|_| row.is_dir);
                 let name = if row.is_dir {
                     format!("{}/", row.name)
                 } else {
                     row.name.clone()
-                };
-                let note = row.note.clone().map(|note| {
-                    div()
-                        .flex_none()
-                        .text_color(rgb(ui::TEXT_SECONDARY))
-                        .child(note)
-                });
-                // The synthetic entry is not a place in Finder: its button is laid out for
-                // the columns to line up, and not shown.
-                let reveal = ui::button(
-                    ("reveal", ix),
-                    "Reveal in Finder",
-                    Button::Secondary,
-                    id.is_some(),
-                )
-                .text_xs();
-                let reveal = match id {
-                    Some(id) => reveal.on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.reveal(id, cx);
-                    })),
-                    None => reveal.invisible(),
                 };
                 div()
                     .id(("dir-row", ix))
@@ -421,13 +509,17 @@ impl ShiftOut {
                     .items_center()
                     .gap_3()
                     .rounded_sm()
-                    .when_some(open, |d, id| {
+                    .when(linked == Some(id), |d| d.bg(rgb(ui::SURFACE_HOVER)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.hover_row(ix, *hovered, cx)
+                    }))
+                    // Only a directory opens; a file is inert.
+                    .when(row.is_dir, |d| {
                         d.cursor_pointer()
                             .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_dir(id, cx)))
                     })
                     .child(div().flex_1().min_w(px(0.)).truncate().child(name))
-                    .children(note)
                     .child(
                         div()
                             .w(px(64.))
@@ -451,7 +543,14 @@ impl ShiftOut {
                             .justify_end()
                             .child(human(row.size)),
                     )
-                    .child(reveal)
+                    .child(
+                        ui::button(("reveal", ix), "Reveal in Finder", Button::Secondary, true)
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.reveal(id, cx);
+                            })),
+                    )
                     .into_any_element()
             })
             .collect()
