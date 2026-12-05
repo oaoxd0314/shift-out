@@ -46,12 +46,29 @@ CLI（binary 名稱 `shift-out`）的指令：
 
 | 指令 | 作用 | 旗標 |
 |---|---|---|
-| `scan [PATH]` | 掃描並列出最大的項目，唯讀 | |
-| `junk [PATH]` | 列出候選項目、理由、風險、副作用，唯讀 | `--json` |
-| `clean [PATH]` | 把低風險項目移到垃圾桶；預設是 dry run | `--include-medium`、`--execute`、`--yes` |
+| `scan [PATH]` | 掃描並列出最大的項目，唯讀 | `--top <N>` |
+| `junk [PATH]` | 列出候選項目、理由、風險、副作用，唯讀 | `--json`、`--risk`、`--min-size`、`--rule` |
+| `clean [PATH]` | 依風險、大小、規則選出項目並移到垃圾桶；預設是 dry run | `--risk`、`--min-size`、`--rule`、`--include-medium`、`--execute`、`--yes` |
 | `history` | 列出過去的清除紀錄 | |
 
-`PATH` 預設是 home。全域旗標：`--home`（規則裡 `~` 的展開位置與預設掃描根目錄）、`--db`（清除紀錄資料庫）。`--execute` 會要求輸入 `yes` 確認，`--yes` 跳過這個確認。
+`PATH` 預設是 home。全域旗標：`--home`（規則裡 `~` 的展開位置與預設掃描根目錄）、`--db`（清除紀錄資料庫）。`--execute` 會要求輸入 `yes` 確認，`--yes` 跳過這個確認。`scan --top <N>` 是列出幾個最大的直接子項目，預設 20。
+
+`junk` 與 `clean` 共用三個篩選旗標；`junk` 用來篩選列出的項目（`--json` 也一樣），`clean` 用來篩選要清的項目：
+
+| 旗標 | 作用 | 預設 |
+|---|---|---|
+| `--risk <LEVELS>` | 逗號分隔的風險等級：`low`、`medium`、`high`（例：`--risk low,medium`）。不接受 `protected` | `clean`：`low`；`junk`：不篩選 |
+| `--min-size <SIZE>` | 預估可回收容量至少這麼大（剛好相等也算）。純數字是 bytes，或加上單位 `KB`、`MB`、`GB`、`TB`，不分大小寫，十進位（1 GB = 1,000,000,000 bytes，與顯示的容量一致），可用小數（`1.5GB`） | 不限 |
+| `--rule <ID>` | 只要這個規則 id 的項目，可重複指定。內建規則裡沒有的 id 直接報錯並以非零結束，不掃描也不清除 | 全部規則 |
+
+`clean` 的選取規則：
+
+- 不論 `--risk` 怎麼給，只會選策略是 `MoveToTrash` 而且不是 `NotRegenerable` 的項目；Protected 永遠選不到。符合篩選條件但因此被排除的項目只會在輸出裡用一行註記數量。
+- `--include-medium` 是 `--risk low,medium` 的簡寫，兩者不能同時使用。
+- 輸出的第一行會列出這次套用的篩選條件（風險、最小容量、規則），dry run 與 `--execute` 都一樣。
+- `--risk` 包含 `high` 時，dry run 的輸出與 `--execute` 的確認提示都會顯示明顯的警告。
+
+一行指令掃描並清除的例子：`shift-out clean ~/Library --risk low,medium --min-size 1GB --execute`。`shift-out --help` 列出所有指令、全域旗標與範例；每個指令的 `--help` 列出各旗標可接受的值與預設值。
 
 ## UI 構想
 
