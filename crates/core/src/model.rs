@@ -142,10 +142,21 @@ pub enum ManagedAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupStrategy {
-    MoveToTrash,
-    PermanentDelete,
+    /// The item is cleaned by removing its files. Whether they are deleted for good or moved
+    /// to the Trash is the [`Disposal`] of the run, not of the rule.
+    Remove,
     ManagedOperation(ManagedAction),
     InspectOnly,
+}
+
+/// What a cleanup run does with the items it removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Disposal {
+    /// Deleted permanently: the space is freed and nothing can be put back.
+    #[default]
+    Delete,
+    /// Moved to the Trash: no space is freed until the Trash is emptied.
+    Trash,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,6 +207,10 @@ pub struct CleanupPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemOutcome {
+    /// Deleted permanently.
+    Deleted,
+    /// Dry run: passed every check, a real run would delete it permanently.
+    WouldDelete,
     Trashed,
     WouldTrash,
     Skipped(String),
@@ -207,8 +222,22 @@ pub enum ItemOutcome {
 pub struct CleanupReport {
     pub plan_id: CleanupPlanId,
     pub dry_run: bool,
+    pub disposal: Disposal,
     pub results: Vec<(CleanupItem, ItemOutcome)>,
     pub started_at: SystemTime,
+}
+
+/// Where a cleanup run is. Sent before each item is processed and once more when the run is
+/// over, with `done == total` and no current item. Bytes are the plan's per-item estimates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupProgress {
+    /// Items already processed, whatever their outcome.
+    pub done: usize,
+    pub total: usize,
+    /// The item about to be processed; `None` in the closing call.
+    pub current: Option<PathBuf>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 
 #[cfg(test)]

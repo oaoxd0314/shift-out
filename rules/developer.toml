@@ -17,7 +17,7 @@ reason = "Xcode build intermediates and indexes"
 side_effect = "Next build and indexing will be slower"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -36,7 +36,7 @@ reason = "Debug symbols Xcode copied from connected iOS devices"
 side_effect = "Xcode copies the symbols again the next time each device is connected"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -174,7 +174,7 @@ reason = "Cargo registry index, downloaded crate archives and extracted sources"
 side_effect = "Crates are downloaded again on next build; offline builds fail until then"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -193,7 +193,7 @@ reason = "pip global cache of downloaded and locally built wheels"
 side_effect = "Packages are downloaded and rebuilt on next install"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -212,7 +212,7 @@ reason = "Browser binaries downloaded by Playwright"
 side_effect = "Playwright tests fail until `playwright install` downloads the browsers again"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -231,7 +231,7 @@ reason = "Simulator dyld shared caches"
 side_effect = "Quit Simulator first; the next simulator boot is slower while caches are rebuilt"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -250,7 +250,7 @@ reason = "Per-device simulator and test run logs"
 side_effect = "Logs of past simulator sessions are no longer available"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -269,7 +269,7 @@ reason = "Crash and diagnostic logs Xcode pulled from connected devices"
 side_effect = "Past device crash logs can no longer be viewed in Xcode"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -288,7 +288,7 @@ reason = "pnpm registry metadata and dlx cache"
 side_effect = "Metadata is fetched again on next install; `pnpm dlx` re-downloads its packages"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -328,7 +328,7 @@ reason = "Poetry package index cache and downloaded package archives"
 side_effect = "Package metadata and archives are downloaded again on next `poetry install`"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -347,7 +347,7 @@ reason = "Bottles and source archives downloaded by Homebrew"
 side_effect = "Packages are downloaded again on reinstall"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -366,7 +366,7 @@ reason = "Go compiler build and test result cache"
 side_effect = "Next Go build recompiles everything"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -385,7 +385,7 @@ reason = "Yarn global package download cache"
 side_effect = "Packages are downloaded again on next install"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -404,7 +404,7 @@ reason = "CocoaPods downloaded pod sources"
 side_effect = "Pods are downloaded again on next `pod install`"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -423,7 +423,7 @@ reason = "Go module download cache (default GOMODCACHE)"
 side_effect = "All modules are downloaded again on next build; offline builds fail until then"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -442,7 +442,7 @@ reason = "Gradle dependency and build caches"
 side_effect = "Stop Gradle daemons first; dependencies are downloaded again on next build"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -461,7 +461,7 @@ reason = "Maven local repository of downloaded artifacts"
 side_effect = "Dependencies are downloaded again; locally installed artifacts must be rebuilt"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -480,7 +480,7 @@ reason = "Bun global package cache"
 side_effect = "Packages are downloaded again on next install"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -499,7 +499,7 @@ reason = "Models and datasets downloaded by Hugging Face libraries"
 side_effect = "Models and datasets, often several GB each, are downloaded again on next use"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -556,7 +556,7 @@ reason = "Android SDK manager download cache"
 side_effect = "SDK metadata is fetched again on next use"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -575,7 +575,7 @@ reason = "Packages npm installed to run `npx` commands"
 side_effect = "Stop running `npx` commands first; each package is downloaded again the next time it is run with `npx`"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -594,7 +594,7 @@ reason = "uv global cache of downloaded and locally built Python packages"
 side_effect = "Packages are downloaded and rebuilt on next install; existing environments keep working"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -613,7 +613,7 @@ reason = "Browser binaries downloaded by Puppeteer"
 side_effect = "Puppeteer scripts fail until `npx puppeteer browsers install` downloads the browsers again"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]

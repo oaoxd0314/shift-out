@@ -405,7 +405,7 @@ mod tests {
         let custom = "[[rule]]\nid = \"my-tool\"\nname = \"My Tool\"\ncategory = \"cache\"\n\
              enabled = true\n\n[rule.match]\npath = \"~/.mytool\"\n\n[rule.assessment]\n\
              risk = \"low\"\nregenerability = \"regenerable\"\nreason = \"Mine\"\n\
-             side_effect = \"None\"\n\n[rule.cleanup]\nstrategy = \"move_to_trash\"\n\
+             side_effect = \"None\"\n\n[rule.cleanup]\nstrategy = \"remove\"\n\
              requires_confirmation = true\n";
         for text in [
             "[[override]]\nrule = \"app-caches\"\nrisk = \"high\"\n",

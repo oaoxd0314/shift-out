@@ -53,6 +53,10 @@ impl Platform for FakePlatform {
         Ok(())
     }
 
+    fn delete_permanently(&self, _path: &Path) -> Result<(), PlatformError> {
+        unimplemented!("the session moves to the Trash")
+    }
+
     fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -71,7 +75,7 @@ const FILES: &[&str] = &[
     "Documents/keep.txt",
 ];
 
-use CleanupStrategy::{InspectOnly, ManagedOperation, MoveToTrash};
+use CleanupStrategy::{InspectOnly, ManagedOperation, Remove};
 use Regenerability::{NotRegenerable, Regenerable};
 use RiskLevel::{High, Low, Medium, Protected};
 
@@ -80,23 +84,23 @@ const CANDIDATES: &[(&str, RiskLevel, CleanupStrategy, Regenerability)] = &[
     (
         "Library/Caches/com.example.a",
         Low,
-        MoveToTrash,
+        Remove,
         Regenerable,
     ),
     (
         "Library/Caches/com.example.b",
         Low,
-        MoveToTrash,
+        Remove,
         Regenerable,
     ),
-    ("Library/Logs/x", Medium, MoveToTrash, Regenerable),
+    ("Library/Logs/x", Medium, Remove, Regenerable),
     (
         "Library/Developer/Xcode/DerivedData",
         Medium,
-        MoveToTrash,
+        Remove,
         Regenerable,
     ),
-    ("Library/Keep", Low, MoveToTrash, NotRegenerable),
+    ("Library/Keep", Low, Remove, NotRegenerable),
     (
         ".npm/_cacache",
         Medium,
@@ -110,8 +114,8 @@ const CANDIDATES: &[(&str, RiskLevel, CleanupStrategy, Regenerability)] = &[
         NotRegenerable,
     ),
     // Combinations no sane rule has, to prove the guards do not rely on the rules:
-    ("code/proj/node_modules", High, MoveToTrash, Regenerable),
-    ("Documents", Protected, MoveToTrash, Regenerable),
+    ("code/proj/node_modules", High, Remove, Regenerable),
+    ("Documents", Protected, Remove, Regenerable),
 ];
 
 /// Fake home, fake Trash and history db, each in a tempdir.
@@ -429,10 +433,10 @@ fn managed_inspect_only_and_protected_can_never_be_selected() {
     for include in [false, true] {
         session.set_include_not_regenerable(include);
         for (rel, reason) in [
-            (".npm/_cacache", Exclusion::NotMovedToTrash), // managed
+            (".npm/_cacache", Exclusion::NotRemovable), // managed
             (
                 "Library/Application Support/MobileSync/Backup", // inspect only
-                Exclusion::NotMovedToTrash,
+                Exclusion::NotRemovable,
             ),
             ("Documents", Exclusion::Protected), // protected, even if trashable
         ] {

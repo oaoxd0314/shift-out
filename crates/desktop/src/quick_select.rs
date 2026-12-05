@@ -191,7 +191,7 @@ mod tests {
     };
     use shift_out_core::scanner::ScanOptions;
 
-    use CleanupStrategy::{InspectOnly, ManagedOperation, MoveToTrash, PermanentDelete};
+    use CleanupStrategy::{InspectOnly, ManagedOperation, Remove};
     use Regenerability::{NotRegenerable, Regenerable};
     use RiskLevel::{High, Low, Medium, Protected};
 
@@ -202,13 +202,13 @@ mod tests {
     /// 0, 1, 3 (Low), 2, 5 (Medium), 9 (High); with it also 6 (Low) and 11 (High). Never: 4, 7,
     /// 8, 10. Checked by default: 0, 1, 3.
     const CANDIDATES: &[(RiskLevel, CleanupStrategy, Regenerability, &str, u64)] = &[
-        (Low, MoveToTrash, Regenerable, "cache", GB + 1),
-        (Low, MoveToTrash, Regenerable, "cache", GB),
-        (Medium, MoveToTrash, Regenerable, "build", GB - 1),
-        (Low, MoveToTrash, Regenerable, "build", MB100),
+        (Low, Remove, Regenerable, "cache", GB + 1),
+        (Low, Remove, Regenerable, "cache", GB),
+        (Medium, Remove, Regenerable, "build", GB - 1),
+        (Low, Remove, Regenerable, "build", MB100),
         (Medium, InspectOnly, Regenerable, "build", MB100),
-        (Medium, MoveToTrash, Regenerable, "cache", MB100 - 1),
-        (Low, MoveToTrash, NotRegenerable, "logs", 50_000_000),
+        (Medium, Remove, Regenerable, "cache", MB100 - 1),
+        (Low, Remove, NotRegenerable, "logs", 50_000_000),
         (
             Medium,
             ManagedOperation(ManagedAction::NpmCacheClean),
@@ -216,10 +216,10 @@ mod tests {
             "tool",
             5000,
         ),
-        (Low, PermanentDelete, Regenerable, "tool", 4000),
-        (High, MoveToTrash, Regenerable, "cache", 3000),
-        (Protected, MoveToTrash, Regenerable, "system", 2000),
-        (High, MoveToTrash, NotRegenerable, "logs", 1000),
+        (Low, InspectOnly, Regenerable, "tool", 4000),
+        (High, Remove, Regenerable, "cache", 3000),
+        (Protected, Remove, Regenerable, "system", 2000),
+        (High, Remove, NotRegenerable, "logs", 1000),
     ];
     const NEVER: [usize; 4] = [4, 7, 8, 10];
     const NOT_REGENERABLE: [usize; 2] = [6, 11];
@@ -390,7 +390,7 @@ mod tests {
                 assert!(
                     matches!(
                         session.cleanability(ix),
-                        Err(Exclusion::Protected | Exclusion::NotMovedToTrash)
+                        Err(Exclusion::Protected | Exclusion::NotRemovable)
                     ),
                     "{ix}"
                 );

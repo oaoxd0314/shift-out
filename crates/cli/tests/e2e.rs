@@ -1,5 +1,6 @@
-//! End-to-end tests on a fake home in a tempdir. The platform is a fake whose "Trash" is a
-//! second tempdir, so nothing here can touch the real home or the real Trash.
+//! End-to-end tests on a fake home in a tempdir. The platform is a fake: its "Trash" is a
+//! second tempdir, and it deletes only inside the fake home, so nothing here can touch the
+//! real home or the real Trash.
 
 use std::cell::Cell;
 use std::fs;
@@ -9,21 +10,29 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use shift_out_cli::{Cli, run};
 use shift_out_core::model::FileIdentity;
+use shift_out_core::platform::macos::MacOs;
 use shift_out_core::platform::{DiskUsage, Platform, PlatformError};
 use tempfile::TempDir;
 
 struct FakePlatform {
+    /// The fake home, canonical: the only place anything is deleted.
+    home: PathBuf,
     trash: PathBuf,
-    fail_trash: bool,
+    /// Makes every removal fail, deleting and trashing alike.
+    fail: bool,
     trashed: Cell<u32>,
+    deleted: Cell<u32>,
 }
+
+/// What each deletion adds to the available space the fake volume reports.
+const FREED_PER_DELETION: u64 = 1_000_000;
 
 impl Platform for FakePlatform {
     fn disk_usage(&self, _path: &Path) -> Result<DiskUsage, PlatformError> {
         Ok(DiskUsage {
             total_bytes: 1_000_000_000,
             free_bytes: 400_000_000,
-            available_bytes: 300_000_000,
+            available_bytes: 300_000_000 + u64::from(self.deleted.get()) * FREED_PER_DELETION,
         })
     }
 
@@ -39,8 +48,8 @@ impl Platform for FakePlatform {
     }
 
     fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError> {
-        if self.fail_trash {
-            return Err(PlatformError::Other("fake trash is broken".into()));
+        if self.fail {
+            return Err(PlatformError::Other("fake removal is broken".into()));
         }
         let n = self.trashed.get();
         self.trashed.set(n + 1);
@@ -51,6 +60,21 @@ impl Platform for FakePlatform {
                 source,
             }
         })
+    }
+
+    /// The real deletion, after making sure the target is inside the fake home.
+    fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError> {
+        assert!(
+            path.starts_with(&self.home) && path != self.home,
+            "{path:?} is outside the test's tempdir {:?}",
+            self.home
+        );
+        if self.fail {
+            return Err(PlatformError::Other("fake removal is broken".into()));
+        }
+        MacOs.delete_permanently(path)?;
+        self.deleted.set(self.deleted.get() + 1);
+        Ok(())
     }
 
     fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), PlatformError> {
@@ -99,13 +123,16 @@ impl Env {
         }
         let trash = side_dir.path().join("trash");
         fs::create_dir(&trash).unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
         Env {
             home_dir,
             side_dir,
             platform: FakePlatform {
+                home,
                 trash,
-                fail_trash: false,
+                fail: false,
                 trashed: Cell::new(0),
+                deleted: Cell::new(0),
             },
         }
     }
@@ -199,22 +226,23 @@ impl Env {
     fn selected(&self, risks: &[&str]) -> Vec<String> {
         self.candidates()
             .into_iter()
-            .filter(|c| c.strategy == "move_to_trash" && c.regenerability != "not_regenerable")
+            .filter(|c| c.strategy == "remove" && c.regenerability != "not_regenerable")
             .filter(|c| risks.contains(&c.risk.as_str()))
             .map(|c| c.path)
             .collect()
     }
 
-    /// Paths listed as `would trash` by a dry run of `clean <args>`, relative to the fake home.
+    /// Paths listed as `would delete` (with `--trash`: `would trash`) by a dry run of
+    /// `clean <args>`, relative to the fake home.
     fn dry_run(&self, args: &[&str]) -> Vec<String> {
         let before = self.listing();
         let (ok, out) = self.run(&[&["clean"], args].concat(), "");
         assert!(ok, "{out}");
         assert!(out.contains("DRY RUN: nothing was changed."), "{out}");
         assert_eq!(self.listing(), before, "a dry run must not change the tree");
-        assert_eq!(self.trash_count(), 0);
+        assert_eq!(self.removed_count(), 0);
         out.lines()
-            .filter(|line| line.starts_with("would trash"))
+            .filter(|line| line.starts_with("would delete") || line.starts_with("would trash"))
             .map(|line| line.split("~/").nth(1).unwrap().to_string())
             .collect()
     }
@@ -228,13 +256,13 @@ impl Env {
     /// Exactly `gone` (and what is inside them) is missing; every other fixture file is intact.
     fn assert_only_gone(&self, gone: &[String]) {
         for path in gone {
-            assert!(!self.exists(path), "{path} should have been trashed");
+            assert!(!self.exists(path), "{path} should have been removed");
         }
         for file in FILES {
             let inside = gone.iter().any(|g| Path::new(file).starts_with(g));
             assert_eq!(self.exists(file), !inside, "{file}");
         }
-        assert_eq!(self.trash_count(), gone.len());
+        assert_eq!(self.removed_count(), gone.len());
     }
 
     /// Every entry under the fake home with its type and file contents.
@@ -263,6 +291,20 @@ impl Env {
 
     fn trash_count(&self) -> usize {
         fs::read_dir(&self.platform.trash).unwrap().count()
+    }
+
+    fn deleted_count(&self) -> usize {
+        self.platform.deleted.get() as usize
+    }
+
+    /// Items removed in either way.
+    fn removed_count(&self) -> usize {
+        self.trash_count() + self.deleted_count()
+    }
+
+    /// Output lines of a result or dry-run listing that start with `label`.
+    fn lines_with(out: &str, label: &str) -> usize {
+        out.lines().filter(|line| line.starts_with(label)).count()
     }
 }
 
@@ -325,10 +367,10 @@ fn junk_lists_library_candidates_and_nothing_in_projects_or_documents() {
     let find = |path: &str| candidates.iter().find(|c| c.path == path);
 
     let cache = find("Library/Caches/com.example.a").expect("app cache is a candidate");
-    assert_eq!((cache.risk.as_str(), cache.strategy.as_str()), ("low", "move_to_trash"));
+    assert_eq!((cache.risk.as_str(), cache.strategy.as_str()), ("low", "remove"));
     assert!(find("Library/Caches/com.example.b").is_some());
     let derived = find("Library/Developer/Xcode/DerivedData").expect("DerivedData is a candidate");
-    assert_eq!((derived.risk.as_str(), derived.strategy.as_str()), ("medium", "move_to_trash"));
+    assert_eq!((derived.risk.as_str(), derived.strategy.as_str()), ("medium", "remove"));
     let npm = find(".npm/_cacache").expect("npm cache is a candidate");
     assert!(npm.strategy.starts_with("managed:"), "{}", npm.strategy);
     assert!(candidates.iter().any(|c| c.path.starts_with("Library/Logs")));
@@ -350,10 +392,10 @@ fn junk_lists_library_candidates_and_nothing_in_projects_or_documents() {
         "~/.npm/_cacache",
         "why:     ",
         "effect:  ",
-        "cleanup: move to Trash",
+        "cleanup: remove its files",
         "cleanup: managed by `npm cache clean --force` (not run by this version)",
         "Totals by risk:",
-        &format!("would move {} item(s)", env.selected(&["low"]).len()),
+        &format!("would delete {} item(s)", env.selected(&["low"]).len()),
     ] {
         assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
     }
@@ -399,7 +441,8 @@ fn clean_default_is_a_dry_run_and_leaves_the_tree_unchanged() {
         out.contains(&format!("DRY RUN: nothing was changed. {low} of {low} item(s)")),
         "{out}"
     );
-    assert_eq!(out.matches("would trash").count(), low, "{out}");
+    assert_eq!(Env::lines_with(&out, "would delete"), low, "{out}");
+    assert!(out.contains("would be deleted permanently."), "{out}");
     assert_eq!(out.matches("why:     ").count(), low, "{out}");
     assert_eq!(out.matches("effect:  ").count(), low, "{out}");
     assert!(!out.contains("DerivedData"), "{out}");
@@ -412,7 +455,7 @@ fn clean_default_is_a_dry_run_and_leaves_the_tree_unchanged() {
     assert!(out.contains("DerivedData"), "{out}");
 
     assert_eq!(env.listing(), before);
-    assert_eq!(env.trash_count(), 0);
+    assert_eq!(env.removed_count(), 0);
 }
 
 // Review fix 2 (plan before the prompt explains each item).
@@ -430,10 +473,10 @@ fn clean_execute_without_typing_yes_changes_nothing() {
         assert_eq!(plan.matches("effect:  ").count(), all, "{out}");
         assert!(plan.contains("Next build and indexing will be slower"), "{out}");
         assert!(out.contains("Aborted: nothing was changed."), "{out}");
-        assert!(!out.contains("trashed"), "{out}");
+        assert!(!out.contains("\nResult:") && !out.contains("\ndeleted "), "{out}");
     }
     assert_eq!(env.listing(), before);
-    assert_eq!(env.trash_count(), 0);
+    assert_eq!(env.removed_count(), 0);
     let (_, history) = env.run(&["history"], "");
     assert!(history.contains("No cleanup runs recorded"), "{history}");
 }
@@ -445,18 +488,31 @@ fn yes_flag_requires_execute() {
 
 // Review fix 3 (wording).
 #[test]
-fn clean_execute_trashes_only_low_risk_trashable_items() {
+fn clean_execute_deletes_only_low_risk_removable_items() {
     let env = Env::new();
     let expected = env.selected(&["low"]);
     let (ok, out) = env.run(&["clean", "--execute"], "yes\n");
     assert!(ok, "{out}");
     let n = expected.len();
-    assert_eq!(out.matches("trashed ").count(), n, "{out}");
-    assert!(out.contains(&format!("moved to the Trash, {n} item(s)")), "{out}");
+    assert_eq!(Env::lines_with(&out, "deleted "), n, "{out}");
+    assert!(out.contains(&format!("deleted permanently, {n} item(s)")), "{out}");
     assert!(out.contains("skipped: 0, failed: 0, not executed: 0"), "{out}");
-    assert!(out.contains("the items stay in the Trash until you empty it"), "{out}");
+    assert!(!out.contains("until you empty it"), "{out}");
     assert!(!out.contains("put back"), "{out}");
-    assert!(out.contains("Observed change in available space: +0 B (an observation"), "{out}");
+    let freed = summary_size(&out, "deleted permanently,");
+    assert_ne!(freed, "0 B", "{out}");
+    assert_eq!(freed, summary_size(&out, "selected,"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "\nFreed: {freed} (the size of the deleted items as scanned). They cannot be restored.\n"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("Observed change in available space: +{n}.0 MB (an observation")),
+        "{out}"
+    );
+    assert_eq!((env.deleted_count(), env.trash_count()), (n, 0));
 
     env.assert_only_gone(&expected);
     assert!(!env.exists("Library/Caches/com.example.a"));
@@ -475,7 +531,7 @@ fn clean_execute_trashes_only_low_risk_trashable_items() {
 }
 
 #[test]
-fn clean_execute_include_medium_also_trashes_derived_data_but_not_managed_items() {
+fn clean_execute_include_medium_also_removes_derived_data_but_not_managed_items() {
     let env = Env::new();
     let expected = env.selected(&["low", "medium"]);
     let (ok, out) = env.run(&["clean", "--include-medium", "--execute", "--yes"], "");
@@ -497,18 +553,18 @@ fn clean_execute_include_medium_also_trashes_derived_data_but_not_managed_items(
 #[test]
 fn clean_execute_reports_failures_and_returns_failure() {
     let mut env = Env::new();
-    env.platform.fail_trash = true;
+    env.platform.fail = true;
     let before = env.listing();
     let n = env.selected(&["low"]).len();
     let (ok, out) = env.run(&["clean", "--execute", "--yes"], "");
     assert!(!ok, "a failed item must make the run fail:\n{out}");
     assert_eq!(out.matches("FAILED").count(), n, "{out}");
-    assert!(out.contains("reason:  fake trash is broken"), "{out}");
+    assert!(out.contains("reason:  fake removal is broken"), "{out}");
     assert!(out.contains(&format!("failed: {n}")), "{out}");
     assert_eq!(env.listing(), before);
 
     let (_, history) = env.run(&["history"], "");
-    assert!(history.contains("(fake trash is broken)"), "{history}");
+    assert!(history.contains("(fake removal is broken)"), "{history}");
 }
 
 #[test]
@@ -526,15 +582,22 @@ fn history_lists_dry_run_and_execute_newest_first() {
     let rows: Vec<&str> = out.lines().skip(1).collect();
     assert_eq!(rows.len(), 2 * n, "{out}");
     for row in &rows[..n] {
-        assert!(row.contains("execute") && row.contains("trashed"), "{out}");
+        assert!(row.contains("execute  delete    deleted "), "{out}");
     }
     for row in &rows[n..] {
-        assert!(row.contains("dry-run") && row.contains("would trash"), "{out}");
+        assert!(row.contains("dry-run  delete    would delete"), "{out}");
     }
+    assert!(out.starts_with("TIME (UTC)            MODE     DISPOSAL  OUTCOME"), "{out}");
     assert!(out.contains("~/Library/Caches/com.example.a"), "{out}");
     // TIME column looks like 2026-12-05 10:11:12
     let time = &rows[0][..19];
     assert!(time.starts_with("20") && time.as_bytes()[10] == b' ', "{out}");
+}
+
+/// The size at the start of the summary line that contains `label`.
+fn summary_size(out: &str, label: &str) -> String {
+    let line = out.lines().find(|line| line.contains(label)).unwrap();
+    line.trim().split("  ").next().unwrap().to_string()
 }
 
 fn sorted(mut paths: Vec<String>) -> Vec<String> {
@@ -568,6 +631,9 @@ fn help_lists_every_command_the_globals_and_examples() {
         "shift-out rules ignore ",
         "EXAMPLES:",
         "shift-out clean ~/Library --risk low,medium --min-size 1GB --execute",
+        "shift-out clean ~/Library --execute --trash\n",
+        "show what would be deleted permanently",
+        "no space is freed until you",
     ] {
         assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
     }
@@ -590,6 +656,12 @@ fn help_lists_every_command_the_globals_and_examples() {
     for expected in [
         "--include-medium",
         "--execute",
+        "--trash",
+        "Delete junk permanently",
+        "PERMANENTLY",
+        "cannot be restored",
+        "[default: delete permanently]",
+        "No space is freed until you empty the Trash",
         "--yes",
         "[default: low]",
         "only with --include-not-regenerable",
@@ -844,8 +916,8 @@ fn junk_says_why_an_item_cannot_be_selected_in_the_words_of_the_core() {
     let env = Env::new();
     env.write_rules(&format!(
         "{}{}{}",
-        fixture_rule("fx-logs", "low", "not_regenerable", TRASH),
-        fixture_rule("fx-protected", "protected", "regenerable", TRASH),
+        fixture_rule("fx-logs", "low", "not_regenerable", REMOVE),
+        fixture_rule("fx-protected", "protected", "regenerable", REMOVE),
         fixture_rule("fx-inspect", "high", "regenerable", "strategy = \"inspect_only\""),
     ));
     for id in ["fx-logs", "fx-protected", "fx-inspect"] {
@@ -854,7 +926,7 @@ fn junk_says_why_an_item_cannot_be_selected_in_the_words_of_the_core() {
     let (_, out) = env.run(&["junk"], "");
     let npm = app::managed_command(ManagedAction::NpmCacheClean);
     for expected in [
-        format!("not selectable: It is cleaned by its own tool, not by moving it to the Trash: run `{npm}` yourself"),
+        format!("not selectable: It is cleaned by its own tool, not by removing its files: run `{npm}` yourself"),
         "not selectable: Protected: shift-out never cleans it.".to_string(),
         "not selectable: Inspect only: shift-out lists it for you to look at and never cleans it.".to_string(),
         "items that cannot be regenerated are explicitly included. Add --include-not-regenerable to select it.".to_string(),
@@ -865,7 +937,7 @@ fn junk_says_why_an_item_cannot_be_selected_in_the_words_of_the_core() {
     let blocked = env
         .candidates()
         .iter()
-        .filter(|c| c.strategy != "move_to_trash" || c.risk == "protected" || c.regenerability == "not_regenerable")
+        .filter(|c| c.strategy != "remove" || c.risk == "protected" || c.regenerability == "not_regenerable")
         .count();
     assert_eq!(out.matches("not selectable: ").count(), blocked, "{out}");
 
@@ -943,7 +1015,7 @@ fn clean_risk_selects_exactly_those_levels() {
     );
     assert!(
         out.contains(
-            "2 matching item(s) are not cleaned automatically: 1 not moved to the Trash \
+            "2 matching item(s) are not cleaned automatically: 1 not removable \
              (managed / inspect only), 1 cannot be recreated (add --include-not-regenerable to \
              select them); see `shift-out junk`."
         ),
@@ -994,10 +1066,10 @@ fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
 
     // With a High item selected the warning is repeated in the dry run summary and right
     // above the prompt.
-    env.write_rules(&fixture_rule("fx-high", "high", "regenerable", "strategy = \"move_to_trash\""));
+    env.write_rules(&fixture_rule("fx-high", "high", "regenerable", REMOVE));
     env.write(".fixture/fx-high/blob");
     let (_, out) = env.run(&["clean", "--risk", "high"], "");
-    assert!(out.contains("\nwould trash ") && out.contains("  ~/.fixture/fx-high\n"), "{out}");
+    assert!(out.contains("\nwould delete ") && out.contains("  ~/.fixture/fx-high\n"), "{out}");
     assert_eq!(out.matches(WARNING).count(), 2, "{out}");
     let summary = out.find("DRY RUN").unwrap();
     assert!(out.rfind(WARNING).unwrap() > summary, "{out}");
@@ -1083,7 +1155,7 @@ fn rule_filters_junk_and_clean_and_is_repeatable() {
 }
 
 #[test]
-fn unknown_rule_id_is_an_error_and_trashes_nothing() {
+fn unknown_rule_id_is_an_error_and_removes_nothing() {
     let env = Env::new();
     let before = env.listing();
     for args in [
@@ -1099,13 +1171,13 @@ fn unknown_rule_id_is_an_error_and_trashes_nothing() {
         assert!(err.contains("app-caches"), "known ids are listed: {err}");
     }
     assert_eq!(env.listing(), before);
-    assert_eq!(env.trash_count(), 0);
+    assert_eq!(env.removed_count(), 0);
     let (_, history) = env.run(&["history"], "");
     assert!(history.contains("No cleanup runs recorded"), "{history}");
 }
 
 #[test]
-fn clean_execute_with_filters_trashes_exactly_the_selected_set() {
+fn clean_execute_with_filters_removes_exactly_the_selected_set() {
     let env = Env::new();
     let derived = env
         .candidates()
@@ -1126,7 +1198,7 @@ fn clean_execute_with_filters_trashes_exactly_the_selected_set() {
         out.split("min size = ").nth(1).unwrap().split(';').next().unwrap()
     )), "{out}");
     assert!(!out.contains("Type `yes`"), "{out}");
-    assert!(out.contains(&format!("moved to the Trash, {} item(s)", expected.len())), "{out}");
+    assert!(out.contains(&format!("deleted permanently, {} item(s)", expected.len())), "{out}");
     env.assert_only_gone(&expected);
 }
 
@@ -1270,7 +1342,7 @@ fn broken_rules_file_stops_everything_before_scanning() {
         assert_eq!(env.rules_text().as_deref(), Some(text), "the broken file is left as it is");
     }
     assert_eq!(env.listing(), before);
-    assert_eq!(env.trash_count(), 0);
+    assert_eq!(env.removed_count(), 0);
     env.write_rules("");
     let (_, history) = env.run(&["history"], "");
     assert!(history.contains("No cleanup runs recorded"), "{history}");
@@ -1488,12 +1560,12 @@ fn rules_list_json_and_path() {
     // Every row but the last ends with a comma; every row has the same keys.
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.ends_with("},"), i + 1 < rows.len(), "{row}");
-        for key in ["\"name\": \"", "\"category\": \"", "\"default_risk\": \"", "\"risk\": \"", "\"overridden\": ", "\"user_defined\": "] {
+        for key in ["\"name\": \"", "\"category\": \"", "\"default_risk\": \"", "\"risk\": \"", "\"cleanup_strategy\": \"", "\"overridden\": ", "\"user_defined\": "] {
             assert_eq!(row.matches(key).count(), 1, "{row}");
         }
     }
     let row = rows.iter().find(|r| r.contains("\"id\": \"app-caches\"")).unwrap();
-    assert!(row.contains("\"default_risk\": \"low\", \"risk\": \"medium\", \"overridden\": true, \"user_defined\": false"), "{row}");
+    assert!(row.contains("\"default_risk\": \"low\", \"risk\": \"medium\", \"cleanup_strategy\": \"remove\", \"overridden\": true, \"user_defined\": false"), "{row}");
     let row = rows.iter().find(|r| r.contains("\"id\": \"my-tool-cache\"")).unwrap();
     assert!(row.contains("\"overridden\": false, \"user_defined\": true"), "{row}");
     assert!(json.contains("  \"ignores\": [\"~/a \\\"quoted\\\" dir\", \"/b\"]\n"), "{json}");
@@ -1517,7 +1589,7 @@ fn clean_hints_at_the_risk_level_when_rule_alone_selects_nothing() {
     assert!(out.contains("Nothing to clean") && out.contains(hint), "{out}");
     let (_, out) = env.run(&["clean", "--rule", "xcode-derived-data", "--execute", "--yes"], "");
     assert!(out.contains(hint), "{out}");
-    assert_eq!(env.trash_count(), 0);
+    assert_eq!(env.removed_count(), 0);
 
     for args in [
         // The risk was chosen explicitly.
@@ -1551,15 +1623,15 @@ fn fixture_rule(id: &str, risk: &str, regenerability: &str, cleanup: &str) -> St
     )
 }
 
-const TRASH: &str = "strategy = \"move_to_trash\"";
+const REMOVE: &str = "strategy = \"remove\"";
 
 #[test]
 fn not_regenerable_items_need_the_opt_in_and_are_listed_with_a_warning() {
     let env = Env::new();
     env.write_rules(&format!(
         "{}{}",
-        fixture_rule("fx-cache", "low", "regenerable", TRASH),
-        fixture_rule("fx-logs", "low", "not_regenerable", TRASH)
+        fixture_rule("fx-cache", "low", "regenerable", REMOVE),
+        fixture_rule("fx-logs", "low", "not_regenerable", REMOVE)
     ));
     env.write(".fixture/fx-cache/blob");
     env.write(".fixture/fx-logs/app.log");
@@ -1608,14 +1680,14 @@ fn not_regenerable_items_need_the_opt_in_and_are_listed_with_a_warning() {
 
     // `junk` lists the item either way; the flag only changes the closing line.
     let would_move = |out: &str| -> usize {
-        let rest = out.split("would move ").nth(1).unwrap();
+        let rest = out.split("would delete ").nth(1).unwrap();
         rest.split(' ').next().unwrap().parse().unwrap()
     };
     let (_, plain) = env.run(&["junk"], "");
     let (_, counted) = env.run(&["junk", "--include-not-regenerable"], "");
     assert!(plain.contains("~/.fixture/fx-logs") && counted.contains("~/.fixture/fx-logs"));
-    assert!(plain.contains("`shift-out clean` would move "), "{plain}");
-    assert!(counted.contains("`shift-out clean --include-not-regenerable` would move "), "{counted}");
+    assert!(plain.contains("`shift-out clean` would delete "), "{plain}");
+    assert!(counted.contains("`shift-out clean --include-not-regenerable` would delete "), "{counted}");
     assert!(counted.contains("including items that cannot be recreated"), "{counted}");
     assert_eq!(would_move(&counted), would_move(&plain) + 1);
 
@@ -1626,7 +1698,7 @@ fn not_regenerable_items_need_the_opt_in_and_are_listed_with_a_warning() {
     let (ok, out) = env.run(&[&["clean"], &with[..], &["--execute", "--yes"]].concat(), "");
     assert!(ok, "{out}");
     assert!(!env.exists(".fixture/fx-logs"));
-    assert_eq!(env.trash_count(), 2);
+    assert_eq!(env.removed_count(), 2);
 }
 
 #[test]
@@ -1634,8 +1706,8 @@ fn protected_managed_and_inspect_only_items_stay_with_every_flag_on() {
     let env = Env::new();
     env.write_rules(&format!(
         "{}{}{}{}",
-        fixture_rule("fx-cache", "low", "regenerable", TRASH),
-        fixture_rule("fx-protected", "protected", "regenerable", TRASH),
+        fixture_rule("fx-cache", "low", "regenerable", REMOVE),
+        fixture_rule("fx-protected", "protected", "regenerable", REMOVE),
         fixture_rule(
             "fx-managed",
             "low",
@@ -1661,7 +1733,7 @@ fn protected_managed_and_inspect_only_items_stay_with_every_flag_on() {
     // Protected is not a level `--risk` accepts, so it never even matches.
     assert!(
         out.contains(
-            "2 matching item(s) are not cleaned automatically: 2 not moved to the Trash \
+            "2 matching item(s) are not cleaned automatically: 2 not removable \
              (managed / inspect only); see `shift-out junk`."
         ),
         "{out}"
@@ -1671,7 +1743,7 @@ fn protected_managed_and_inspect_only_items_stay_with_every_flag_on() {
     assert!(ok, "{out}");
     assert!(!env.exists(".fixture/fx-cache"));
     for id in never {
-        assert!(env.exists(&format!(".fixture/{id}/blob")), "{id} must never be trashed");
+        assert!(env.exists(&format!(".fixture/{id}/blob")), "{id} must never be removed");
     }
     assert!(env.exists(".npm/_cacache/index/entry"));
 }
@@ -1856,4 +1928,180 @@ fn scan_prints_the_storage_categories_and_json_contains_them() {
         child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success(), "python3 could not parse:\n{json}");
     }
+}
+
+// --- disposal: delete permanently by default, the Trash with --trash ---
+
+const PERMANENT: &str = "WARNING: THIS IS PERMANENT AND CANNOT BE UNDONE.";
+
+#[test]
+fn clean_trash_flag_moves_to_the_trash_and_says_nothing_is_freed_yet() {
+    let env = Env::new();
+    let expected = env.selected(&["low"]);
+    let n = expected.len();
+
+    let (ok, out) = env.run(&["clean", "--trash", "--execute", "--yes"], "");
+
+    assert!(ok, "{out}");
+    assert!(out.contains("Plan: move to the Trash\n"), "{out}");
+    assert_eq!(Env::lines_with(&out, "trashed "), n, "{out}");
+    assert_eq!(Env::lines_with(&out, "deleted "), 0, "{out}");
+    assert!(out.contains(&format!("moved to the Trash, {n} item(s)")), "{out}");
+    assert!(
+        out.contains("\nNo space is freed yet: the items stay in the Trash until you empty it.\n"),
+        "{out}"
+    );
+    assert!(!out.contains("Freed:") && !out.contains("deleted permanently"), "{out}");
+    assert!(out.contains("Observed change in available space: +0 B (an observation"), "{out}");
+    env.assert_only_gone(&expected);
+    assert_eq!((env.trash_count(), env.deleted_count()), (n, 0));
+}
+
+#[test]
+fn clean_dry_run_names_what_would_happen_for_each_disposal() {
+    let env = Env::new();
+    let low = env.selected(&["low"]);
+    let n = low.len();
+
+    assert_eq!(sorted(env.dry_run(&[])), sorted(low.clone()));
+    let (_, out) = env.run(&["clean"], "");
+    assert_eq!(Env::lines_with(&out, "would delete "), n, "{out}");
+    assert!(
+        out.contains(&format!("DRY RUN: nothing was changed. {n} of {n} item(s), ")),
+        "{out}"
+    );
+    assert!(out.contains(", would be deleted permanently.\n"), "{out}");
+    assert!(!out.contains("Trash"), "{out}");
+
+    assert_eq!(sorted(env.dry_run(&["--trash"])), sorted(low));
+    let (_, out) = env.run(&["clean", "--trash"], "");
+    assert_eq!(Env::lines_with(&out, "would trash "), n, "{out}");
+    assert!(out.contains(", would be moved to the Trash.\n"), "{out}");
+    assert!(!out.contains("delete"), "{out}");
+    assert_eq!(env.removed_count(), 0);
+}
+
+#[test]
+fn clean_prompt_says_in_capitals_that_deleting_is_permanent() {
+    let env = Env::new();
+    let before = env.listing();
+
+    let (ok, out) = env.run(&["clean", "--execute"], "no\n");
+    assert!(ok);
+    assert!(out.contains("Plan: delete permanently\n"), "{out}");
+    let warning = out.find(PERMANENT).expect("the permanence warning is shown");
+    let prompt = out
+        .find("Type `yes` to delete these items permanently: ")
+        .expect("prompt shown");
+    // After the list of what will go, before the question.
+    assert!(out.find("total, ").unwrap() < warning && warning < prompt, "{out}");
+    assert!(out[warning..prompt].contains("they do NOT go to the Trash"), "{out}");
+    assert!(out[warning..prompt].contains("--trash"), "{out}");
+    assert!(out.contains("Aborted: nothing was changed."), "{out}");
+
+    // With --trash the question is about the Trash and nothing is called permanent.
+    let (ok, out) = env.run(&["clean", "--trash", "--execute"], "no\n");
+    assert!(ok);
+    assert!(out.contains("Type `yes` to move these items to the Trash: "), "{out}");
+    assert!(!out.contains("PERMANENT") && !out.contains("delete"), "{out}");
+
+    // --yes skips the question and the warning with it.
+    let (ok, out) = env.run(&["clean", "--rule", "homebrew-cache", "--execute", "--yes"], "");
+    assert!(ok);
+    assert!(!out.contains("Type `yes`") && !out.contains(PERMANENT), "{out}");
+    assert_eq!(env.listing(), before);
+    assert_eq!(env.removed_count(), 0);
+}
+
+#[test]
+fn clean_warns_that_irreplaceable_items_are_gone_once_deleted_or_once_the_trash_is_emptied() {
+    let env = Env::new();
+    env.write_rules(&fixture_rule("fx-logs", "low", "not_regenerable", REMOVE));
+    env.write(".fixture/fx-logs/app.log");
+    let args = ["clean", "--rule", "fx-logs", "--include-not-regenerable"];
+
+    let (_, out) = env.run(&args, "");
+    assert!(out.contains("Once deleted they are gone for good:\n"), "{out}");
+    let (_, out) = env.run(&[&args[..], &["--trash"]].concat(), "");
+    assert!(out.contains("Once the Trash is emptied they are gone for good:\n"), "{out}");
+}
+
+#[test]
+fn history_shows_the_disposal_of_each_run() {
+    let env = Env::new();
+    env.run(&["clean", "--rule", "app-caches", "--trash"], "");
+    env.run(&["clean", "--rule", "app-caches", "--trash", "--execute", "--yes"], "");
+    env.write(".fixture/fx-cache/blob");
+    env.write_rules(&fixture_rule("fx-cache", "low", "regenerable", REMOVE));
+    env.run(&["clean", "--rule", "fx-cache"], "");
+    env.run(&["clean", "--rule", "fx-cache", "--execute", "--yes"], "");
+
+    let (ok, out) = env.run(&["history"], "");
+    assert!(ok);
+    let mut rows = out.lines();
+    assert!(
+        rows.next().unwrap().starts_with("TIME (UTC)            MODE     DISPOSAL  OUTCOME"),
+        "{out}"
+    );
+    // Newest first: the two runs that delete, then the two that use the Trash.
+    let rows: Vec<&str> = rows.collect();
+    assert_eq!(rows.len(), 6, "{out}");
+    assert!(rows[0].contains("  execute  delete    deleted  "), "{out}");
+    assert!(rows[1].contains("  dry-run  delete    would delete  "), "{out}");
+    for row in &rows[2..4] {
+        assert!(row.contains("  execute  trash     trashed  "), "{out}");
+    }
+    for row in &rows[4..] {
+        assert!(row.contains("  dry-run  trash     would trash  "), "{out}");
+    }
+}
+
+#[test]
+fn rule_files_use_remove_and_the_old_strategy_ids_are_handled() {
+    let env = Env::new();
+    // Every built-in rule is listed with its strategy id; none carries an old one.
+    let (_, json) = env.run(&["rules", "--json"], "");
+    assert_eq!(json.matches("\"id\": ").count(), 48, "{json}");
+    assert_eq!(json.matches("\"cleanup_strategy\": \"remove\"").count(), 34, "{json}");
+    assert!(!json.contains("move_to_trash") && !json.contains("permanent_delete"), "{json}");
+
+    // A user file written with `move_to_trash` still loads, as `remove`.
+    env.write_rules(&fixture_rule("fx-old", "low", "regenerable", "strategy = \"move_to_trash\""));
+    env.write(".fixture/fx-old/blob");
+    let old = env.junk_json(&["--rule", "fx-old"]);
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].strategy, "remove");
+    assert_eq!(env.dry_run(&["--rule", "fx-old"]), [".fixture/fx-old"]);
+    // Editing the file writes the current id.
+    env.run(&["rules", "ignore", "/tmp/shift-out-test-ignored"], "");
+    let text = env.rules_text().unwrap();
+    assert!(text.contains("strategy = \"remove\"") && !text.contains("move_to_trash"), "{text}");
+
+    // `permanent_delete` is not a strategy: the file is rejected and the message names `remove`.
+    env.write_rules(&fixture_rule("fx-gone", "low", "regenerable", "strategy = \"permanent_delete\""));
+    for args in [&["junk"][..], &["clean"], &["clean", "--execute", "--yes"], &["rules"]] {
+        let err = env.err(args);
+        assert!(err.contains("fx-gone: `permanent_delete` is not a cleanup strategy"), "{err}");
+        assert!(err.contains("use `remove`"), "{err}");
+    }
+    assert!(env.exists(".fixture/fx-old/blob"));
+    assert_eq!(env.removed_count(), 0);
+}
+
+#[test]
+fn clean_execute_deletes_only_inside_the_scanned_directory_and_keeps_link_targets() {
+    let env = Env::new();
+    // A cache folder holding a link to a folder the user cares about.
+    let link = env.home().join("Library/Caches/com.example.a/link-to-documents");
+    std::os::unix::fs::symlink(env.home().join("Documents"), link).unwrap();
+
+    let library = env.home().join("Library");
+    let args = ["clean", library.to_str().unwrap(), "--rule", "app-caches", "--execute", "--yes"];
+    let (ok, out) = env.run(&args, "");
+
+    assert!(ok, "{out}");
+    assert!(!env.exists("Library/Caches/com.example.a"));
+    assert!(env.exists("Documents/keep.txt"));
+    assert!(env.exists("Library/Application Support/SomeApp/Cache/blob"));
+    assert_eq!(env.trash_count(), 0);
 }

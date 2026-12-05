@@ -59,9 +59,9 @@ impl Filter {
 pub enum Exclusion {
     /// Protected risk. No option changes this.
     Protected,
-    /// Its strategy is a managed operation, inspect only or permanent delete. No option
-    /// changes this.
-    NotMovedToTrash,
+    /// Its strategy is not `Remove`: a managed operation or inspect only. No option changes
+    /// this.
+    NotRemovable,
     /// It cannot be regenerated and the caller did not opt in.
     NotRegenerable,
 }
@@ -79,8 +79,8 @@ pub fn cleanability(
     if candidate.risk == RiskLevel::Protected {
         return Err(Exclusion::Protected);
     }
-    if candidate.cleanup_strategy != CleanupStrategy::MoveToTrash {
-        return Err(Exclusion::NotMovedToTrash);
+    if candidate.cleanup_strategy != CleanupStrategy::Remove {
+        return Err(Exclusion::NotRemovable);
     }
     if candidate.regenerability == Regenerability::NotRegenerable && !include_not_regenerable {
         return Err(Exclusion::NotRegenerable);
@@ -123,19 +123,16 @@ pub fn exclusion_reason(
             "It is freed by emptying the Trash in Finder, which shift-out does not do.".to_string()
         }
         (_, CleanupStrategy::ManagedOperation(action)) => format!(
-            "It is cleaned by its own tool, not by moving it to the Trash: run `{}` yourself; \
+            "It is cleaned by its own tool, not by removing its files: run `{}` yourself; \
              shift-out does not run it.",
             managed_command(action)
         ),
         (_, CleanupStrategy::InspectOnly) => {
             "Inspect only: shift-out lists it for you to look at and never cleans it.".to_string()
         }
-        (_, CleanupStrategy::PermanentDelete) => {
-            "It would have to be deleted permanently, which shift-out does not do.".to_string()
-        }
-        // Not reached: a candidate that is moved to the Trash is excluded only for the two
-        // reasons above.
-        (_, CleanupStrategy::MoveToTrash) => "It cannot be selected.".to_string(),
+        // Not reached: a candidate that is cleaned by removing its files is excluded only for
+        // the two reasons above.
+        (_, CleanupStrategy::Remove) => "It cannot be selected.".to_string(),
     })
 }
 
@@ -309,7 +306,7 @@ mod tests {
 
     use crate::model::{JunkCategory, ManagedAction};
 
-    use CleanupStrategy::{InspectOnly, ManagedOperation, MoveToTrash, PermanentDelete};
+    use CleanupStrategy::{InspectOnly, ManagedOperation, Remove};
     use Regenerability::{ConditionallyRegenerable, NotRegenerable, Regenerable, Unknown};
     use RiskLevel::{High, Low, Medium, Protected};
 
@@ -337,7 +334,7 @@ mod tests {
         JunkCandidate {
             rule_id: rule.into(),
             estimated_reclaimable_bytes: bytes,
-            ..candidate(risk, Regenerable, MoveToTrash)
+            ..candidate(risk, Regenerable, Remove)
         }
     }
 
@@ -357,26 +354,26 @@ mod tests {
     }
 
     #[test]
-    fn cleanable_is_move_to_trash_and_not_protected() {
+    fn cleanable_is_remove_and_not_protected() {
         let managed = ManagedOperation(ManagedAction::DockerPrune);
         // (risk, regenerability, strategy, verdict without the opt-in, verdict with it)
         let cases = [
-            (Low, Regenerable, MoveToTrash, Ok(()), Ok(())),
-            (Low, ConditionallyRegenerable, MoveToTrash, Ok(()), Ok(())),
-            (Low, Unknown, MoveToTrash, Ok(()), Ok(())),
-            (Medium, Regenerable, MoveToTrash, Ok(()), Ok(())),
-            (High, Regenerable, MoveToTrash, Ok(()), Ok(())),
+            (Low, Regenerable, Remove, Ok(()), Ok(())),
+            (Low, ConditionallyRegenerable, Remove, Ok(()), Ok(())),
+            (Low, Unknown, Remove, Ok(()), Ok(())),
+            (Medium, Regenerable, Remove, Ok(()), Ok(())),
+            (High, Regenerable, Remove, Ok(()), Ok(())),
             (
                 Low,
                 NotRegenerable,
-                MoveToTrash,
+                Remove,
                 Err(Exclusion::NotRegenerable),
                 Ok(()),
             ),
             (
                 High,
                 NotRegenerable,
-                MoveToTrash,
+                Remove,
                 Err(Exclusion::NotRegenerable),
                 Ok(()),
             ),
@@ -384,27 +381,20 @@ mod tests {
                 Low,
                 Regenerable,
                 InspectOnly,
-                Err(Exclusion::NotMovedToTrash),
-                Err(Exclusion::NotMovedToTrash),
-            ),
-            (
-                Low,
-                Regenerable,
-                PermanentDelete,
-                Err(Exclusion::NotMovedToTrash),
-                Err(Exclusion::NotMovedToTrash),
+                Err(Exclusion::NotRemovable),
+                Err(Exclusion::NotRemovable),
             ),
             (
                 Medium,
                 Regenerable,
                 managed,
-                Err(Exclusion::NotMovedToTrash),
-                Err(Exclusion::NotMovedToTrash),
+                Err(Exclusion::NotRemovable),
+                Err(Exclusion::NotRemovable),
             ),
             (
                 Protected,
                 Regenerable,
-                MoveToTrash,
+                Remove,
                 Err(Exclusion::Protected),
                 Err(Exclusion::Protected),
             ),
@@ -420,8 +410,8 @@ mod tests {
                 High,
                 NotRegenerable,
                 InspectOnly,
-                Err(Exclusion::NotMovedToTrash),
-                Err(Exclusion::NotMovedToTrash),
+                Err(Exclusion::NotRemovable),
+                Err(Exclusion::NotRemovable),
             ),
         ];
         for (risk, regenerability, strategy, without, with) in cases {
@@ -434,14 +424,13 @@ mod tests {
     #[test]
     fn never_cleanable_candidates_are_not_selected_with_every_option_on() {
         let candidates = [
-            candidate(Protected, Regenerable, MoveToTrash),
+            candidate(Protected, Regenerable, Remove),
             candidate(
                 Low,
                 Regenerable,
                 ManagedOperation(ManagedAction::EmptyTrash),
             ),
             candidate(Low, Regenerable, InspectOnly),
-            candidate(Low, Regenerable, PermanentDelete),
             candidate(High, NotRegenerable, InspectOnly),
         ];
         let named = Filter {
@@ -456,10 +445,9 @@ mod tests {
                 selection.excluded,
                 [
                     (0, Exclusion::Protected),
-                    (1, Exclusion::NotMovedToTrash),
-                    (2, Exclusion::NotMovedToTrash),
-                    (3, Exclusion::NotMovedToTrash),
-                    (4, Exclusion::NotMovedToTrash),
+                    (1, Exclusion::NotRemovable),
+                    (2, Exclusion::NotRemovable),
+                    (3, Exclusion::NotRemovable),
                 ]
             );
         }
@@ -468,12 +456,12 @@ mod tests {
     #[test]
     fn default_selection_is_low_only() {
         let candidates = [
-            candidate(Low, Regenerable, MoveToTrash),
-            candidate(Medium, Regenerable, MoveToTrash),
-            candidate(High, Regenerable, MoveToTrash),
-            candidate(Low, NotRegenerable, MoveToTrash),
+            candidate(Low, Regenerable, Remove),
+            candidate(Medium, Regenerable, Remove),
+            candidate(High, Regenerable, Remove),
+            candidate(Low, NotRegenerable, Remove),
             candidate(Low, Regenerable, InspectOnly),
-            candidate(Protected, Regenerable, MoveToTrash),
+            candidate(Protected, Regenerable, Remove),
         ];
         let selection = select(&candidates, &Filter::default_for_clean());
         assert_eq!(selection.selected, [0]);
@@ -481,19 +469,16 @@ mod tests {
         // Only what matched the filter is reported as excluded: the Low ones.
         assert_eq!(
             selection.excluded,
-            [
-                (3, Exclusion::NotRegenerable),
-                (4, Exclusion::NotMovedToTrash)
-            ]
+            [(3, Exclusion::NotRegenerable), (4, Exclusion::NotRemovable)]
         );
     }
 
     #[test]
     fn a_selection_holds_only_the_risk_levels_asked_for() {
         let candidates = [
-            candidate(Low, Regenerable, MoveToTrash),
-            candidate(Medium, Regenerable, MoveToTrash),
-            candidate(High, Regenerable, MoveToTrash),
+            candidate(Low, Regenerable, Remove),
+            candidate(Medium, Regenerable, Remove),
+            candidate(High, Regenerable, Remove),
         ];
         for (levels, selected, includes_high) in [
             (vec![Low], vec![0], false),
@@ -514,7 +499,7 @@ mod tests {
     fn high_is_flagged_only_when_a_high_candidate_is_selected() {
         // Asked for, but the only High candidate is inspect only.
         let candidates = [
-            candidate(Low, Regenerable, MoveToTrash),
+            candidate(Low, Regenerable, Remove),
             candidate(High, Regenerable, InspectOnly),
         ];
         let selection = select(&candidates, &only(&[Low, High]));
@@ -525,8 +510,8 @@ mod tests {
     #[test]
     fn not_regenerable_needs_the_opt_in() {
         let candidates = [
-            candidate(Low, NotRegenerable, MoveToTrash),
-            candidate(Low, Regenerable, MoveToTrash),
+            candidate(Low, NotRegenerable, Remove),
+            candidate(Low, Regenerable, Remove),
         ];
         let without = select(&candidates, &Filter::default_for_clean());
         assert_eq!(without.selected, [1]);
@@ -626,13 +611,13 @@ mod tests {
     fn listing_matches_every_candidate_protected_included() {
         for c in [
             candidate(Protected, NotRegenerable, InspectOnly),
-            candidate(High, Regenerable, PermanentDelete),
-            candidate(Low, Regenerable, MoveToTrash),
+            candidate(High, Regenerable, InspectOnly),
+            candidate(Low, Regenerable, Remove),
         ] {
             assert!(matches(&c, &Filter::listing()));
         }
         // `matches` ignores cleanability: a listing shows what a cleanup would leave out.
-        let logs = candidate(Low, NotRegenerable, MoveToTrash);
+        let logs = candidate(Low, NotRegenerable, Remove);
         assert!(matches(&logs, &Filter::default_for_clean()));
     }
 
@@ -749,11 +734,11 @@ mod tests {
     #[test]
     fn selection_names_the_selected_items_that_needed_the_opt_in() {
         let candidates = [
-            candidate(Low, NotRegenerable, MoveToTrash),
-            candidate(Low, Regenerable, MoveToTrash),
-            candidate(High, NotRegenerable, MoveToTrash),
+            candidate(Low, NotRegenerable, Remove),
+            candidate(Low, Regenerable, Remove),
+            candidate(High, NotRegenerable, Remove),
             candidate(Low, NotRegenerable, InspectOnly),
-            candidate(Protected, NotRegenerable, MoveToTrash),
+            candidate(Protected, NotRegenerable, Remove),
         ];
         // Only the first and third are cleanable through the opt-in; the last two are never
         // cleanable, so the opt-in is not what keeps them out.
@@ -787,18 +772,17 @@ mod tests {
     #[test]
     fn select_among_never_returns_what_may_not_be_cleaned() {
         let candidates = [
-            candidate(Low, Regenerable, MoveToTrash),
-            candidate(Protected, Regenerable, MoveToTrash),
+            candidate(Low, Regenerable, Remove),
+            candidate(Protected, Regenerable, Remove),
             candidate(
                 Medium,
                 Regenerable,
                 ManagedOperation(ManagedAction::DockerPrune),
             ),
             candidate(Low, Regenerable, InspectOnly),
-            candidate(Low, Regenerable, PermanentDelete),
-            candidate(Low, NotRegenerable, MoveToTrash),
-            candidate(High, Regenerable, MoveToTrash),
-            candidate(Medium, Regenerable, MoveToTrash),
+            candidate(Low, NotRegenerable, Remove),
+            candidate(High, Regenerable, Remove),
+            candidate(Medium, Regenerable, Remove),
         ];
         let all: Vec<usize> = (0..candidates.len()).collect();
 
@@ -814,26 +798,25 @@ mod tests {
             );
         }
         let without = select_among(&candidates, &all, false);
-        assert_eq!(without.selected, [0, 6, 7]);
+        assert_eq!(without.selected, [0, 5, 6]);
         assert!(without.includes_high);
         assert_eq!(without.not_regenerable, Vec::<usize>::new());
         assert_eq!(
             without.excluded,
             [
                 (1, Exclusion::Protected),
-                (2, Exclusion::NotMovedToTrash),
-                (3, Exclusion::NotMovedToTrash),
-                (4, Exclusion::NotMovedToTrash),
-                (5, Exclusion::NotRegenerable),
+                (2, Exclusion::NotRemovable),
+                (3, Exclusion::NotRemovable),
+                (4, Exclusion::NotRegenerable),
             ]
         );
         let with = select_among(&candidates, &all, true);
-        assert_eq!(with.selected, [0, 5, 6, 7]);
-        assert_eq!(with.not_regenerable, [5]);
+        assert_eq!(with.selected, [0, 4, 5, 6]);
+        assert_eq!(with.not_regenerable, [4]);
 
         // Only what was picked is considered; order, repeats and stale indices do not matter.
-        let some = select_among(&candidates, &[7, 0, 99, 1, 0], true);
-        assert_eq!(some.selected, [0, 7]);
+        let some = select_among(&candidates, &[6, 0, 99, 1, 0], true);
+        assert_eq!(some.selected, [0, 6]);
         assert_eq!(some.excluded, [(1, Exclusion::Protected)]);
         assert!(!some.includes_high);
         assert_eq!(select_among(&candidates, &[], true), Selection::default());
@@ -846,16 +829,13 @@ mod tests {
     fn exclusion_reason_is_precise_per_strategy() {
         let reason = |c: &JunkCandidate, include| exclusion_reason(c, include);
 
-        assert_eq!(
-            reason(&candidate(Low, Regenerable, MoveToTrash), false),
-            None
-        );
+        assert_eq!(reason(&candidate(Low, Regenerable, Remove), false), None);
         assert_eq!(
             reason(&candidate(Protected, Regenerable, InspectOnly), true).unwrap(),
             "Protected: shift-out never cleans it."
         );
 
-        let logs = candidate(Low, NotRegenerable, MoveToTrash);
+        let logs = candidate(Low, NotRegenerable, Remove);
         assert!(
             reason(&logs, false)
                 .unwrap()
@@ -863,17 +843,16 @@ mod tests {
         );
         assert_eq!(reason(&logs, true), None);
 
-        // The three strategies `Exclusion::NotMovedToTrash` folds each have their own text.
+        // The strategies `Exclusion::NotRemovable` folds each have their own text.
         let docker = candidate(
             Medium,
             Regenerable,
             ManagedOperation(ManagedAction::DockerPrune),
         );
         let inspect = candidate(Low, Regenerable, InspectOnly);
-        let permanent = candidate(Low, Regenerable, PermanentDelete);
-        let texts: Vec<String> = [&docker, &inspect, &permanent]
+        let texts: Vec<String> = [&docker, &inspect]
             .map(|c| {
-                assert_eq!(cleanability(c, true), Err(Exclusion::NotMovedToTrash));
+                assert_eq!(cleanability(c, true), Err(Exclusion::NotRemovable));
                 reason(c, true).unwrap()
             })
             .into();
@@ -883,8 +862,7 @@ mod tests {
             texts[0]
         );
         assert!(texts[1].starts_with("Inspect only"), "{}", texts[1]);
-        assert!(texts[2].contains("deleted permanently"), "{}", texts[2]);
-        assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
+        assert!(!texts[0].contains("Trash"), "{}", texts[0]);
 
         // Every managed item names its own command.
         for action in [

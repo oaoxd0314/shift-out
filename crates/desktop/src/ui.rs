@@ -155,7 +155,10 @@ pub fn risk_color(risk: RiskLevel) -> Rgba {
 
 pub fn outcome_color(outcome: &ItemOutcome) -> Rgba {
     rgb(match outcome {
-        ItemOutcome::Trashed | ItemOutcome::WouldTrash => SUCCESS,
+        ItemOutcome::Deleted
+        | ItemOutcome::WouldDelete
+        | ItemOutcome::Trashed
+        | ItemOutcome::WouldTrash => SUCCESS,
         ItemOutcome::Failed(_) => DANGER,
         ItemOutcome::Skipped(_) | ItemOutcome::NotExecuted(_) => WARNING,
     })

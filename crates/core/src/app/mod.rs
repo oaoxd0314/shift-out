@@ -1,16 +1,18 @@
 //! The application layer: every decision both clients share. Which candidates may be cleaned,
 //! how filters select them, how the user's rules file is loaded and edited, when a scan is
-//! saved and forgotten, how a tree splits into storage categories, and where the app's data
+//! saved and forgotten, how a cleanup is run, recorded and summed up, how a tree splits into storage categories, and where the app's data
 //! lives. The CLI and the desktop app are two presentations of this module; neither decides
 //! any of this itself. See `spec/architecture.md`.
 
 pub mod categories;
+pub mod cleanup;
 pub mod paths;
 pub mod rules;
 pub mod scan;
 pub mod selection;
 
 pub use categories::{Category, CategoryError, Entry, Folder, MAX_FOLDERS, Rest, Usage, breakdown};
+pub use cleanup::{CleanupRun, Summary, Tally, run_cleanup, summarize};
 pub use paths::DataPaths;
 pub use rules::{EditOutcome, IgnorePathError, RuleEdit, RuleEditError, Rules, ignore_form};
 pub use scan::{
