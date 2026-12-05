@@ -433,16 +433,42 @@ fn expand(path: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// True if `target`, an expanded rule target or a path a rule matched, is somewhere no rule
+/// may reach: `/`, `home` itself, a personal folder in `home` or anything inside one, and for
+/// `children_of` also `Library` in `home`. Loading a rule applies the same list to targets
+/// written with `~`; here `home` is known, so a target written as an absolute path is covered
+/// too. Compared without regard to letter case, as written and as resolved on disk.
+fn is_forbidden_target(target: &Path, children_of: bool, home: &Path) -> bool {
+    let spellings = |path: &Path| [fold(path), fold(&resolve(path))];
+    let homes = spellings(home);
+    spellings(target).iter().any(|target| {
+        target == Path::new("/")
+            || homes.iter().any(|home| {
+                target == home
+                    || (children_of && *target == home.join("library"))
+                    || FORBIDDEN_HOME_DIRS
+                        .iter()
+                        .any(|dir| target.starts_with(home.join(dir.to_lowercase())))
+            })
+    })
+}
+
 /// Apply `rules` to `tree`. `~` in rule paths expands to `home`.
 /// Returns at most one candidate per node, never a candidate nested in another,
 /// sorted by estimated bytes descending. Candidates touching a user-ignored path are dropped.
+/// A rule whose target is a forbidden location (`is_forbidden_target`) yields nothing, and no
+/// rule yields a candidate at such a location.
 pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidate> {
     // Every rule that hit each node, in rule order.
     let mut hits: BTreeMap<NodeId, Vec<&Rule>> = BTreeMap::new();
     for rule in rules.rules.iter().filter(|rule| rule.enabled) {
         match &rule.target {
             Match::Path(path) => {
-                if let Some(id) = tree.find(&expand(path, home)) {
+                let path = expand(path, home);
+                if is_forbidden_target(&path, false, home) {
+                    continue;
+                }
+                if let Some(id) = tree.find(&path) {
                     hits.entry(id).or_default().push(rule);
                 }
             }
@@ -451,7 +477,11 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 exclude,
                 subpath,
             } => {
-                let Some(dir) = tree.find(&expand(dir, home)) else {
+                let dir = expand(dir, home);
+                if is_forbidden_target(&dir, true, home) {
+                    continue;
+                }
+                let Some(dir) = tree.find(&dir) else {
                     continue;
                 };
                 for &child in tree.children(dir) {
@@ -462,7 +492,9 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                         Some(subpath) => tree.find(&tree.path_of(child).join(subpath)),
                         None => Some(child),
                     };
-                    if let Some(id) = target {
+                    if let Some(id) = target
+                        && !is_forbidden_target(&tree.path_of(id), false, home)
+                    {
                         hits.entry(id).or_default().push(rule);
                     }
                 }

@@ -830,3 +830,350 @@ fn cleaner_item_without_identity_is_skipped() {
     assert!(skip_reason(&report).contains("cannot verify"));
     assert!(file.exists());
 }
+
+// --- letter case: macOS volumes are case-insensitive by default ---
+
+const DENIED_REASON: &str = "path is a protected system or home location";
+
+/// The letter-case tests only mean something where another spelling names the same file.
+/// On a case-sensitive volume they fail here, loudly, instead of passing without testing anything.
+fn assert_case_insensitive_volume(dir: &Path) {
+    fs::write(dir.join("CaseProbe"), b"").unwrap();
+    assert!(
+        dir.join("caseprobe").symlink_metadata().is_ok(),
+        "the volume holding {dir:?} is case-sensitive: the cleaner's letter-case tests cannot \
+         run here (they need a case-insensitive volume, the macOS default)"
+    );
+}
+
+/// tmp/home holding every denylisted home folder and `Library`, each with a file inside.
+/// Returns the canonical tmp and the folder names.
+fn fake_home_with_every_denylisted_folder(tmp: &TempDir) -> (PathBuf, Vec<&'static str>) {
+    let tmp = tmp.path().canonicalize().unwrap();
+    assert_case_insensitive_volume(&tmp);
+    let names: Vec<&str> = HOME_PREFIX_DENYLIST
+        .iter()
+        .chain(HOME_EXACT_DENYLIST)
+        .copied()
+        .collect();
+    for name in &names {
+        let dir = tmp.join("home").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("keep.txt"), b"precious").unwrap();
+    }
+    (tmp, names)
+}
+
+/// A plan item for what is on disk at `real`, but with its path spelled as `spelled`.
+fn item_spelled(spelled: &Path, real: &Path) -> CleanupItem {
+    assert_ne!(spelled, real, "the spelling must differ from the real path");
+    let item = item_for(real);
+    assert_eq!(
+        lstat_identity(spelled).unwrap(),
+        item.identity.unwrap(),
+        "{spelled:?} must name the same file as {real:?}"
+    );
+    CleanupItem {
+        path: spelled.to_path_buf(),
+        ..item
+    }
+}
+
+/// Runs one item for real (not a dry run) and requires it to be refused before the platform
+/// is asked anything.
+fn assert_refused(item: CleanupItem, allowed_root: &Path, home: &Path) {
+    if let Err(leak) = refused(item, allowed_root, home) {
+        panic!("{leak}");
+    }
+}
+
+fn refused(item: CleanupItem, allowed_root: &Path, home: &Path) -> Result<(), String> {
+    let platform = TestPlatform::new();
+    let path = item.path.clone();
+    let report = execute(&plan_of(vec![item]), &platform, allowed_root, home, false);
+    let outcome = &report.results[0].1;
+    let calls = platform.calls.borrow().len();
+    if outcome == &ItemOutcome::Skipped(DENIED_REASON.into()) && calls == 0 {
+        Ok(())
+    } else {
+        Err(format!("{path:?}: {outcome:?}, {calls} platform calls"))
+    }
+}
+
+#[test]
+fn cleaner_denylisted_home_folder_spelled_in_another_case_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, names) = fake_home_with_every_denylisted_folder(&tmp);
+    let home = tmp.join("home");
+
+    // Every spelling is tried, so a failure lists all of the ones that got through.
+    let mut leaks = Vec::new();
+    for name in names {
+        let lower = name.to_lowercase();
+        let upper = name.to_uppercase();
+        let mixed = format!("{}{}", &lower[..1], &upper[1..]);
+        for spelling in [lower, upper, mixed] {
+            let real = home.join(name);
+            // Still there for the next spelling even if this one got it moved away.
+            fs::create_dir_all(&real).unwrap();
+            leaks.extend(refused(item_spelled(&home.join(&spelling), &real), &home, &home).err());
+        }
+        assert_eq!(
+            fs::read(home.join(name).join("keep.txt")).ok(),
+            Some(b"precious".to_vec())
+        );
+    }
+    assert!(leaks.is_empty(), "not refused:\n{}", leaks.join("\n"));
+}
+
+#[test]
+fn cleaner_denylist_comparison_ignores_letter_case() {
+    let homes = [
+        PathBuf::from("/Users/Someone"),
+        PathBuf::from("/Volumes/Data/Homes/Ünï"),
+    ];
+    for path in [
+        "/users",
+        "/USERS",
+        "/system",
+        "/SYSTEM/Library/x",
+        "/sYsTeM/library",
+        "/USR",
+        "/Usr/local/x",
+        "/BIN",
+        "/Bin/sh",
+        "/SBIN",
+        "/Sbin/x",
+        "/applications",
+        "/APPLICATIONS/Foo.app",
+        "/aPPLICATIONS/foo.app/Contents",
+        "/users/someone",
+        "/USERS/SOMEONE",
+        "/users/someone/library",
+        "/Users/Someone/LIBRARY",
+        "/users/SOMEONE/documents",
+        "/Users/Someone/DOCUMENTS/a/b",
+        "/USERS/someone/dEsKtOp/a",
+        "/Users/Someone/downloads/a",
+        "/Users/Someone/PICTURES",
+        "/users/someone/movies/a",
+        "/Users/someone/MUSIC/a",
+        "/volumes/data/homes/üNÏ",
+        "/Volumes/Data/Homes/ÜNÏ/documents/a",
+        "/volumes/DATA/homes/ünï/Library",
+    ] {
+        assert!(is_denylisted(Path::new(path), &homes), "{path}");
+        // The lexical check refuses it whatever the cleanup root is.
+        assert_eq!(
+            check_path(Path::new(path), Path::new("/nowhere"), &homes),
+            Err(DENIED_REASON.to_string()),
+            "{path}"
+        );
+    }
+    for path in [
+        "/users/someone/library/caches",
+        "/USERS/SOMEONE/LIBRARY/CACHES/x",
+        "/Users/Someone/.cache/x",
+        "/users/someone/documentsold/x",
+        "/library/caches/x",
+        "/PRIVATE/var/folders/x",
+        "/usrlocal/x",
+        "/applications2/x",
+        "/users/other/documents/a",
+        "/volumes/data/homes/ünï/library/caches/x",
+    ] {
+        assert!(!is_denylisted(Path::new(path), &homes), "{path}");
+    }
+}
+
+#[test]
+fn cleaner_cleanup_root_spelled_in_another_case_is_skipped() {
+    let root = Path::new("/Volumes/Data/Scan/Root");
+    for path in [
+        "/volumes/data/scan/root",
+        "/VOLUMES/Data",
+        "/Volumes/DATA/scan",
+    ] {
+        assert_eq!(
+            check_path(Path::new(path), root, &[]),
+            Err("path is the cleanup root or one of its ancestors".to_string()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        check_path(Path::new("/volumes/data/scan/root/x"), root, &[]),
+        Ok(())
+    );
+}
+
+#[test]
+fn cleaner_on_disk_name_is_found_by_identity_not_by_the_given_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    assert_case_insensitive_volume(&tmp);
+    let dir = tmp.join("dir");
+    let other = tmp.join("other");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(dir.join("MixedCase.bin"), b"x").unwrap();
+
+    for spelled in ["MixedCase.bin", "mixedcase.bin", "MIXEDCASE.BIN"] {
+        assert_eq!(
+            on_disk_names(&dir, &dir.join(spelled)),
+            Ok(vec!["MixedCase.bin".into()])
+        );
+    }
+
+    // Every name of a hard-linked file is reported, so each one is checked.
+    fs::hard_link(dir.join("MixedCase.bin"), dir.join("second-name")).unwrap();
+    let mut names = on_disk_names(&dir, &dir.join("mixedcase.bin")).unwrap();
+    names.sort();
+    assert_eq!(names, ["MixedCase.bin", "second-name"]);
+
+    // Not listed in the directory that was read: unknown, which the cleaner turns into a skip.
+    assert_eq!(
+        on_disk_names(&other, &dir.join("MixedCase.bin")),
+        Err("on-disk name cannot be determined".to_string())
+    );
+    assert_eq!(
+        on_disk_names(&dir, &dir.join("missing")),
+        Err("no longer exists".to_string())
+    );
+}
+
+#[test]
+fn cleaner_item_whose_on_disk_name_cannot_be_read_is_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let dir = tmp.join("locked");
+    let file = dir.join("blob");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&file, b"junk").unwrap();
+    let item = item_for(&file);
+    // Searchable but not listable: the file can be reached, its name on disk cannot be read.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let platform = TestPlatform::new();
+
+    let report = execute(
+        &plan_of(vec![item]),
+        &platform,
+        &tmp,
+        Path::new(NO_HOME),
+        false,
+    );
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        skip_reason(&report).starts_with("on-disk name cannot be determined"),
+        "{:?}",
+        report.results[0].1
+    );
+    assert!(platform.calls.borrow().is_empty());
+    assert!(file.exists());
+}
+
+#[test]
+fn cleaner_home_itself_spelled_in_another_case_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _names) = fake_home_with_every_denylisted_folder(&tmp);
+    let home = tmp.join("home");
+
+    for spelling in ["HOME", "Home", "hOmE"] {
+        assert_refused(item_spelled(&tmp.join(spelling), &home), &tmp, &home);
+        assert!(home.join("Documents/keep.txt").exists());
+    }
+}
+
+#[test]
+fn cleaner_denylist_holds_when_an_intermediate_component_is_spelled_in_another_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, names) = fake_home_with_every_denylisted_folder(&tmp);
+    let home = tmp.join("home");
+
+    for name in names {
+        let real = home.join(name);
+        // Home in another case, the folder as it is on disk.
+        assert_refused(
+            item_spelled(&tmp.join("hOmE").join(name), &real),
+            &tmp,
+            &home,
+        );
+        // Home and the folder both in another case.
+        assert_refused(
+            item_spelled(&tmp.join("HOME").join(name.to_lowercase()), &real),
+            &tmp,
+            &home,
+        );
+        // Something inside the folder, reached through another spelling of the folder.
+        if HOME_PREFIX_DENYLIST.contains(&name) {
+            let inside = real.join("keep.txt");
+            for spelled in [
+                home.join(name.to_uppercase()).join("keep.txt"),
+                home.join(name.to_lowercase()).join("KEEP.TXT"),
+                tmp.join("Home").join(name.to_lowercase()).join("keep.txt"),
+            ] {
+                assert_refused(item_spelled(&spelled, &inside), &tmp, &home);
+            }
+        }
+        assert_eq!(fs::read(real.join("keep.txt")).unwrap(), b"precious");
+    }
+}
+
+#[test]
+fn cleaner_denylist_holds_for_spellings_that_lowercasing_does_not_equate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _names) = fake_home_with_every_denylisted_folder(&tmp);
+    let home = tmp.join("home");
+    // The file system equates the long s (U+017F) with `s` and the Kelvin sign (U+212A) with
+    // `k`; `to_lowercase` leaves the long s alone. The on-disk name settles it.
+    for (spelling, name) in [
+        ("De\u{17f}ktop", "Desktop"),
+        ("Mu\u{17f}ic", "Music"),
+        ("Picture\u{17f}", "Pictures"),
+        ("Des\u{212a}top", "Desktop"),
+    ] {
+        let spelled = home.join(spelling);
+        assert!(
+            spelled.symlink_metadata().is_ok(),
+            "this volume does not equate {spelling} with {name}: this test cannot run here"
+        );
+        assert_refused(item_spelled(&spelled, &home.join(name)), &home, &home);
+        assert_refused(
+            item_spelled(&spelled.join("keep.txt"), &home.join(name).join("keep.txt")),
+            &home,
+            &home,
+        );
+    }
+}
+
+#[test]
+fn cleaner_legitimate_item_spelled_in_another_case_is_still_trashed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, _names) = fake_home_with_every_denylisted_folder(&tmp);
+    let home = tmp.join("home");
+    let real = home.join("Library").join("Caches").join("blob");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+
+    for spelled in [
+        home.join("Library").join("Caches").join("BLOB"),
+        home.join("library").join("caches").join("blob"),
+        tmp.join("HOME").join("LIBRARY").join("CACHES").join("Blob"),
+    ] {
+        fs::write(&real, b"junk").unwrap();
+        let item = item_spelled(&spelled, &real);
+
+        let platform = TestPlatform::new();
+        let dry = execute(&plan_of(vec![item.clone()]), &platform, &tmp, &home, true);
+        assert_eq!(outcomes(&dry), [&ItemOutcome::WouldTrash], "{spelled:?}");
+        assert!(real.exists());
+
+        let platform = TestPlatform::new();
+        let report = execute(&plan_of(vec![item]), &platform, &tmp, &home, false);
+        assert_eq!(outcomes(&report), [&ItemOutcome::Trashed], "{spelled:?}");
+        assert!(!real.exists());
+        // The platform is asked about the path exactly as the plan spells it.
+        assert_eq!(*platform.calls.borrow(), [spelled.clone(), spelled.clone()]);
+    }
+}

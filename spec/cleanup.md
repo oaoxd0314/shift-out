@@ -85,7 +85,7 @@ pub fn execute(
 1. 風險不是 Protected。
 2. 處理方式是 `MoveToTrash`。
 3. 路徑的字面檢查：是絕對路徑、不含 `..`、不是 `allowed_root` 本身或它的祖先、不在 denylist。
-4. 位置檢查：項目的 parent 解析 symlink 後的真實位置必須在 `allowed_root` 的真實位置底下，並對真實位置再查一次 denylist。這一步擋掉 parent 被換成指向別處的 symlink。
+4. 位置檢查：項目的 parent 解析 symlink 後的真實位置必須在 `allowed_root` 的真實位置底下，並對真實位置再查兩次 denylist：一次用「真實 parent + 路徑裡寫的最後一段」，一次用「真實 parent + 項目在磁碟上的名稱」。這一步擋掉 parent 被換成指向別處的 symlink，也擋掉最後一段用另一種寫法指到受保護資料夾的路徑。
 5. Identity 檢查：項目還在、device ID 與 inode 和掃描時相同、類型（檔案、目錄、symlink）和掃描時相同。掃描時沒有記到 identity 的項目直接跳過。
 
 任何一項不符就跳過該項目（`Skipped`）並回報原因。
@@ -98,6 +98,10 @@ Denylist 寫死在程式裡，規則、使用者規則檔與 plan 都無法覆�
 | 本身與底下所有內容 | `/System`、`/usr`、`/bin`、`/sbin`、`/Applications`、`~/Documents`、`~/Desktop`、`~/Downloads`、`~/Pictures`、`~/Movies`、`~/Music` |
 
 Home 同時以傳入的路徑與解析 symlink 後的路徑比對。
+
+Denylist 的每一次比對（完全相符與 prefix、系統路徑與 home 路徑、字面檢查與位置檢查）都不分大小寫：路徑的每一段先轉成小寫再比。macOS 的 volume 預設不分大小寫，`~/documents` 與 `~/Documents` 是同一個資料夾。在區分大小寫的 volume 上，只有大小寫不同的另一個資料夾也會被拒絕。`allowed_root` 本身與祖先的檢查同樣不分大小寫。
+
+項目在磁碟上的名稱不取自 plan 裡的路徑：讀取真實 parent 的目錄內容，找出 device ID 與 inode 和項目相同的那一筆（比對時不跟隨 symlink），用它的名稱。檔案系統視為相同、但轉小寫後不同的寫法（Unicode 正規化形式不同、`ſ` 與 `s`）因此也會比對到 denylist。同一個目錄裡有多個名稱指向同一個 inode（hard link）時，每個名稱都要通過 denylist。找不到名稱（目錄無法讀取、項目是 mount point、項目在檢查途中被移走）就跳過該項目並回報原因；項目已經不存在時回報它不存在。
 
 重新驗證與移到垃圾桶都是以路徑操作，兩者之間仍有一段很短的時間差。
 
@@ -148,6 +152,9 @@ Home 同時以傳入的路徑與解析 symlink 後的路徑比對。
 - 清除範圍超出掃描根目錄；掃描根目錄本身與它的祖先
 - Protected 項目
 - Denylist 的每一條，包含經過 symlink 的寫法
+- Denylist 裡的每個 home 資料夾與 home 本身換成另一種大小寫（最後一段、中間任何一段）；系統路徑的各種大小寫；檔案系統視為相同但轉小寫後不同的寫法
+- 不在 denylist 的項目用另一種大小寫的路徑仍會被移到垃圾桶
+- 磁碟上的名稱讀不到的項目被跳過
 - 沒有 identity 的項目
 - 父子目錄重疊選取
 - 一個項目失敗不影響其他項目

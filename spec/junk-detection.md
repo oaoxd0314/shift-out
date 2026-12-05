@@ -99,6 +99,8 @@ requires_confirmation = true
 
 上面的資料夾名稱（`Documents`、`Library` 等）不分大小寫比對，`~/documents/x` 與 `~/DOCUMENTS` 同樣被拒絕。
 
+載入時還不知道 home 在哪裡，所以寫成絕對路徑的目標（例如 `/Users/<name>/Documents/x`）在 `detect` 展開 `~` 之後用同一份清單再檢查一次：目標落在上述位置的規則不產生任何候選項目，任何規則比對到的路徑落在 home 本身或上述個人資料夾裡時也不產生候選項目；比對不分大小寫，並同時比對寫法與解析 symlink 後的位置。
+
 ## 候選項目
 
 ```rust
