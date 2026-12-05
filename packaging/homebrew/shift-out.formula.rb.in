@@ -2,7 +2,6 @@ class ShiftOut < Formula
   desc "Find and clear what fills macOS System Data"
   homepage "https://github.com/oaoxd0314/shift-out"
   url "https://github.com/oaoxd0314/shift-out/releases/download/v@VERSION@/shift-out-aarch64-apple-darwin.tar.gz"
-  version "@VERSION@"
   sha256 "@CLI_SHA256@"
 
   depends_on arch: :arm64
