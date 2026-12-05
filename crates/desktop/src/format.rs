@@ -15,17 +15,7 @@ pub const INCLUDE_NOT_REGENERABLE: &str = "Include items that cannot be regenera
 
 /// Decimal units, like Finder and the macOS storage settings.
 pub fn human(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1000.0;
-    let mut unit = 0;
-    while value >= 999.95 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
+    app::human_size(bytes)
 }
 
 /// A share of 0..=1 as a percentage with one decimal, like the CLI's `scan`.
@@ -107,6 +97,29 @@ pub fn strategy_text(strategy: CleanupStrategy) -> String {
     }
 }
 
+/// The size lines of the detail panel, as (label, value): what removing the candidate is
+/// estimated to free, its size on disk, and, when the two differ, the core's sentence about
+/// the difference.
+pub fn size_lines(candidate: &JunkCandidate) -> Vec<(&'static str, String)> {
+    let mut lines = vec![
+        ("Reclaimable", human(app::reclaimable_bytes(candidate))),
+        ("Size on disk", human(app::size_on_disk_bytes(candidate))),
+    ];
+    lines.extend(app::shared_explanation(candidate).map(|text| ("Shared", text)));
+    lines
+}
+
+/// The closing line of the Review screen: how many of the `listed` items the dry run says
+/// would go, and the estimate of what that frees.
+pub fn review_total(would: Tally, listed: usize) -> String {
+    format!(
+        "{} of {} would be deleted permanently, estimated to free {}.",
+        would.items,
+        items(listed),
+        human(would.bytes)
+    )
+}
+
 /// Why `candidate` cannot be selected: the core's sentence, followed by where this app's
 /// switch is when the switch is the way out. `None` when it can be selected.
 pub fn not_selectable_text(
@@ -162,7 +175,7 @@ pub fn remove_label(count: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmText {
     pub title: String,
-    /// What a permanent deletion means, with the total size.
+    /// The estimate of what the deletion frees, and what a permanent deletion means.
     pub body: String,
     /// One line per warning of the review, repeated here.
     pub warnings: Vec<String>,
@@ -192,7 +205,7 @@ pub fn confirm_text(would: Tally, warnings: Warnings) -> ConfirmText {
     ConfirmText {
         title: format!("Delete {} permanently?", items(would.items)),
         body: format!(
-            "{} in total. The items are deleted for good: they do not go to the Trash and cannot be restored.",
+            "Estimated to free {}. The items are deleted for good: they do not go to the Trash and cannot be restored.",
             human(would.bytes)
         ),
         warnings: lines,
@@ -275,7 +288,7 @@ mod tests {
         assert_eq!(plain.title, "Delete 12 items permanently?");
         assert_eq!(
             plain.body,
-            "3.4 GB in total. The items are deleted for good: they do not go to the Trash and cannot be restored."
+            "Estimated to free 3.4 GB. The items are deleted for good: they do not go to the Trash and cannot be restored."
         );
         assert!(plain.warnings.is_empty());
         assert_eq!(
@@ -315,6 +328,66 @@ mod tests {
         );
         assert_eq!(remove_label(12), "Remove 12 items…");
         assert_eq!(remove_label(1), "Remove 1 item…");
+    }
+
+    fn sized(estimate: Option<u64>, on_disk: u64) -> JunkCandidate {
+        JunkCandidate {
+            node_id: 0,
+            path: "/x".into(),
+            rule_id: "r".into(),
+            rule_name: "R".into(),
+            category: shift_out_core::model::JunkCategory::Cache,
+            risk: RiskLevel::Low,
+            reasons: Vec::new(),
+            side_effect: String::new(),
+            regenerability: Regenerability::Regenerable,
+            estimated_reclaimable_bytes: estimate,
+            size_on_disk_bytes: on_disk,
+            cleanup_strategy: CleanupStrategy::Remove,
+        }
+    }
+
+    #[test]
+    fn size_lines_show_both_sizes_and_the_explanation_only_when_they_differ() {
+        // Part of the folder is hard-linked from outside it: both numbers, then the core's
+        // sentence about the difference.
+        let shared = sized(Some(1_200_000_000), 4_700_000_000);
+        assert_eq!(
+            size_lines(&shared),
+            [
+                ("Reclaimable", "1.2 GB".to_string()),
+                ("Size on disk", "4.7 GB".to_string()),
+                (
+                    "Shared",
+                    "3.5 GB is shared with files outside this item through hard links and stays on disk."
+                        .to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            size_lines(&shared)[2].1,
+            app::shared_explanation(&shared).unwrap()
+        );
+        // An ordinary candidate: the two sizes, equal, and nothing to explain.
+        assert_eq!(
+            size_lines(&sized(Some(2_500_000), 2_500_000)),
+            [
+                ("Reclaimable", "2.5 MB".to_string()),
+                ("Size on disk", "2.5 MB".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_total_is_worded_as_an_estimate() {
+        let would = Tally {
+            items: 2,
+            bytes: 3_400_000_000,
+        };
+        assert_eq!(
+            review_total(would, 3),
+            "2 of 3 items would be deleted permanently, estimated to free 3.4 GB."
+        );
     }
 
     #[test]

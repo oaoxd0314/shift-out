@@ -25,5 +25,6 @@ pub use scan::{
 pub use selection::{
     Exclusion, Filter, RiskError, RiskFilter, Selection, SizeError, UnknownRule, cleanability,
     exclusion_reason, is_not_regenerable, managed_command, matches, parse_risk_level, parse_risks,
-    parse_size, reclaimable_bytes, select, select_among, validate_rule_ids,
+    parse_size, reclaimable_bytes, select, select_among, shared_bytes, shared_explanation,
+    size_on_disk_bytes, human_size, validate_rule_ids,
 };

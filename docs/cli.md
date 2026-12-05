@@ -111,16 +111,31 @@ shift-out junk [OPTIONS] [PATH]
 | `--include-not-regenerable` | none | Not counted | Count items that cannot be recreated (for example logs) in the closing line about what `shift-out clean` would delete. The list itself always shows them. |
 | `--saved-scan` | none | Always scan | Use the scan saved for this directory instead of scanning again, when there is one. See [Saved scans](#saved-scans). |
 
-The estimated reclaimable size of a candidate is the allocated size of everything in it, without the files that have a hard link outside it: removing the candidate does not free those. It can be smaller than the size `scan` shows for the same folder.
+A candidate has two sizes:
 
-Each candidate is shown with its estimated reclaimable size, risk, rule name and path, followed by:
+- Its **estimated reclaimable size** is what removing it frees: the allocated size of everything in it, without the files that have a hard link outside it, because removing the candidate does not free those. This is the number in the `RECLAIM` column, and the one `--min-size`, the sort order and every total use.
+- Its **size on disk** is the allocated size of everything in it, the size `scan` shows for the same folder.
 
+Each candidate is shown with its estimated reclaimable size (the `RECLAIM` column), risk, rule name and path, followed by:
+
+- `on disk`: present only when the size on disk is larger than the estimate, in the form `on disk: <size> (<shared> shared through hard links, stays on disk)`. `<shared>` is the difference between the two sizes.
 - `why`: the reason it is listed.
 - `effect`: what removing it costs you.
 - `cleanup`: how it is cleaned. `remove its files` is the only kind `clean` handles.
 - `not selectable`: present when `clean` does not select the item, with the reason.
 
-After the list come the totals by risk level. When none of `--risk`, `--min-size` and `--rule` is given, a closing line says how many items and how much space `shift-out clean` would delete with its defaults.
+After the list, `Estimated reclaimable by risk:` gives the total of the estimates for each risk level. When none of `--risk`, `--min-size` and `--rule` is given, a closing line says how many items `shift-out clean` would delete with its defaults and how much that is estimated to free.
+
+For example, a cache folder that holds a 300 KB file which a project folder also links to:
+
+```text
+   RECLAIM  RISK       RULE                        PATH
+   20.5 KB  low        App Caches                  ~/Library/Caches/com.example.shared
+            on disk: 323.6 KB (303.1 KB shared through hard links, stays on disk)
+            why:     Per-app cache folder in ~/Library/Caches
+            effect:  Quit the app first; it rebuilds its cache on next launch, which may be slower
+            cleanup: remove its files
+```
 
 Notes:
 
@@ -131,7 +146,7 @@ Notes:
 - With `--include-not-regenerable`, items that cannot be recreated lose their `not selectable` line, because `clean` with the same option selects them.
 - When a filter is given, a `Filters:` line above the list repeats it.
 
-With `--json`, the output is an array with one object per candidate. Each object has the keys `path`, `rule_id`, `rule_name`, `category`, `risk`, `reasons`, `side_effect`, `regenerability`, `estimated_reclaimable_bytes` (a number, or `null` when unknown) and `cleanup_strategy`. The saved-scan notice and the unreadable-locations warning are written to standard error.
+With `--json`, the output is an array with one object per candidate. Each object has the keys `path`, `rule_id`, `rule_name`, `category`, `risk`, `reasons`, `side_effect`, `regenerability`, `estimated_reclaimable_bytes` (a number, or `null` when unknown), `size_on_disk_bytes` (a number), `shared_bytes` (a number: `size_on_disk_bytes` minus `estimated_reclaimable_bytes`, or 0 when the estimate is unknown) and `cleanup_strategy`. The saved-scan notice and the unreadable-locations warning are written to standard error.
 
 Examples:
 
@@ -179,12 +194,14 @@ Items that cannot be recreated (for example logs) are selected only with `--incl
 
 Dry run (without `--execute`):
 
-- Lists each selected item as `would delete` (with `--trash`: `would trash`), with its reason and side effect, and the total. Nothing in the scanned directory is changed.
+- Lists each selected item as `would delete` (with `--trash`: `would trash`), with its estimated reclaimable size, its reason and side effect. An item whose size on disk is larger than the estimate has the same `on disk:` line as in `shift-out junk`. Nothing in the scanned directory is changed.
+- The closing line gives the total as an estimate: `N of M item(s) would be deleted permanently, estimated to free <size>.` With `--trash`: `N of M item(s) would be moved to the Trash, estimated to free <size> once the Trash is emptied.`
 - The run is recorded in the history database with the mode `dry-run`.
 
 Real run (with `--execute`):
 
 - Prints the plan, then a warning, then asks you to type `yes`. Any other answer aborts and changes nothing. `--yes` skips the prompt.
+- The plan lists each item with its estimated reclaimable size, and the `on disk:` line where the size on disk is larger. Its last line is the total of the estimates: `<size>  estimated to free, N item(s)` (with `--trash`: `estimated to free once the Trash is emptied`).
 - Without `--trash`, the items are deleted permanently: they do not go to the Trash, they cannot be restored, and their space is freed at once.
 - With `--trash`, the items are moved to the Trash. No space is freed until you empty the Trash. `--trash` also applies to a dry run, which then reports what would be moved.
 - Each item is checked again right before it is removed. An item that is gone, that was replaced since the scan, or that resolves to a location outside `PATH` is skipped, and the result says why.

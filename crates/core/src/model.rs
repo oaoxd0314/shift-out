@@ -732,7 +732,11 @@ pub struct JunkCandidate {
     pub reasons: Vec<String>,
     pub side_effect: String,
     pub regenerability: Regenerability,
+    /// What removing the candidate frees: `size_on_disk_bytes` without the hard-linked files
+    /// that keep a link outside the candidate.
     pub estimated_reclaimable_bytes: Option<u64>,
+    /// The allocated size of the candidate's node, the size the file tree shows for it.
+    pub size_on_disk_bytes: u64,
     pub cleanup_strategy: CleanupStrategy,
 }
 

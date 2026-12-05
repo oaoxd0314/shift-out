@@ -719,7 +719,8 @@ fn cmd_junk(
         return Ok(());
     }
 
-    writeln!(out, "{:>10}  {:<9}  {:<26}  PATH", "SIZE", "RISK", "RULE")?;
+    // The number of each row is the estimate of what removing the item frees.
+    writeln!(out, "{:>10}  {:<9}  {:<26}  PATH", "RECLAIM", "RISK", "RULE")?;
     for c in &candidates {
         writeln!(
             out,
@@ -729,6 +730,7 @@ fn cmd_junk(
             c.rule_name,
             tilde(&c.path, home)
         )?;
+        on_disk(c, 12, out)?;
         writeln!(out, "{:12}why:     {}", "", c.reasons.join("; "))?;
         writeln!(out, "{:12}effect:  {}", "", c.side_effect)?;
         writeln!(out, "{:12}cleanup: {}", "", strategy_text(c.cleanup_strategy))?;
@@ -742,7 +744,7 @@ fn cmd_junk(
         }
     }
 
-    writeln!(out, "\nTotals by risk:")?;
+    writeln!(out, "\nEstimated reclaimable by risk:")?;
     for risk in [
         RiskLevel::Low,
         RiskLevel::Medium,
@@ -779,14 +781,15 @@ fn cmd_junk(
     if filter.include_not_regenerable {
         writeln!(
             out,
-            "\n`shift-out clean --include-not-regenerable` would delete {count} item(s), \
-             {bytes}, permanently (low risk, including items that cannot be recreated)."
+            "\n`shift-out clean --include-not-regenerable` would delete {count} item(s) \
+             permanently (low risk, including items that cannot be recreated), estimated to \
+             free {bytes}."
         )?;
     } else {
         writeln!(
             out,
-            "\n`shift-out clean` would delete {count} item(s), {bytes}, permanently by default \
-             (low risk, regenerable)."
+            "\n`shift-out clean` would delete {count} item(s) permanently by default (low \
+             risk, regenerable), estimated to free {bytes}."
         )?;
     }
     Ok(())
@@ -803,7 +806,8 @@ fn write_json(candidates: &[JunkCandidate], out: &mut dyn Write) -> std::io::Res
             out,
             "  {{\"path\": {}, \"rule_id\": {}, \"rule_name\": {}, \"category\": {}, \"risk\": {}, \
              \"reasons\": [{}], \"side_effect\": {}, \"regenerability\": {}, \
-             \"estimated_reclaimable_bytes\": {}, \"cleanup_strategy\": {}}}{}",
+             \"estimated_reclaimable_bytes\": {}, \"size_on_disk_bytes\": {}, \
+             \"shared_bytes\": {}, \"cleanup_strategy\": {}}}{}",
             json_str(&c.path.to_string_lossy()),
             json_str(&c.rule_id),
             json_str(&c.rule_name),
@@ -813,6 +817,8 @@ fn write_json(candidates: &[JunkCandidate], out: &mut dyn Write) -> std::io::Res
             json_str(&c.side_effect),
             json_str(regenerability_label(c.regenerability)),
             bytes,
+            app::size_on_disk_bytes(c),
+            app::shared_bytes(c),
             json_str(&strategy_id(c.cleanup_strategy)),
             if i + 1 < candidates.len() { "," } else { "" }
         )?;
@@ -898,10 +904,15 @@ fn cmd_clean(
 ) -> CliResult<bool> {
     let root = &scan.tree.root_path;
     let disposal = opts.disposal;
-    // What a run does to an item, for the middle of a sentence.
-    let (action, would) = match disposal {
-        Disposal::Delete => ("delete permanently", "deleted permanently"),
-        Disposal::Trash => ("move to the Trash", "moved to the Trash"),
+    // What a run does to an item, for the middle of a sentence, and what goes after
+    // "estimated to free": the total of a plan is an estimate until the items are gone.
+    let (action, would, when_freed) = match disposal {
+        Disposal::Delete => ("delete permanently", "deleted permanently", ""),
+        Disposal::Trash => (
+            "move to the Trash",
+            "moved to the Trash",
+            " once the Trash is emptied",
+        ),
     };
     note_saved(scan, out)?;
     warn_incomplete(scan, out)?;
@@ -981,7 +992,8 @@ fn cmd_clean(
         let passed = removed(&run.summary, disposal);
         writeln!(
             out,
-            "\nDRY RUN: nothing was changed. {} of {} item(s), {}, would be {would}.",
+            "\nDRY RUN: nothing was changed. {} of {} item(s) would be {would}, estimated to \
+             free {}{when_freed}.",
             passed.items,
             run.summary.selected.items,
             human(passed.bytes)
@@ -1006,7 +1018,12 @@ fn cmd_clean(
         )?;
         explain(&item.path, &selected, 12, out)?;
     }
-    writeln!(out, "{:>10}  total, {} item(s)", human(planned_bytes), plan.items.len())?;
+    writeln!(
+        out,
+        "{:>10}  estimated to free{when_freed}, {} item(s)",
+        human(planned_bytes),
+        plan.items.len()
+    )?;
     note_excluded(out)?;
 
     if !opts.yes && !plan.items.is_empty() {
@@ -1109,7 +1126,24 @@ fn removed(summary: &app::Summary, disposal: Disposal) -> app::Tally {
     }
 }
 
-/// Reasons and side effect of the candidate at `path`, as indented lines.
+/// The size on disk of a candidate whose estimate is smaller, as one indented line; nothing
+/// when the two are the same.
+fn on_disk(c: &JunkCandidate, indent: usize, out: &mut dyn Write) -> std::io::Result<()> {
+    let shared = app::shared_bytes(c);
+    if shared > 0 {
+        writeln!(
+            out,
+            "{:indent$}on disk: {} ({} shared through hard links, stays on disk)",
+            "",
+            human(app::size_on_disk_bytes(c)),
+            human(shared)
+        )?;
+    }
+    Ok(())
+}
+
+/// Size on disk where it differs, reasons and side effect of the candidate at `path`, as
+/// indented lines.
 fn explain(
     path: &Path,
     candidates: &[JunkCandidate],
@@ -1117,13 +1151,15 @@ fn explain(
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     if let Some(c) = candidates.iter().find(|c| c.path == path) {
+        on_disk(c, indent, out)?;
         writeln!(out, "{:indent$}why:     {}", "", c.reasons.join("; "))?;
         writeln!(out, "{:indent$}effect:  {}", "", c.side_effect)?;
     }
     Ok(())
 }
 
-/// `explain_from`: when given, each item is followed by its reasons and side effect.
+/// `explain_from`: when given, each item is followed by its size on disk where that differs
+/// from the estimate, its reasons and its side effect.
 fn print_outcomes(
     results: &[(shift_out_core::model::CleanupItem, ItemOutcome)],
     explain_from: Option<&[JunkCandidate]>,
@@ -1338,17 +1374,7 @@ fn cmd_history(home: &Path, db: &Path, out: &mut dyn Write) -> CliResult<()> {
 
 /// Decimal units, like Finder and the macOS storage settings.
 fn human(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1000.0;
-    let mut unit = 0;
-    while value >= 999.95 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
+    app::human_size(bytes)
 }
 
 fn tilde(path: &Path, home: &Path) -> String {

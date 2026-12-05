@@ -1930,6 +1930,68 @@ fn detector_estimate_leaves_out_a_file_linked_from_outside_the_candidate() {
 }
 
 #[test]
+fn candidate_sizes_are_equal_when_every_link_is_inside_the_candidate() {
+    use crate::app::{reclaimable_bytes, shared_bytes, shared_explanation, size_on_disk_bytes};
+    let (tree, store) = scanned_store(|home, _| {
+        shared_file(&home.join(STORE).join("files/aa/blob"));
+        std::fs::create_dir_all(home.join(STORE).join("index")).unwrap();
+        std::fs::hard_link(
+            home.join(STORE).join("files/aa/blob"),
+            home.join(STORE).join("index/blob-by-name"),
+        )
+        .unwrap();
+    });
+    assert_eq!(tree.hard_links.len(), 1);
+    assert_eq!(size_on_disk_bytes(&store), allocated(&tree, STORE));
+    assert_eq!(reclaimable_bytes(&store), size_on_disk_bytes(&store));
+    assert_eq!(shared_bytes(&store), 0);
+    assert_eq!(shared_explanation(&store), None);
+}
+
+#[test]
+fn candidate_sizes_differ_by_the_file_linked_from_outside_the_candidate() {
+    use crate::app::{
+        human_size, reclaimable_bytes, shared_bytes, shared_explanation, size_on_disk_bytes,
+    };
+    let (tree, store) = scanned_store(|home, _| {
+        shared_file(&home.join(STORE).join("blob"));
+        let project = home.join("code/project/node_modules/pkg/lib");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::hard_link(home.join(STORE).join("blob"), project.join("index.js")).unwrap();
+    });
+    let blob = allocated(&tree, &format!("{STORE}/blob"));
+    assert!(blob >= 50_000);
+    // The size on disk is what the tree shows for the folder; the estimate is smaller by the
+    // shared file, and the shared amount is exactly the difference.
+    assert_eq!(size_on_disk_bytes(&store), allocated(&tree, STORE));
+    assert!(reclaimable_bytes(&store) < size_on_disk_bytes(&store));
+    assert_eq!(
+        shared_bytes(&store),
+        size_on_disk_bytes(&store) - reclaimable_bytes(&store)
+    );
+    assert_eq!(shared_bytes(&store), blob);
+    assert_eq!(
+        shared_explanation(&store),
+        Some(format!(
+            "{} is shared with files outside this item through hard links and stays on disk.",
+            human_size(blob)
+        ))
+    );
+}
+
+#[test]
+fn candidate_sizes_are_equal_without_hard_links() {
+    use crate::app::{reclaimable_bytes, shared_bytes, shared_explanation, size_on_disk_bytes};
+    let (tree, store) = scanned_store(|_, _| {});
+    assert!(tree.hard_links.is_empty());
+    assert!(size_on_disk_bytes(&store) >= 10_000);
+    assert_eq!(size_on_disk_bytes(&store), allocated(&tree, STORE));
+    assert_eq!(reclaimable_bytes(&store), size_on_disk_bytes(&store));
+    assert_eq!(shared_bytes(&store), 0);
+    assert_eq!(shared_explanation(&store), None);
+}
+
+#[test]
 fn detector_estimate_is_the_same_when_the_outside_name_carries_the_bytes() {
     // The other name is shallower than the store's, so the tree shows the bytes there and
     // the store's name as 0 bytes.

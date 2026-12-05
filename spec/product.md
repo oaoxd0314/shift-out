@@ -119,7 +119,12 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 
 ### `junk` 的輸出
 
-- 每個候選項目一列（大小、風險、規則、路徑），下面是 `why:`、`effect:`、`cleanup:`。`cleanup:` 是處理方式：`remove its files`、`managed by …`、`inspect only …`。`clean` 選不到的項目多一行 `not selectable:`，內容是 core 的 `app::exclusion_reason`，與 Desktop 詳細面板的 Not selectable 相同：Protected、managed（寫出該自己執行的指令）、inspect only，或不能重新產生；最後一種在句子後面接 `Add --include-not-regenerable to select it.`，加了 `--include-not-regenerable` 就沒有這一行。
+- 表頭是 `RECLAIM`、`RISK`、`RULE`、`PATH`。每個候選項目一列（預估可回收容量、風險、規則、路徑），下面是 `why:`、`effect:`、`cleanup:`。`cleanup:` 是處理方式：`remove its files`、`managed by …`、`inspect only …`。`clean` 選不到的項目多一行 `not selectable:`，內容是 core 的 `app::exclusion_reason`，與 Desktop 詳細面板的 Not selectable 相同：Protected、managed（寫出該自己執行的指令）、inspect only，或不能重新產生；最後一種在句子後面接 `Add --include-not-regenerable to select it.`，加了 `--include-not-regenerable` 就沒有這一行。
+
+- 候選項目在磁碟上的大小比預估可回收容量大時，該列下面、`why:` 上面多一行 `on disk: <size> (<shared> shared through hard links, stays on disk)`；兩個數字相同時沒有這一行。`<shared>` 是 core 的 `app::shared_bytes`。
+- 清單後面的 `Estimated reclaimable by risk:` 是各風險等級的預估可回收容量加總；最後一行寫出 `shift-out clean` 預設會刪除幾個項目，以及 `estimated to free` 多少。
+- `--json` 的每個物件有 `estimated_reclaimable_bytes`、`size_on_disk_bytes`、`shared_bytes` 三個數字欄位。
+- 兩個數字的定義見 [junk-detection.md](junk-detection.md) 的「候選項目」。
 
 ### 篩選
 
@@ -145,7 +150,8 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 - 輸出的第一行列出這次套用的篩選條件（風險、最小容量、規則），dry run 與 `--execute` 都一樣。這一段（篩選條件、使用者規則檔、High 警告）在掃描開始前就印出。
 - `--risk` 包含 `high` 時，篩選條件下方顯示明顯的警告；選取結果裡真的有 High 項目時，dry run 的摘要與 `--execute` 的確認提示上方再顯示一次。
 - 有給 `--rule` 但沒給 `--risk` 或 `--include-medium`，而且這些規則的候選項目只因為預設的 `low` 而一個都沒選到時，會印一行提示該加哪個 `--risk`。
-- dry run 的每個項目標成 `would delete`，摘要是 `DRY RUN: nothing was changed. N of M item(s), X, would be deleted permanently.`；`--trash` 時是 `would trash` 與 `would be moved to the Trash.`。
+- dry run 的每個項目標成 `would delete`，摘要是 `DRY RUN: nothing was changed. N of M item(s) would be deleted permanently, estimated to free X.`；`--trash` 時是 `would trash` 與 `would be moved to the Trash, estimated to free X once the Trash is emptied.`。X 是預估可回收容量的加總。
+- dry run 與 plan 的每個項目顯示預估可回收容量；磁碟上的大小比它大的項目，下面多一行與 `junk` 相同的 `on disk:`。plan 的最後一行是 `X  estimated to free, N item(s)`，`--trash` 時是 `estimated to free once the Trash is emptied`。真正執行之後的 `Freed:` 是 core 回報的已釋放容量。
 - `--execute` 先列出 plan（標題 `Plan: delete permanently`，`--trash` 時是 `Plan: move to the Trash`）與每個項目，再要求輸入 `yes` 確認；`--yes` 跳過這個確認。永久刪除時，確認提示上方有一行大寫的警告 `WARNING: THIS IS PERMANENT AND CANNOT BE UNDONE.`，說明項目不會進垃圾桶，並指出 `--trash`；提示是 `Type `yes` to delete these items permanently:`。`--trash` 時沒有這行警告，提示是 `Type `yes` to move these items to the Trash:`。
 - dry run 與真正的執行都寫入清除紀錄。
 - 真正執行後的摘要分開列出：選取的容量、已永久刪除的容量與項目數（`deleted permanently, N item(s)`）、跳過與失敗與未執行的數量，接著是 `Freed: X`（被刪除項目在掃描時的容量）與無法復原的說明，以及觀測到的可用空間變化。`--trash` 時列的是已移到垃圾桶的容量與項目數（`moved to the Trash, N item(s)`），沒有 `Freed:`，而是說明清空垃圾桶前空間不會釋放。有項目失敗時以非零結束。
@@ -214,23 +220,23 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 
 流程：候選清單、`Review Cleanup`（dry run）、`Remove N items…`、確認對話框、載入畫面（移除、重新掃描、辨識 junk 三個步驟）、回到候選清單。真正的清除只能從確認對話框的 `Delete permanently` 或 `Move to Trash instead` 觸發。預設是永久刪除，空間立即釋放；移到垃圾桶是對話框裡另外選的做法。
 
-- 候選清單的欄位：SIZE、RISK、RULE、PATH，由大到小。
+- 候選清單的欄位：RECLAIMABLE、RISK、RULE、PATH，依 RECLAIMABLE 由大到小。RECLAIMABLE 是預估可回收容量（移除這個項目能釋放多少），不是資料夾在磁碟上的大小；同一個資料夾在 Disk Analyzer 顯示的是後者。排序、大小篩選 chip、快速選取 chip 的總計、選取總計與 Review 的總計都用預估可回收容量，與 CLI 的 `--min-size` 相同。
 - 可以勾選的項目依照上面的「選取規則」：處理方式是 `remove`、而且不是 Protected。Low、Medium、High 都可以勾選。Protected、inspect-only、managed 的項目列在清單裡但不能勾選，詳細面板會說明原因。
 - 掃描完成時自動勾選的是預設選取（`app::select` 加 `Filter::default_for_clean()`）：Low、處理方式是 `remove`、而且不是 `not_regenerable` 的項目。
 - 清單上方的篩選列有三行，合起來就是一個 `app::Filter`（最小容量、規則 id、是否包含 `not_regenerable`），三個條件同時成立；風險等級由快速選取 chip 在按下時帶入。所以同一組條件下，畫面選到的項目與 CLI 的 `--risk`、`--min-size`、`--rule`、`--include-not-regenerable` 選到的完全相同。
-  - 第一行，快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium、High），沒有可勾選項目的等級不顯示。chip 顯示等級，以及該等級在目前篩選下可勾選的項目數、總大小與狀態（none selected、some selected、all selected）。點一下勾選這些項目；這些項目已經全選時再點則全部取消。chip 只會動到目前篩選顯示、而且可以勾選的列。該等級在目前篩選下沒有可勾選項目時，chip 留在原位，顯示「0 items」且不能點。旁邊的 `Clear` 清空所有勾選，包含被篩選隱藏的項目；再旁邊有一行說明「Select applies to the rows shown」。
-  - 第二行左邊，大小篩選 chip：`All`、`≥ 10 MB`、`≥ 100 MB`、`≥ 500 MB`、`≥ 1 GB`、`≥ 5 GB`、`≥ 10 GB`（十進位單位，剛好等於門檻的項目算在內）。使用中的那一個有底色與一個實心方點。重新掃描後沿用原本選的大小。
+  - 第一行，快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium、High），沒有可勾選項目的等級不顯示。chip 顯示等級，以及該等級在目前篩選下可勾選的項目數、預估可回收容量的加總（例如「3 items · 1.2 GB reclaimable · none selected」）與狀態（none selected、some selected、all selected）。點一下勾選這些項目；這些項目已經全選時再點則全部取消。chip 只會動到目前篩選顯示、而且可以勾選的列。該等級在目前篩選下沒有可勾選項目時，chip 留在原位，顯示「0 items」且不能點。旁邊的 `Clear` 清空所有勾選，包含被篩選隱藏的項目；再旁邊有一行說明「Select applies to the rows shown」。
+  - 第二行左邊，標籤是「Reclaimable」的大小篩選 chip，比較的是預估可回收容量：`All`、`≥ 10 MB`、`≥ 100 MB`、`≥ 500 MB`、`≥ 1 GB`、`≥ 5 GB`、`≥ 10 GB`（十進位單位，剛好等於門檻的項目算在內）。使用中的那一個有底色與一個實心方點。重新掃描後沿用原本選的大小。
   - 第二行右邊，「Include items that cannot be regenerated」開關：一個方框加上文字 `· On` 或 `· Off`，預設關閉。關閉時 `not_regenerable` 的項目不能勾選，chip 也不會選到，詳細面板說明原因並指出這個開關；開啟後才能勾選，chip 也會算進去。開啟本身不勾選任何項目；關閉會取消這些項目的勾選。
   - 第三行，規則篩選 chip：`All rules`，加上這次掃描裡有候選項目的每個規則 id 與它在目前大小篩選下的項目數，順序與清單相同（最大項目所屬的規則在前）。點規則 chip 加入或移出篩選，可以同時選多個；`All rules` 清空規則篩選。使用中的 chip 有底色與實心方點。chip 最多顯示兩列，超過的部分上下捲動。修改規則檔後，已經沒有候選項目的規則會自動從篩選裡移除。
-- 篩選只決定清單顯示哪些列與 chip 作用的範圍，切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filters」。沒有任何列符合時顯示「No candidates match the size and rule filters.」。
-- 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因（Not selectable）。Cleanup 寫的是處理方式，`remove` 的項目是 `Remove its files`，用詞與 CLI 相同。原因的句子來自 core 的 `app::exclusion_reason`，與 CLI 的 `junk` 清單裡 `not selectable:` 那一行相同；managed 項目會寫出該自己執行的指令。原因是不能重新產生時，句子後面接著指出畫面上的開關。
+- 篩選只決定清單顯示哪些列與 chip 作用的範圍，切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filters」。沒有任何列符合時顯示「No candidates match the reclaimable size and rule filters.」。清單下方左邊是「Reclaimable by risk」與各風險等級的項目數與預估可回收容量，右邊的選取總計寫成「N selected · X reclaimable」。
+- 詳細面板：路徑下面是 Reclaimable（預估可回收容量）與 Size on disk（磁碟上的大小）兩行；兩個數字不同時多一行 Shared，內容是 core 的 `app::shared_explanation`，例如「3.5 GB is shared with files outside this item through hard links and stays on disk.」。接著是命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因（Not selectable）。Cleanup 寫的是處理方式，`remove` 的項目是 `Remove its files`，用詞與 CLI 相同。原因的句子來自 core 的 `app::exclusion_reason`，與 CLI 的 `junk` 清單裡 `not selectable:` 那一行相同；managed 項目會寫出該自己執行的指令。原因是不能重新產生時，句子後面接著指出畫面上的開關。
 - 詳細面板的「Never clean this」：把該項目的路徑加進使用者規則檔的 ignore 清單（寫法與 CLI 的 `rules ignore` 相同：home 底下的路徑存成 `~/...`，其他存絕對路徑），存檔後立刻重新辨識。
-- Review 畫面是永久刪除的 dry run（`app::run_cleanup` 加 `RunMode::DryRun(Disposal::Delete)`）：列出每個項目的結果（`Would delete`，或 `Skipped` 與原因）與副作用，以及會被永久刪除的項目數與容量；按鈕是 `Cancel` 與 danger 樣式的 `Remove N items…`。`Remove N items…` 只開啟確認對話框，不移除任何東西；dry run 沒有任何項目通過檢查時不能按。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。
+- Review 畫面是永久刪除的 dry run（`app::run_cleanup` 加 `RunMode::DryRun(Disposal::Delete)`）：列出每個項目的結果（`Would delete`，或 `Skipped` 與原因）與副作用，以及一行總計「N of M items would be deleted permanently, estimated to free X.」；按鈕是 `Cancel` 與 danger 樣式的 `Remove N items…`。`Remove N items…` 只開啟確認對話框，不移除任何東西；dry run 沒有任何項目通過檢查時不能按。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。
   - 選取裡有 High 項目時（`Selection.includes_high`），清單上方有一個 danger 色邊框的警告框，標題是「Warning: High risk items are selected」。
   - 選取裡有 `not_regenerable` 項目時，清單上方有一個警告框寫出數量（「N of these items cannot be regenerated」），並說明刪除後無法再產生；這些項目各自的那一列第二行以「Cannot be regenerated ·」開頭。
 - 確認對話框是 modal：蓋住整個視窗，後面的畫面變暗，sidebar、header 與 Review 畫面都不能點；點對話框外面沒有作用。
   - 標題是「Delete N items permanently?」。
-  - 內文第一行寫出總容量，以及這些項目會被永久刪除、不進垃圾桶、無法復原。選取裡有 High 項目、有 `not_regenerable` 項目時各多一行以 `Warning:` 開頭的警告。最後一行說明 `Move to Trash instead` 把項目留在垃圾桶，清空垃圾桶前空間不會釋放。
+  - 內文第一行以「Estimated to free X.」開頭，接著寫明這些項目會被永久刪除、不進垃圾桶、無法復原。選取裡有 High 項目、有 `not_regenerable` 項目時各多一行以 `Warning:` 開頭的警告。最後一行說明 `Move to Trash instead` 把項目留在垃圾桶，清空垃圾桶前空間不會釋放。
   - 三個按鈕：`Cancel`（回到 Review，什麼都沒變）、`Move to Trash instead`（同一個流程，disposal 是 `Trash`）、`Delete permanently`（danger 樣式，disposal 是 `Delete`）。真正的清除只有這兩個按鈕能啟動。
   - Escape 等同 `Cancel`。沒有預設按鈕，Return 不會確認。
 - 按下 `Delete permanently` 或 `Move to Trash instead` 之後，Junk Inspector 整個換成載入畫面，直到回到候選清單：

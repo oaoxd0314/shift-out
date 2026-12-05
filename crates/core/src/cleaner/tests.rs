@@ -218,6 +218,7 @@ fn candidate(node_id: u32, path: &Path, estimated: Option<u64>) -> JunkCandidate
         side_effect: String::new(),
         regenerability: Regenerability::Regenerable,
         estimated_reclaimable_bytes: estimated,
+        size_on_disk_bytes: estimated.unwrap_or(0),
         cleanup_strategy: CleanupStrategy::Remove,
     }
 }

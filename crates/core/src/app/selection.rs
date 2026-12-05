@@ -66,9 +66,52 @@ pub enum Exclusion {
     NotRegenerable,
 }
 
-/// The size every filter and total uses. An unknown size counts as 0.
+/// The size every filter, sort order and total uses: what removing the candidate is estimated
+/// to free. An unknown size counts as 0.
 pub fn reclaimable_bytes(candidate: &JunkCandidate) -> u64 {
     candidate.estimated_reclaimable_bytes.unwrap_or(0)
+}
+
+/// The size the candidate takes on disk: the allocated size the file tree shows for it.
+pub fn size_on_disk_bytes(candidate: &JunkCandidate) -> u64 {
+    candidate.size_on_disk_bytes
+}
+
+/// The part of the size on disk that removing the candidate does not free: files that have a
+/// hard link outside it. Size on disk minus the estimate; 0 when the estimate is unknown.
+pub fn shared_bytes(candidate: &JunkCandidate) -> u64 {
+    match candidate.estimated_reclaimable_bytes {
+        Some(reclaimable) => candidate.size_on_disk_bytes.saturating_sub(reclaimable),
+        None => 0,
+    }
+}
+
+/// Why the estimate is smaller than the size on disk, as one sentence both clients show
+/// unchanged; `None` when the two are the same.
+pub fn shared_explanation(candidate: &JunkCandidate) -> Option<String> {
+    let shared = shared_bytes(candidate);
+    (shared > 0).then(|| {
+        format!(
+            "{} is shared with files outside this item through hard links and stays on disk.",
+            human_size(shared)
+        )
+    })
+}
+
+/// A size in decimal units, like Finder and the macOS storage settings. The one formatter
+/// both clients use.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 999.95 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 /// Whether anyone may select `candidate`, by a filter or by hand.
@@ -326,6 +369,7 @@ mod tests {
             side_effect: String::new(),
             regenerability,
             estimated_reclaimable_bytes: None,
+            size_on_disk_bytes: 0,
             cleanup_strategy,
         }
     }
@@ -891,5 +935,47 @@ mod tests {
             reason(&trash, false).unwrap(),
             "It is freed by emptying the Trash in Finder, which shift-out does not do."
         );
+    }
+
+    #[test]
+    fn shared_is_the_size_on_disk_without_the_estimate() {
+        let with = |estimate: Option<u64>, on_disk: u64| JunkCandidate {
+            size_on_disk_bytes: on_disk,
+            ..sized(Low, "r", estimate)
+        };
+        let equal = with(Some(5000), 5000);
+        assert_eq!((size_on_disk_bytes(&equal), shared_bytes(&equal)), (5000, 0));
+        assert_eq!(shared_explanation(&equal), None);
+
+        let shared = with(Some(1_000_000), 3_500_000);
+        assert_eq!(reclaimable_bytes(&shared), 1_000_000);
+        assert_eq!(size_on_disk_bytes(&shared), 3_500_000);
+        assert_eq!(shared_bytes(&shared), 2_500_000);
+        assert_eq!(
+            shared_explanation(&shared).as_deref(),
+            Some(
+                "2.5 MB is shared with files outside this item through hard links and stays \
+                 on disk."
+            )
+        );
+
+        // Nothing is reclaimable: the whole size on disk is shared.
+        let all = with(Some(0), 4096);
+        assert_eq!(shared_bytes(&all), 4096);
+        assert!(shared_explanation(&all).is_some());
+
+        // An unknown estimate says nothing about sharing.
+        let unknown = with(None, 4096);
+        assert_eq!((reclaimable_bytes(&unknown), shared_bytes(&unknown)), (0, 0));
+        assert_eq!(shared_explanation(&unknown), None);
+    }
+
+    #[test]
+    fn human_size_uses_decimal_units() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(999), "999 B");
+        assert_eq!(human_size(1500), "1.5 KB");
+        assert_eq!(human_size(999_960_000), "1.0 GB");
+        assert_eq!(human_size(398_000_000_000), "398.0 GB");
     }
 }

@@ -606,6 +606,7 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 regenerability: winner.regenerability,
                 // Filled in below, once it is known which candidates stay.
                 estimated_reclaimable_bytes: None,
+                size_on_disk_bytes: tree.node(id).allocated_size(),
                 cleanup_strategy: winner.strategy,
             },
         );

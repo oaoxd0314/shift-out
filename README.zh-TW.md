@@ -109,7 +109,7 @@ Sidebar 有四個畫面：Disk Analyzer、Junk Inspector、History、Settings。
 
 1. 按 Scan Home，或按 Choose Folder… 選別的資料夾。掃描只讀取，不改任何東西。結果會存下來，下次啟動直接載入；要更新就按 Rescan。
 2. Disk Analyzer 顯示各類別的用量、旭日圖與目前資料夾的內容。點圖上的區塊或資料夾往下看。這個畫面不能刪任何東西。
-3. Junk Inspector 列出候選項目的 SIZE、RISK、RULE、PATH。點一列可以看到 Why 與 Side effect。勾選想清的項目，或用 Select chip（Low、Medium）與 Size chip（All、≥ 1 GB、≥ 100 MB）。Never clean this 會把該路徑加進 ignore 清單。
+3. Junk Inspector 列出候選項目的 RECLAIMABLE、RISK、RULE、PATH。RECLAIMABLE 是移除這個項目預估能釋放的容量；資料夾裡有檔案被別處 hard link 時，它比資料夾在磁碟上的大小小。點一列可以看到兩個數字、Why 與 Side effect。勾選想清的項目，或用 Select chip（Low、Medium）與 Reclaimable chip（All、≥ 1 GB、≥ 100 MB）。Never clean this 會把該路徑加進 ignore 清單。
 4. 按 Review Cleanup 看勾選項目的 dry run，再按 Remove N items…。這時會跳出對話框再問一次「Delete N items permanently?」：Delete permanently 永久刪除並立即釋放空間，Move to Trash instead 把項目留在垃圾桶直到你清空它，Cancel 或 Escape 回到 Review。整個 App 只有這兩個按鈕會移除東西。
 5. 接著是載入畫面，分成三個步驟：1 Removing、2 Updating scan、3 Finding junk，有一條進度條與目前處理的項目。移除不能取消。第二步在記憶體中把被移除的項目從掃描結果拿掉，不重新掃描磁碟；只有在某個項目失敗時，它才是 2 Rescanning 並重新掃描該資料夾，Stop rescan 會略過這次掃描。完成後回到候選清單，清單來自更新後的掃描結果，篩選條件維持不變，上方有一則通知說明結果，例如「Deleted 12 items, 3.4 GB freed」。有項目被跳過或失敗時，按 Details 看逐項結果。
 6. History 列出過去的紀錄與每次執行的 disposal（Delete 或 Trash）。Settings 編輯規則檔：把規則設成 Default、Low、Medium、High 或 Protected，用 Remove 移除 ignore 的路徑，手動改過檔案之後按 Reload。

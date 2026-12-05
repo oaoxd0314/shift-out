@@ -259,6 +259,7 @@ mod tests {
                     side_effect: String::new(),
                     regenerability,
                     estimated_reclaimable_bytes: Some(bytes),
+                    size_on_disk_bytes: bytes,
                     cleanup_strategy,
                 },
             )

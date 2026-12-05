@@ -244,6 +244,7 @@ impl Env {
                     side_effect: format!("side effect of {rel}"),
                     regenerability,
                     estimated_reclaimable_bytes: Some(result.tree.node(node_id).allocated_size()),
+                    size_on_disk_bytes: result.tree.node(node_id).allocated_size(),
                     cleanup_strategy,
                 })
             })

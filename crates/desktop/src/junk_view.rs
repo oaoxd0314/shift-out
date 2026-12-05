@@ -31,7 +31,8 @@ const OUTCOME_ROW_HEIGHT: f32 = 46.0;
 /// Widths of the fixed columns of the candidate list, shared by its header and its rows.
 /// The path column takes what is left.
 const CHECK_WIDTH: f32 = 16.0;
-const SIZE_WIDTH: f32 = 80.0;
+/// Fits the header `RECLAIMABLE`, which is wider than any value below it.
+const RECLAIMABLE_WIDTH: f32 = 100.0;
 const RISK_WIDTH: f32 = 80.0;
 const RULE_WIDTH: f32 = 230.0;
 /// Two rows of rule chips; more scroll.
@@ -594,8 +595,8 @@ impl ShiftOut {
                     .gap_3()
                     .child(div().w(px(CHECK_WIDTH)).flex_none())
                     .child(
-                        head("SIZE")
-                            .w(px(SIZE_WIDTH))
+                        head("RECLAIMABLE")
+                            .w(px(RECLAIMABLE_WIDTH))
                             .flex_none()
                             .flex()
                             .justify_end(),
@@ -613,7 +614,7 @@ impl ShiftOut {
                             div()
                                 .px_2()
                                 .text_color(rgb(ui::TEXT_SECONDARY))
-                                .child("No candidates match the size and rule filters."),
+                                .child("No candidates match the reclaimable size and rule filters."),
                         )
                     })
                     .child(
@@ -635,7 +636,18 @@ impl ShiftOut {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .child(div().flex().flex_wrap().gap_4().children(totals))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_color(rgb(ui::TEXT_SECONDARY))
+                                    .child("Reclaimable by risk"),
+                            )
+                            .children(totals),
+                    )
                     .child(
                         div()
                             .flex()
@@ -648,7 +660,7 @@ impl ShiftOut {
                                     if hidden == 1 { "item" } else { "items" }
                                 )))
                             })
-                            .child(format!("{count} selected · {}", human(bytes)))
+                            .child(format!("{count} selected · {} reclaimable", human(bytes)))
                             .child(
                                 ui::button("review", REVIEW, Button::Primary, can_review).when(
                                     can_review,
@@ -744,7 +756,7 @@ impl ShiftOut {
                             .child(risk_label(risk)),
                     )
                     .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(format!(
-                        "{} {} · {} · {state}",
+                        "{} {} · {} reclaimable · {state}",
                         chip_data.count,
                         if chip_data.count == 1 {
                             "item"
@@ -885,7 +897,7 @@ impl ShiftOut {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(label("Size"))
+                            .child(label("Reclaimable"))
                             .children(sizes),
                     )
                     .child(include_switch),
@@ -976,7 +988,7 @@ impl ShiftOut {
                     .child(checkbox)
                     .child(
                         div()
-                            .w(px(SIZE_WIDTH))
+                            .w(px(RECLAIMABLE_WIDTH))
                             .flex_none()
                             .flex()
                             .justify_end()
@@ -1037,6 +1049,11 @@ impl ShiftOut {
         let can_ignore = !session.is_stale();
         panel
             .child(div().child(tilde(&candidate.path, &session.home)))
+            .children(
+                format::size_lines(candidate)
+                    .into_iter()
+                    .map(|(label, value)| detail_line(label, value)),
+            )
             .children(
                 candidate
                     .reasons
@@ -1233,12 +1250,7 @@ impl ShiftOut {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .child(format!(
-                        "{} of {}, {}, would be deleted permanently.",
-                        would.items,
-                        format::items(report.results.len()),
-                        human(would.bytes)
-                    ))
+                    .child(format::review_total(would, report.results.len()))
                     .child(
                         div()
                             .flex()

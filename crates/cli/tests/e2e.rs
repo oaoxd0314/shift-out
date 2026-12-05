@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use shift_out_cli::{Cli, run};
+use shift_out_core::app::human_size as human;
 use shift_out_core::model::FileIdentity;
 use shift_out_core::platform::macos::MacOs;
 use shift_out_core::platform::{DiskUsage, Platform, PlatformError};
@@ -394,7 +395,7 @@ fn junk_lists_library_candidates_and_nothing_in_projects_or_documents() {
         "effect:  ",
         "cleanup: remove its files",
         "cleanup: managed by `npm cache clean --force` (not run by this version)",
-        "Totals by risk:",
+        "Estimated reclaimable by risk:",
         &format!("would delete {} item(s)", env.selected(&["low"]).len()),
     ] {
         assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
@@ -442,7 +443,7 @@ fn clean_default_is_a_dry_run_and_leaves_the_tree_unchanged() {
         "{out}"
     );
     assert_eq!(Env::lines_with(&out, "would delete"), low, "{out}");
-    assert!(out.contains("would be deleted permanently."), "{out}");
+    assert!(out.contains("would be deleted permanently, estimated to free "), "{out}");
     assert_eq!(out.matches("why:     ").count(), low, "{out}");
     assert_eq!(out.matches("effect:  ").count(), low, "{out}");
     assert!(!out.contains("DerivedData"), "{out}");
@@ -1202,6 +1203,169 @@ fn min_size_includes_an_item_of_exactly_that_size() {
     let (_, out) = env.run(&["clean", "--min-size", "1.5gb"], "");
     assert!(out.starts_with("Filters: risk = low; min size = 1.5 GB; rules = any\n"), "{out}");
     assert!(out.contains("Nothing to clean"), "{out}");
+}
+
+/// A cache folder holding one file of its own and one file that is also hard-linked from a
+/// project folder, so removing the cache frees only the first. Returns the folder's path
+/// relative to the fake home.
+fn shared_cache(env: &Env) -> &'static str {
+    const CACHE: &str = "Library/Caches/com.example.shared";
+    let home = env.home();
+    fs::create_dir_all(home.join(CACHE)).unwrap();
+    fs::write(home.join(CACHE).join("own.bin"), vec![b'o'; 20_000]).unwrap();
+    fs::write(home.join(CACHE).join("blob"), vec![b's'; 300_000]).unwrap();
+    // Deeper than the cache's name, so the file tree counts the bytes inside the cache.
+    let project = home.join("code/proj/node_modules/pkg/lib/deep");
+    fs::create_dir_all(&project).unwrap();
+    fs::hard_link(home.join(CACHE).join("blob"), project.join("blob.js")).unwrap();
+    CACHE
+}
+
+/// The numbers of each candidate in `junk --json <args>`: path relative to the fake home,
+/// estimate, size on disk, shared.
+fn json_sizes(env: &Env, args: &[&str]) -> Vec<(String, u64, u64, u64)> {
+    let (ok, out) = env.run(&[&["junk", "--json"], args].concat(), "");
+    assert!(ok, "{out}");
+    let home = format!("{}/", env.home().display());
+    out.lines()
+        .filter(|line| line.starts_with("  {"))
+        .map(|line| {
+            let path = line.split("\"path\": \"").nth(1).unwrap().split('"').next().unwrap();
+            (
+                path.strip_prefix(&home).unwrap().to_string(),
+                json_u64(line, "estimated_reclaimable_bytes"),
+                json_u64(line, "size_on_disk_bytes"),
+                json_u64(line, "shared_bytes"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn junk_shows_the_size_on_disk_only_where_it_differs_from_the_estimate() {
+    let env = Env::new();
+    let cache = shared_cache(&env);
+
+    let sizes = json_sizes(&env, &[]);
+    assert!(sizes.len() > 3, "{sizes:?}");
+    for (path, estimate, on_disk, shared) in &sizes {
+        assert_eq!(*shared, on_disk - estimate, "{path}");
+        assert_eq!(*shared > 0, path == cache, "{path}");
+    }
+    let (_, estimate, on_disk, shared) = sizes.iter().find(|row| row.0 == cache).unwrap().clone();
+    assert!(shared >= 300_000 && (20_000..100_000).contains(&estimate), "{sizes:?}");
+    // The existing field keeps its name and place; the new ones follow it.
+    let (_, json) = env.run(&["junk", "--json"], "");
+    let line = json.lines().find(|line| line.contains(cache)).unwrap();
+    assert!(
+        line.contains(&format!(
+            "\"estimated_reclaimable_bytes\": {estimate}, \"size_on_disk_bytes\": {on_disk}, \
+             \"shared_bytes\": {shared}, \"cleanup_strategy\": \"remove\""
+        )),
+        "{line}"
+    );
+
+    let (ok, out) = env.run(&["junk"], "");
+    assert!(ok);
+    assert!(out.contains("   RECLAIM  RISK       RULE                        PATH\n"), "{out}");
+    assert!(!out.contains("SIZE"), "{out}");
+    // One `on disk:` line in the whole listing, right under the row of the shared cache and
+    // above its `why:` line; the row itself shows the estimate.
+    let lines: Vec<&str> = out.lines().collect();
+    let on_disk_lines: Vec<usize> =
+        (0..lines.len()).filter(|&ix| lines[ix].contains("on disk:")).collect();
+    assert_eq!(on_disk_lines.len(), 1, "{out}");
+    let at = on_disk_lines[0];
+    assert!(lines[at - 1].ends_with(&format!("~/{cache}")), "{out}");
+    assert!(lines[at - 1].trim_start().starts_with(&human(estimate)), "{out}");
+    assert_eq!(
+        lines[at],
+        format!(
+            "            on disk: {} ({} shared through hard links, stays on disk)",
+            human(on_disk),
+            human(shared)
+        )
+    );
+    assert!(lines[at + 1].starts_with("            why:     "), "{out}");
+}
+
+#[test]
+fn min_size_compares_the_estimate_not_the_size_on_disk() {
+    let env = Env::new();
+    let cache = shared_cache(&env);
+    let sizes = json_sizes(&env, &[]);
+    let (_, estimate, on_disk, _) = sizes.iter().find(|row| row.0 == cache).unwrap().clone();
+    // A threshold the size on disk passes and the estimate does not.
+    let between = "100000";
+    assert!(estimate < 100_000 && on_disk > 100_000, "{estimate} {on_disk}");
+
+    let listed = |min: &str| -> Vec<String> {
+        json_sizes(&env, &["--min-size", min]).into_iter().map(|row| row.0).collect()
+    };
+    assert!(!listed(between).contains(&cache.to_string()));
+    assert!(listed(&estimate.to_string()).contains(&cache.to_string()));
+    assert!(!listed(&(estimate + 1).to_string()).contains(&cache.to_string()));
+
+    assert!(!env.dry_run(&["--min-size", between]).contains(&cache.to_string()));
+    assert!(env.dry_run(&["--min-size", &estimate.to_string()]).contains(&cache.to_string()));
+}
+
+#[test]
+fn clean_words_its_totals_as_estimates_and_shows_the_size_on_disk_where_it_differs() {
+    let env = Env::new();
+    let cache = shared_cache(&env);
+    let before = env.listing();
+    let sizes = json_sizes(&env, &[]);
+    let (_, estimate, on_disk, shared) = sizes.iter().find(|row| row.0 == cache).unwrap().clone();
+    let low = env.selected(&["low"]);
+    let n = low.len();
+    assert!(low.contains(&cache.to_string()));
+    let total: u64 = sizes.iter().filter(|row| low.contains(&row.0)).map(|row| row.1).sum();
+    let detail = |indent: usize| {
+        format!(
+            "{:indent$}on disk: {} ({} shared through hard links, stays on disk)\n",
+            "",
+            human(on_disk),
+            human(shared)
+        )
+    };
+
+    // Dry run: the item's line shows the estimate, the next line the size on disk.
+    let (ok, out) = env.run(&["clean"], "");
+    assert!(ok);
+    assert_eq!(out.matches("on disk:").count(), 1, "{out}");
+    let row = format!("would delete  {:>10}  low        ~/{cache}\n{}", human(estimate), detail(14));
+    assert!(out.contains(&row), "{out}");
+    assert!(
+        out.contains(&format!(
+            "\nDRY RUN: nothing was changed. {n} of {n} item(s) would be deleted permanently, \
+             estimated to free {}.\n",
+            human(total)
+        )),
+        "{out}"
+    );
+    let (_, out) = env.run(&["clean", "--trash"], "");
+    assert!(
+        out.contains(&format!(
+            "{n} of {n} item(s) would be moved to the Trash, estimated to free {} once the \
+             Trash is emptied.\n",
+            human(total)
+        )),
+        "{out}"
+    );
+
+    // The plan above the prompt: the same extra line, and a total worded as an estimate.
+    let (ok, out) = env.run(&["clean", "--execute"], "no\n");
+    assert!(ok);
+    assert_eq!(out.matches("on disk:").count(), 1, "{out}");
+    let row = format!("{:>10}  low        ~/{cache}\n{}", human(estimate), detail(12));
+    assert!(out.contains(&row), "{out}");
+    let total_line = format!("{:>10}  estimated to free, {n} item(s)\n", human(total));
+    assert!(out.contains(&total_line), "{out}");
+    assert!(out.find(&total_line).unwrap() < out.find("Type `yes`").unwrap(), "{out}");
+    assert!(out.contains("Aborted: nothing was changed."), "{out}");
+    assert_eq!(env.listing(), before);
+    assert_eq!(env.removed_count(), 0);
 }
 
 #[test]
@@ -2117,16 +2281,25 @@ fn clean_dry_run_names_what_would_happen_for_each_disposal() {
     let (_, out) = env.run(&["clean"], "");
     assert_eq!(Env::lines_with(&out, "would delete "), n, "{out}");
     assert!(
-        out.contains(&format!("DRY RUN: nothing was changed. {n} of {n} item(s), ")),
+        out.contains(&format!(
+            "DRY RUN: nothing was changed. {n} of {n} item(s) would be deleted permanently, \
+             estimated to free "
+        )),
         "{out}"
     );
-    assert!(out.contains(", would be deleted permanently.\n"), "{out}");
     assert!(!out.contains("Trash"), "{out}");
 
     assert_eq!(sorted(env.dry_run(&["--trash"])), sorted(low));
     let (_, out) = env.run(&["clean", "--trash"], "");
     assert_eq!(Env::lines_with(&out, "would trash "), n, "{out}");
-    assert!(out.contains(", would be moved to the Trash.\n"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "DRY RUN: nothing was changed. {n} of {n} item(s) would be moved to the Trash, \
+             estimated to free "
+        )),
+        "{out}"
+    );
+    assert!(out.contains(" once the Trash is emptied.\n"), "{out}");
     assert!(!out.contains("delete"), "{out}");
     assert_eq!(env.removed_count(), 0);
 }
@@ -2144,7 +2317,8 @@ fn clean_prompt_says_in_capitals_that_deleting_is_permanent() {
         .find("Type `yes` to delete these items permanently: ")
         .expect("prompt shown");
     // After the list of what will go, before the question.
-    assert!(out.find("total, ").unwrap() < warning && warning < prompt, "{out}");
+    assert!(out.find("  estimated to free, ").unwrap() < warning && warning < prompt, "{out}");
+    assert!(!out.contains("total, "), "{out}");
     assert!(out[warning..prompt].contains("they do NOT go to the Trash"), "{out}");
     assert!(out[warning..prompt].contains("--trash"), "{out}");
     assert!(out.contains("Aborted: nothing was changed."), "{out}");
@@ -2153,6 +2327,7 @@ fn clean_prompt_says_in_capitals_that_deleting_is_permanent() {
     let (ok, out) = env.run(&["clean", "--trash", "--execute"], "no\n");
     assert!(ok);
     assert!(out.contains("Type `yes` to move these items to the Trash: "), "{out}");
+    assert!(out.contains("  estimated to free once the Trash is emptied, "), "{out}");
     assert!(!out.contains("PERMANENT") && !out.contains("delete"), "{out}");
 
     // --yes skips the question and the warning with it.

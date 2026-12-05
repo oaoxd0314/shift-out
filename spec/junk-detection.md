@@ -123,6 +123,7 @@ pub struct JunkCandidate {
     pub side_effect: String,
     pub regenerability: Regenerability,
     pub estimated_reclaimable_bytes: Option<u64>,
+    pub size_on_disk_bytes: u64,
     pub cleanup_strategy: CleanupStrategy,
 }
 
@@ -153,6 +154,8 @@ pub enum CleanupStrategy {
 - 不偵測 APFS clone 與 snapshot，見 [architecture.md](architecture.md) 的「容量的三種定義」。
 
 預估容量可能小於該節點的 allocated size（`scan` 與 Analyzer 顯示的是後者）。篩選（`--min-size`）、排序、清除計畫的 `CleanupItem.bytes` 與清除結果的統計都用預估容量。
+
+一個候選項目因此有兩個數字，都由 core 提供，client 不自己計算：預估可回收容量（`app::reclaimable_bytes`）與磁碟上的大小（`size_on_disk_bytes`，該節點的 allocated size，`app::size_on_disk_bytes`）。兩者的差是 `app::shared_bytes`：有 hard link 在候選項目之外、移除後仍留在磁碟上的部分；預估容量未知時是 0。差不為 0 時 `app::shared_explanation` 給出一句兩個 client 原樣顯示的說明（「X is shared with files outside this item through hard links and stays on disk.」），X 用 `app::human_size` 格式化，兩個 client 的容量文字都來自這個函式。預估可回收容量顯示在 Desktop 候選清單的 RECLAIMABLE 欄、CLI `junk` 的 `RECLAIM` 欄與所有總計；磁碟上的大小顯示在 Desktop 詳細面板的 Size on disk、CLI 的 `on disk:` 那一行（只在兩個數字不同時出現）；`junk --json` 三個數字都有（`estimated_reclaimable_bytes`、`size_on_disk_bytes`、`shared_bytes`）。
 
 ## 風險分級
 
