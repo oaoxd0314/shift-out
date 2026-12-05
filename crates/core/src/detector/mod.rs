@@ -317,13 +317,13 @@ fn convert_match(raw: RawMatch) -> Result<Match, String> {
     let forbidden = match parts.as_slice() {
         [] => true,             // `/`
         [_] if in_home => true, // home itself
-        [_, top, ..] if in_home => FORBIDDEN_HOME_DIRS.contains(&top.as_ref()),
+        [_, top, ..] if in_home => FORBIDDEN_HOME_DIRS.iter().any(|dir| same_name(dir, top)),
         _ => false,
     };
     if forbidden {
         return Err(format!("match path `{target}` is not an allowed target"));
     }
-    if is_children_of && in_home && parts.len() == 2 && parts[1] == "Library" {
+    if is_children_of && in_home && parts.len() == 2 && same_name(&parts[1], "Library") {
         return Err("`children_of = \"~/Library\"` is too broad".into());
     }
 
@@ -356,6 +356,42 @@ fn convert_match(raw: RawMatch) -> Result<Match, String> {
         exclude,
         subpath: raw.subpath,
     })
+}
+
+/// Names compared without regard to letter case: macOS volumes are case-insensitive by default.
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// `path` with every component lowercased.
+fn fold(path: &Path) -> PathBuf {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+/// `path` with symlinks resolved and on-disk spelling, as far as it exists: the deepest
+/// existing ancestor is canonicalised and the remaining components are appended as written.
+fn resolve(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// True if one path is the other or contains it.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 fn is_excluded(name: &str, exclude: &[String]) -> bool {
@@ -502,9 +538,22 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
 
     let mut candidates: Vec<JunkCandidate> = by_node.into_values().collect();
     // User ignores: the path itself, anything inside it, and any ancestor
-    // (cleaning the ancestor would take the ignored path with it).
-    for ignored in rules.ignores.iter().map(|path| expand(path, home)) {
-        candidates.retain(|c| !c.path.starts_with(&ignored) && !ignored.starts_with(&c.path));
+    // (cleaning the ancestor would take the ignored path with it). Compared without
+    // regard to letter case, both as written and as resolved on disk, so another
+    // spelling of the same location is ignored too.
+    if !rules.ignores.is_empty() {
+        let spellings = |path: &Path| [fold(path), fold(&resolve(path))];
+        let ignored: Vec<PathBuf> = rules
+            .ignores
+            .iter()
+            .flat_map(|path| spellings(&expand(path, home)))
+            .collect();
+        candidates.retain(|c| {
+            let [written, resolved] = spellings(&c.path);
+            !ignored
+                .iter()
+                .any(|ignored| overlaps(&written, ignored) || overlaps(&resolved, ignored))
+        });
     }
     candidates.sort_by(|a, b| {
         b.estimated_reclaimable_bytes

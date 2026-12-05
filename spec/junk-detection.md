@@ -52,7 +52,7 @@ enabled = true
 
 [rules.match]
 children_of = "~/Library/Caches"
-exclude = ["com.apple.*", "pnpm", "Homebrew", "go-build", "Yarn", "CocoaPods"]
+exclude = ["com.apple.*", "pnpm", "Homebrew", "go-build", "Yarn", "CocoaPods", "pypoetry"]
 
 [rules.assessment]
 risk = "low"
@@ -96,6 +96,8 @@ requires_confirmation = true
 - `~/Documents`、`~/Desktop`、`~/Downloads`、`~/Pictures`、`~/Movies`、`~/Music` 與其底下的任何路徑
 - `children_of = "~/Library"`（範圍太大）
 - 含 `..` 的路徑；不以 `~/` 或 `/` 開頭的路徑
+
+上面的資料夾名稱（`Documents`、`Library` 等）不分大小寫比對，`~/documents/x` 與 `~/DOCUMENTS` 同樣被拒絕。
 
 ## 候選項目
 
@@ -157,11 +159,11 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 - **祖先與子孫同時是候選項目**：祖先勝出、子孫丟掉，容量不重複計算。例外：子孫的風險比祖先高，或子孫的處理方式不是 Trash 而祖先是 Trash，這時丟掉祖先、保留子孫。
 - 結果中每個節點最多一個候選項目，候選項目之間不互相包含。
 
-例外那條的實際效果：`~/Library/Caches/pypoetry` 會被 `app-caches` 命中，但它底下的 `virtualenvs` 是 High 的 `poetry-virtualenvs`，所以 `virtualenvs` 存在時結果只有它這一筆，`pypoetry` 本身不列出。
+例外那條會讓祖先整筆消失，連帶它底下可以清的部分也不列出。內建規則用 `exclude` 避開這個情況，不讓可清的祖先與不可清的子孫同時成為候選項目：`app-caches` 排除 `pypoetry`，改由 `poetry-cache` 把 `~/Library/Caches/pypoetry` 底下除了 `virtualenvs` 以外的子項目（`cache`、`artifacts`）各自列為 Low 的 Trash 項目，`virtualenvs` 則是 High 的 `poetry-virtualenvs`。`pypoetry` 本身不是候選項目，所以沒有任何可以移到垃圾桶的項目包含 `virtualenvs`。
 
 ## 內建規則
 
-`rules/` 的內容：`macos.toml` 15 條、`developer.toml` 28 條，共 43 條，全部是 `enabled = true`、`requires_confirmation = true`。下表依檔案內的順序，也就是載入順序（`macos.toml` 先）。
+`rules/` 的內容：`macos.toml` 15 條、`developer.toml` 33 條，共 48 條，全部是 `enabled = true`、`requires_confirmation = true`。下表依檔案內的順序，也就是載入順序（`macos.toml` 先）。
 
 欄位說明：「風險」是規則原本的風險；「可否重建」是 `regenerability` 的值；「處理方式」的 Trash 是 `move_to_trash`，Managed 是 `managed`（括號內是 managed action），Inspect 是 `inspect_only`。
 
@@ -169,7 +171,7 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 
 | Rule id | 名稱 | 類別 | 位置 | 風險 | 可否重建 | 處理方式 |
 |---|---|---|---|---|---|---|
-| `app-caches` | App Caches | `cache` | `~/Library/Caches` 的每個直接子項目（排除 `com.apple.*`、`pnpm`、`Homebrew`、`go-build`、`Yarn`、`CocoaPods`） | Low | `regenerable` | Trash |
+| `app-caches` | App Caches | `cache` | `~/Library/Caches` 的每個直接子項目（排除 `com.apple.*`、`pnpm`、`Homebrew`、`go-build`、`Yarn`、`CocoaPods`、`pypoetry`） | Low | `regenerable` | Trash |
 | `user-logs` | User Logs | `logs` | `~/Library/Logs` 的每個直接子項目（排除 `com.apple.*`、`CoreSimulator`） | Medium | `not_regenerable` | Trash |
 | `system-logs` | System-wide Logs | `logs` | `/Library/Logs` 的每個直接子項目（排除 `com.apple.*`） | Medium | `not_regenerable` | Trash |
 | `user-trash` | Trash | `trash` | `~/.Trash` | Low | `not_regenerable` | Managed（`empty_trash`） |
@@ -205,6 +207,7 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 | `xcode-ios-device-logs` | Xcode iOS Device Logs | `developer` | `~/Library/Developer/Xcode/iOS Device Logs` | Medium | `not_regenerable` | Trash |
 | `pnpm-cache` | pnpm Metadata Cache | `developer` | `~/Library/Caches/pnpm` | Low | `regenerable` | Trash |
 | `poetry-virtualenvs` | Poetry Virtualenvs | `developer` | `~/Library/Caches/pypoetry/virtualenvs` | High | `conditional` | Inspect |
+| `poetry-cache` | Poetry Cache | `developer` | `~/Library/Caches/pypoetry` 的每個直接子項目（排除 `virtualenvs`） | Low | `regenerable` | Trash |
 | `homebrew-cache` | Homebrew Downloads | `developer` | `~/Library/Caches/Homebrew` | Low | `regenerable` | Trash |
 | `go-build-cache` | Go Build Cache | `developer` | `~/Library/Caches/go-build` | Low | `regenerable` | Trash |
 | `yarn-cache` | Yarn Cache | `developer` | `~/Library/Caches/Yarn` | Low | `regenerable` | Trash |
@@ -217,6 +220,10 @@ Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 | `ollama-models` | Ollama Models | `developer` | `~/.ollama/models` | High | `conditional` | Inspect |
 | `android-avd` | Android Virtual Devices | `developer` | `~/.android/avd` | High | `not_regenerable` | Inspect |
 | `android-cache` | Android SDK Cache | `developer` | `~/.android/cache` | Low | `regenerable` | Trash |
+| `npm-npx-cache` | npx Cache | `developer` | `~/.npm/_npx` | Medium | `regenerable` | Trash |
+| `uv-cache` | uv Cache | `developer` | `~/.cache/uv` | Medium | `regenerable` | Trash |
+| `puppeteer-browsers` | Puppeteer Browsers | `developer` | `~/.cache/puppeteer` | Medium | `regenerable` | Trash |
+| `lmstudio-models` | LM Studio Models | `developer` | `~/.lmstudio/models` | High | `conditional` | Inspect |
 
 ## 使用者規則檔（`rules.local.toml`）
 
@@ -285,7 +292,13 @@ requires_confirmation = true
 
 - 在辨識與規則衝突處理完才套用，丟掉下列候選項目：路徑就是 ignore 的路徑、在它底下、或是它的**祖先**（清掉祖先會連 ignore 的路徑一起清掉）。同層的其他項目不受影響。
 - `~/` 以傳給 `detect` 的 `home` 展開。
-- 以路徑的字面逐段比對：不解析 symlink，大小寫與 Unicode 正規化不同的寫法視為不同路徑。ignore 的路徑不需要存在於掃描結果裡。
+- 比對只會往「多擋」的方向放寬：同一個位置的不同寫法都算命中，絕不會因此少擋。ignore 的路徑與候選項目的路徑各取兩種寫法，任一組合符合上面的關係就丟掉該候選項目：
+  - **字面的寫法**：路徑原本的文字。
+  - **解析後的寫法**：把路徑中實際存在於磁碟上的最深一段解析成真實位置（解開 symlink，並換成磁碟上實際的大小寫與 Unicode 寫法），其餘不存在的部分照原文接在後面。整個路徑都不存在時就等於字面的寫法。
+- 兩種寫法都逐段比對，而且不分大小寫（每一段先轉成 Unicode 小寫）。macOS 的磁碟預設不分大小寫，所以 `~/library/caches/jetbrains` 與 `~/Library/Caches/JetBrains` 是同一個 ignore。在區分大小寫的磁碟上，這會讓只差大小寫的另一個資料夾也被擋掉。
+- 字面的比對不做 Unicode 正規化（NFC 與 NFD 的文字視為不同）；路徑存在於磁碟上時，解析後的寫法會是磁碟上的那一種，所以兩種正規化形式仍然會對上。
+- 透過 symlink 的另一種寫法（例如掃描的 home 是 symlink，ignore 寫的是真實路徑，或反過來）會對上；祖先那條規則在不分大小寫與 symlink 兩種情況下都成立。
+- ignore 的路徑不需要存在於掃描結果裡，也不需要存在於磁碟上。
 - 因為在衝突處理完才套用，ignore 只會讓候選項目變少：因為祖先勝出而被丟掉的子孫，不會因為祖先被 ignore 而重新出現。
 
 ### 存檔

@@ -311,6 +311,27 @@ strategy = "inspect_only"
 requires_confirmation = true
 
 [[rules]]
+id = "poetry-cache"
+name = "Poetry Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Caches/pypoetry"
+# virtualenvs holds project environments, not cache; it has its own rule above.
+exclude = ["virtualenvs"]
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Poetry package index cache and downloaded package archives"
+side_effect = "Package metadata and archives are downloaded again on next `poetry install`"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
 id = "homebrew-cache"
 name = "Homebrew Downloads"
 category = "developer"
@@ -536,4 +557,80 @@ side_effect = "SDK metadata is fetched again on next use"
 
 [rules.cleanup]
 strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "npm-npx-cache"
+name = "npx Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.npm/_npx"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Packages npm installed to run `npx` commands"
+side_effect = "Stop running `npx` commands first; each package is downloaded again the next time it is run with `npx`"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "uv-cache"
+name = "uv Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.cache/uv"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "uv global cache of downloaded and locally built Python packages"
+side_effect = "Packages are downloaded and rebuilt on next install; existing environments keep working"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "puppeteer-browsers"
+name = "Puppeteer Browsers"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.cache/puppeteer"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Browser binaries downloaded by Puppeteer"
+side_effect = "Puppeteer scripts fail until `npx puppeteer browsers install` downloads the browsers again"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "lmstudio-models"
+name = "LM Studio Models"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.lmstudio/models"
+
+[rules.assessment]
+risk = "high"
+regenerability = "conditional"
+reason = "Models downloaded by the user with LM Studio"
+side_effect = "Removed models must be downloaded again; delete individual ones in LM Studio's My Models"
+
+[rules.cleanup]
+strategy = "inspect_only"
 requires_confirmation = true

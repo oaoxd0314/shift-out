@@ -9,8 +9,8 @@ enabled = true
 
 [rules.match]
 children_of = "~/Library/Caches"
-# com.apple.* is left to macOS; the other names have their own rule in developer.toml.
-exclude = ["com.apple.*", "pnpm", "Homebrew", "go-build", "Yarn", "CocoaPods"]
+# com.apple.* is left to macOS; the other names have their own rules in developer.toml.
+exclude = ["com.apple.*", "pnpm", "Homebrew", "go-build", "Yarn", "CocoaPods", "pypoetry"]
 
 [rules.assessment]
 risk = "low"
