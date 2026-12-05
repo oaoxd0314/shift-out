@@ -170,7 +170,7 @@ impl ShiftOut {
     pub(crate) fn settings_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let rules = self.rules();
         // While a cleanup runs the rules do not change: every control that edits is off.
-        let locked = self.cleaning();
+        let locked = self.busy();
         let head = |label: &'static str| {
             div()
                 .text_xs()
@@ -286,7 +286,7 @@ impl ShiftOut {
     fn rule_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let cx = &*cx;
         let rules = self.rules();
-        let locked = self.cleaning();
+        let locked = self.busy();
         let list = rules.list();
         let overrides = rules.overrides();
         range

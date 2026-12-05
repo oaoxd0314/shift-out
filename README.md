@@ -11,7 +11,7 @@ Find and clear what fills macOS System Data. shift-out scans your home folder, l
 ## Highlights
 
 - Dry run by default. Nothing changes until you confirm.
-- Cleaning with the CLI deletes the items permanently, so the space is freed at once. `clean --trash` moves them to the Trash instead, which frees the space when you empty the Trash. The desktop app moves items to the Trash.
+- Cleaning deletes the items permanently, in the CLI and in the desktop app, so the space is freed at once. `clean --trash`, or Move to Trash instead in the desktop app's confirm dialog, moves them to the Trash, which frees the space when you empty the Trash.
 - Never touches project folders (`node_modules`, `target`, build output) or `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`.
 - Items that need a tool's own cleanup (Docker, the pnpm store, simulators) are listed with the command to run, but not cleaned.
 - Runs locally. No paths or scan results leave your Mac.
@@ -108,8 +108,9 @@ The sidebar has four views: Disk Analyzer, Junk Inspector, History and Settings.
 1. Click Scan Home, or Choose Folder… for another folder. Scanning is read-only. The result is saved, so the next launch opens it directly; click Rescan to refresh.
 2. Disk Analyzer shows usage by category, a sunburst chart and the contents of the current folder. Click a segment or a folder to go deeper. This view cannot delete anything.
 3. Junk Inspector lists candidates by SIZE, RISK, RULE and PATH. Click a row to see Why and Side effect. Check the items you want, or use the Select chips (Low, Medium) and the Size chips (All, ≥ 1 GB, ≥ 100 MB). Never clean this adds the path to the ignore list.
-4. Click Review Cleanup to see a dry run of the checked items, then Move N items to Trash to confirm. This is the only button in the app that moves anything.
-5. History lists past runs. Settings edits the rules file: set a rule to Default, Low, Medium, High or Protected, Remove an ignored path, and Reload after editing the file by hand.
+4. Click Review Cleanup to see a dry run of the checked items, then Remove N items…. A dialog asks once more, "Delete N items permanently?": Delete permanently removes the items for good and frees their space at once, Move to Trash instead keeps them in the Trash until you empty it, and Cancel or Escape goes back to the review. These two buttons are the only ones in the app that remove anything.
+5. A loading screen shows the run in three steps, 1 Removing, 2 Rescanning and 3 Finding junk, with one progress bar and the item or folder in hand. A removal cannot be cancelled; Stop rescan only skips the rescan. When it is done the candidate list is back, built from the new scan with your filters kept, and a notice above it says what happened, for example "Deleted 12 items, 3.4 GB freed". If items were skipped or failed, Details lists them.
+6. History lists past runs with their disposal (Delete or Trash). Settings edits the rules file: set a rule to Default, Low, Medium, High or Protected, Remove an ignored path, and Reload after editing the file by hand.
 
 ## Safety
 

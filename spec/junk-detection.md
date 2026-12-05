@@ -152,13 +152,13 @@ pub enum CleanupStrategy {
 |---|---|---|---|
 | Low | 可重建的快取 | 預設選取 | 可勾選，預設勾選 |
 | Medium | 清掉會影響開發或 App 狀態的東西，以及無法重建的紀錄檔：DerivedData、套件管理器的全域快取、紀錄檔 | `--risk` 包含 `medium` 才選取 | 可勾選，預設不勾選 |
-| High | 備份、archive、模型、虛擬裝置這類可能無法重建或重建代價很高的資料 | `--risk` 包含 `high` 才選取，並顯示警告 | 不能勾選 |
+| High | 備份、archive、模型、虛擬裝置這類可能無法重建或重建代價很高的資料 | `--risk` 包含 `high` 才選取，並顯示警告 | 可勾選，預設不勾選；Review 畫面與確認對話框顯示警告 |
 | Protected | 系統重要資料（swap、系統暫存資料夾） | 永遠不選 | 不能勾選 |
 
 風險之外還有兩個條件決定一個候選項目能不能被清：
 
 - **處理方式**：兩個 client 都只會選 `remove` 的項目。`managed`、`inspect_only` 的項目會列出來，但不會被選取，Cleanup Engine 也不執行它們（見 [cleanup.md](cleanup.md)）。內建的 High 規則全部是 `inspect_only`。
-- **可否重建**：CLI 的 `clean` 永遠不選 `not_regenerable` 的項目。Desktop 允許勾選 Low 或 Medium 的 `not_regenerable` 項目，但不會預設勾選。
+- **可否重建**：CLI 的 `clean` 永遠不選 `not_regenerable` 的項目。Desktop 開啟「Include items that cannot be regenerated」開關後才能勾選 `not_regenerable` 的項目，不會預設勾選；Review 畫面與確認對話框會寫出數量。
 
 Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 

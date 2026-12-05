@@ -1,23 +1,23 @@
 //! One scan on screen and everything done with it: the filter, the checkboxes, the dry-run
-//! review, the confirmed cleanup and the stale state afterwards. No UI types; the platform is
-//! always a parameter.
+//! review, the confirm dialog, the removal, the rescan after it and the result notice. No UI
+//! types; the platform is always a parameter.
 //!
 //! Every decision is the core's (`shift_out_core::app`): what may be checked, what a filter
-//! selects, how the rules file is loaded and edited, when a saved scan is forgotten. This
-//! module only keeps the state the screen needs between two clicks.
+//! selects, how the rules file is loaded and edited, and how a cleanup is run, recorded and
+//! summed up (`app::run_cleanup`). This module only keeps the state the screen needs between
+//! two clicks.
 
 use std::path::{Path, PathBuf};
 
 use shift_out_core::app::{
-    self, DataPaths, EditOutcome, Exclusion, Filter, IgnorePathError, RuleEdit, RuleEditError,
-    Rules, Scan, Selection,
+    self, CleanupRun, DataPaths, EditOutcome, Exclusion, Filter, IgnorePathError, RuleEdit,
+    RuleEditError, Rules, Scan, Selection,
 };
 use shift_out_core::cleaner::{self, RunMode};
 use shift_out_core::model::{
-    CleanupPlan, CleanupReport, Disposal, FileTree, ItemOutcome, JunkCandidate, RiskLevel,
+    CleanupPlan, CleanupProgress, CleanupReport, Disposal, FileTree, JunkCandidate, RiskLevel,
 };
 use shift_out_core::platform::{DiskUsage, Platform};
-use shift_out_core::storage::History;
 
 pub const RISKS: [RiskLevel; 4] = [
     RiskLevel::Low,
@@ -39,26 +39,46 @@ pub struct Warnings {
 pub enum Stage {
     /// Choosing candidates.
     List,
-    /// The dry run of `plan` is on screen, waiting for Cancel or the explicit confirm.
+    /// The dry run of `plan` is on screen, waiting for Cancel or the remove button.
     Review {
         plan: CleanupPlan,
         report: CleanupReport,
         warnings: Warnings,
     },
-    /// The real run of the reviewed plan is in progress on another thread. `report` is still
-    /// the dry run, kept so the screen can go on listing the items.
-    Cleaning {
+    /// The confirm dialog is open over the review. Only here can a real run start.
+    Confirm {
+        plan: CleanupPlan,
         report: CleanupReport,
         warnings: Warnings,
-        /// Items the dry run said would be moved.
+    },
+    /// Step 1 of the run: the confirmed plan is being removed on another thread.
+    Removing {
+        disposal: Disposal,
+        /// Items the dry run said would be removed.
         count: usize,
     },
-    /// The real run happened.
-    Done {
-        report: CleanupReport,
-        /// Available bytes after minus before, as observed on the volume.
-        available_delta: Option<i128>,
-    },
+    /// Step 2: the removal is over and the root is being scanned again.
+    Rescanning,
+    /// Step 3: the new scan is in; junk is being detected in it.
+    FindingJunk,
+    /// The per-item results of the last cleanup, opened from the result notice.
+    Details,
+}
+
+/// What the result rows say about one cleaned item besides its outcome. Taken from the
+/// candidates when the run is confirmed: after the rescan those candidates are gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemNote {
+    pub path: PathBuf,
+    pub side_effect: String,
+    pub not_regenerable: bool,
+}
+
+/// The last real run of this root: what the result notice and its Details screen show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastCleanup {
+    pub run: CleanupRun,
+    pub notes: Vec<ItemNote>,
 }
 
 /// Why a change to the rules file was not made.
@@ -85,11 +105,12 @@ pub struct Session {
     filter: Filter,
     pub stage: Stage,
     stale: bool,
-    /// Set when a report could not be written to the history database.
+    /// Set when the dry run of a review could not be written to the history database.
     pub history_error: Option<String>,
-    /// Set when the saved scan could not be written, or could not be deleted when the
-    /// cleanup was confirmed.
+    /// Set when the saved scan could not be written.
     pub cache_error: Option<String>,
+    /// The last real run, until its notice is dismissed. Survives the rescan that follows it.
+    last: Option<LastCleanup>,
     /// The rules `candidates` were detected with. While they are blocked there are no
     /// candidates and no cleanup.
     pub rules: Rules,
@@ -103,54 +124,43 @@ fn sort(candidates: &mut [JunkCandidate]) {
     candidates.sort_by_key(|candidate| std::cmp::Reverse(bytes_of(candidate)));
 }
 
-/// The real run of one reviewed plan, to be executed off the main thread. Only
-/// `Session::begin_cleanup` makes one, and running it consumes it.
+/// The real run of one confirmed plan, to be executed off the main thread. Only
+/// `Session::confirm` makes one, and running it consumes it.
 #[derive(Debug)]
 pub struct CleanupJob {
     plan: CleanupPlan,
     root: PathBuf,
     home: PathBuf,
-    history_db: PathBuf,
+    paths: DataPaths,
+    mode: RunMode,
+    notes: Vec<ItemNote>,
 }
 
 /// What a finished `CleanupJob` hands back to its session.
 #[derive(Debug)]
-pub struct CleanupOutcome {
-    report: CleanupReport,
-    available_delta: Option<i128>,
-    history_error: Option<String>,
-}
-
-fn record(db: &Path, report: &CleanupReport) -> Option<String> {
-    let recorded = History::open(db).and_then(|history| history.record(report));
-    recorded.err().map(|err| err.to_string())
-}
+pub struct CleanupOutcome(LastCleanup);
 
 impl CleanupJob {
-    /// Moves the plan's items to the Trash. The report is recorded here, right after the run
-    /// and before anything is handed back. The saved scan was already forgotten when the job
-    /// was handed out.
-    pub fn run(self, platform: &dyn Platform) -> CleanupOutcome {
-        let before = platform.disk_usage(&self.root).ok();
-        let mode = RunMode::Real(Disposal::Trash);
-        let report = cleaner::execute(
+    /// The core's cleanup run: it forgets the saved scan, removes the items and records the
+    /// run. `on_progress` is the core's callback, once before each item and once at the end.
+    pub fn run(
+        self,
+        platform: &dyn Platform,
+        on_progress: &mut dyn FnMut(CleanupProgress),
+    ) -> CleanupOutcome {
+        let run = app::run_cleanup(
             &self.plan,
             platform,
+            &self.paths,
             &self.root,
             &self.home,
-            mode,
-            &mut |_| {},
+            self.mode,
+            on_progress,
         );
-        let history_error = record(&self.history_db, &report);
-        let after = platform.disk_usage(&self.root).ok();
-        let available_delta = before
-            .zip(after)
-            .map(|(before, after)| after.available_bytes as i128 - before.available_bytes as i128);
-        CleanupOutcome {
-            report,
-            available_delta,
-            history_error,
-        }
+        CleanupOutcome(LastCleanup {
+            run,
+            notes: self.notes,
+        })
     }
 }
 
@@ -189,14 +199,15 @@ impl Session {
             stage: Stage::List,
             stale: false,
             history_error: None,
+            last: None,
             rules,
         }
     }
 
     /// Detects again in the tree already in memory, after the rules changed. The candidates
-    /// are different ones now, so nothing stays checked, a review in progress is dropped and
-    /// rule chips of rules without candidates are released. After a real cleanup the tree is
-    /// out of date and is left alone until the rescan.
+    /// are different ones now, so nothing stays checked, a review in progress (with its
+    /// dialog) is dropped and rule chips of rules without candidates are released. After a
+    /// real cleanup the tree is out of date and is left alone until the rescan.
     fn redetect(&mut self) {
         if self.stale {
             return;
@@ -211,14 +222,18 @@ impl Session {
         self.stage = Stage::List;
     }
 
-    fn cleaning(&self) -> bool {
-        matches!(self.stage, Stage::Cleaning { .. })
+    /// True from the confirm until the list is back: removing, rescanning or finding junk.
+    fn busy(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Removing { .. } | Stage::Rescanning | Stage::FindingJunk
+        )
     }
 
     /// Saves one change to the rules file, then detects again. Does not scan. If the change
-    /// cannot be saved, nothing changes. Refused while a cleanup is running.
+    /// cannot be saved, nothing changes. Refused while a cleanup run is in progress.
     pub fn edit_rules(&mut self, edit: &RuleEdit) -> Result<(), EditError> {
-        if self.cleaning() {
+        if self.busy() {
             return Err(EditError::CleanupRunning);
         }
         let outcome = self.rules.apply(edit).map_err(EditError::Rule)?;
@@ -240,9 +255,9 @@ impl Session {
     }
 
     /// Reads the rules file again (it may have been edited by hand) and detects again.
-    /// Refused while a cleanup is running.
+    /// Refused while a cleanup run is in progress.
     pub fn reload_rules(&mut self) -> Result<(), EditError> {
-        if self.cleaning() {
+        if self.busy() {
             return Err(EditError::CleanupRunning);
         }
         self.rules = Rules::load(self.rules.path());
@@ -281,9 +296,20 @@ impl Session {
         self.stale
     }
 
-    /// True while the real run is in progress.
-    pub fn is_cleaning(&self) -> bool {
-        self.cleaning()
+    /// True while the cleanup run is on screen: removing, rescanning or finding junk. Nothing
+    /// that changes the rules, the selection or the scan may start meanwhile.
+    pub fn is_busy(&self) -> bool {
+        self.busy()
+    }
+
+    /// True while items are being removed. The window stays open until this is over.
+    pub fn is_removing(&self) -> bool {
+        matches!(self.stage, Stage::Removing { .. })
+    }
+
+    /// True while the rescan after a removal is running (walking the disk or finding junk).
+    pub fn is_rescanning(&self) -> bool {
+        matches!(self.stage, Stage::Rescanning | Stage::FindingJunk)
     }
 
     // --- filter and checkboxes ---
@@ -384,29 +410,47 @@ impl Session {
             .find(|candidate| candidate.path == path)
     }
 
+    fn note_at(&self, path: &Path) -> Option<&ItemNote> {
+        let notes = &self.last.as_ref()?.notes;
+        notes.iter().find(|note| note.path == path)
+    }
+
+    /// The side effect of a reviewed or cleaned item.
     pub fn side_effect_of(&self, path: &Path) -> Option<&str> {
-        self.candidate_at(path)
-            .map(|candidate| candidate.side_effect.as_str())
-    }
-
-    /// True for a candidate that is only cleanable through the "cannot be regenerated" opt-in.
-    pub fn is_not_regenerable(&self, path: &Path) -> bool {
-        self.candidate_at(path).is_some_and(app::is_not_regenerable)
-    }
-
-    pub fn report(&self) -> Option<&CleanupReport> {
-        match &self.stage {
-            Stage::List => None,
-            Stage::Review { report, .. }
-            | Stage::Cleaning { report, .. }
-            | Stage::Done { report, .. } => Some(report),
+        match self.stage {
+            Stage::Details => self.note_at(path).map(|note| note.side_effect.as_str()),
+            _ => self
+                .candidate_at(path)
+                .map(|candidate| candidate.side_effect.as_str()),
         }
     }
 
-    // --- review and cleanup ---
+    /// True for an item that is only cleanable through the "cannot be regenerated" opt-in.
+    pub fn is_not_regenerable(&self, path: &Path) -> bool {
+        match self.stage {
+            Stage::Details => self.note_at(path).is_some_and(|note| note.not_regenerable),
+            _ => self.candidate_at(path).is_some_and(app::is_not_regenerable),
+        }
+    }
+
+    /// The report on screen: the dry run under review, or the last run in its Details screen.
+    pub fn report(&self) -> Option<&CleanupReport> {
+        match &self.stage {
+            Stage::Review { report, .. } | Stage::Confirm { report, .. } => Some(report),
+            Stage::Details => self.last.as_ref().map(|last| &last.run.report),
+            Stage::List | Stage::Removing { .. } | Stage::Rescanning | Stage::FindingJunk => None,
+        }
+    }
+
+    /// The last real run, for the result notice. `None` once the notice is dismissed.
+    pub fn last_cleanup(&self) -> Option<&CleanupRun> {
+        self.last.as_ref().map(|last| &last.run)
+    }
+
+    // --- review ---
 
     fn refuse_stale(&self) -> Result<(), String> {
-        if self.cleaning() {
+        if self.busy() {
             return Err("A cleanup is already running.".into());
         }
         if self.stale {
@@ -415,8 +459,8 @@ impl Session {
         Ok(())
     }
 
-    /// The dry run: plans the checked candidates and asks the cleaner what it would do.
-    /// Changes nothing on disk.
+    /// The dry run: plans the checked candidates and asks the core what a permanent deletion
+    /// would do with each. Changes nothing on disk.
     pub fn review(&mut self, platform: &dyn Platform) -> Result<(), String> {
         self.rules_blocked()?;
         self.refuse_stale()?;
@@ -438,27 +482,47 @@ impl Session {
             .map(|&index| self.candidates[index].clone())
             .collect();
         let plan = cleaner::plan(self.tree(), &selected);
-        let mode = RunMode::DryRun(Disposal::Trash);
-        let report = cleaner::execute(&plan, platform, &self.root, &self.home, mode, &mut |_| {});
-        self.history_error = record(&self.paths.history_db, &report);
+        let mode = RunMode::DryRun(Disposal::default());
+        let (root, home) = (&self.root, &self.home);
+        let run = app::run_cleanup(&plan, platform, &self.paths, root, home, mode, &mut |_| {});
+        self.history_error = run.history_error;
         self.stage = Stage::Review {
             plan,
-            report,
+            report: run.report,
             warnings,
         };
         Ok(())
     }
 
+    /// Cancel on the review screen: back to the list. Not while the dialog is open.
     pub fn cancel_review(&mut self) {
         if matches!(self.stage, Stage::Review { .. }) {
             self.stage = Stage::List;
         }
     }
 
-    /// The confirm of the plan under review: hands out its real run, once. Only valid from
-    /// the review stage. From here on the session is stale and in the cleaning stage until
-    /// `finish_cleanup`; a second call is refused.
-    pub fn begin_cleanup(&mut self) -> Result<CleanupJob, String> {
+    /// Items and bytes the dry run on screen says a run would remove.
+    pub fn would_remove(&self) -> app::Tally {
+        match &self.stage {
+            Stage::Review { report, .. } | Stage::Confirm { report, .. } => {
+                app::summarize(report).deleted
+            }
+            _ => app::Tally::default(),
+        }
+    }
+
+    /// The warnings of the plan under review.
+    pub fn warnings(&self) -> Warnings {
+        match &self.stage {
+            Stage::Review { warnings, .. } | Stage::Confirm { warnings, .. } => *warnings,
+            _ => Warnings::default(),
+        }
+    }
+
+    // --- confirm dialog ---
+
+    /// The remove button of the review: opens the confirm dialog. Starts nothing.
+    pub fn open_confirm(&mut self) -> Result<(), String> {
         self.rules_blocked()?;
         self.refuse_stale()?;
         let Stage::Review {
@@ -469,45 +533,148 @@ impl Session {
         else {
             return Err("Review the cleanup before running it.".into());
         };
+        if app::summarize(report).deleted.items == 0 {
+            return Err("The dry run found nothing that can be removed.".into());
+        }
+        self.stage = Stage::Confirm {
+            plan: plan.clone(),
+            report: report.clone(),
+            warnings: *warnings,
+        };
+        Ok(())
+    }
+
+    /// Cancel or Escape in the dialog: back to the review, with nothing changed.
+    pub fn close_confirm(&mut self) {
+        if let Stage::Confirm {
+            plan,
+            report,
+            warnings,
+        } = &self.stage
+        {
+            self.stage = Stage::Review {
+                plan: plan.clone(),
+                report: report.clone(),
+                warnings: *warnings,
+            };
+        }
+    }
+
+    pub fn is_confirming(&self) -> bool {
+        matches!(self.stage, Stage::Confirm { .. })
+    }
+
+    /// A button of the confirm dialog: hands out the real run of the plan under review, once.
+    /// Only valid while the dialog is open. From here on the session is stale and busy; a
+    /// second call is refused. `mode` is the dialog's choice and is never a dry run.
+    pub fn confirm(&mut self, mode: RunMode) -> Result<CleanupJob, String> {
+        self.rules_blocked()?;
+        self.refuse_stale()?;
+        let Stage::Confirm { plan, report, .. } = &self.stage else {
+            return Err("Confirm the cleanup in the dialog before running it.".into());
+        };
+        if mode.is_dry_run() {
+            return Err("The confirm dialog starts a real run, not a dry run.".into());
+        }
+        let notes = plan
+            .items
+            .iter()
+            .filter_map(|item| self.candidate_at(&item.path))
+            .map(|candidate| ItemNote {
+                path: candidate.path.clone(),
+                side_effect: candidate.side_effect.clone(),
+                not_regenerable: app::is_not_regenerable(candidate),
+            })
+            .collect();
         let job = CleanupJob {
             plan: plan.clone(),
             root: self.root.clone(),
             home: self.home.clone(),
-            history_db: self.paths.history_db.clone(),
+            paths: self.paths.clone(),
+            mode,
+            notes,
         };
-        let (count, _) = tally(report, |o| *o == ItemOutcome::WouldTrash);
-        // Stale before the job leaves: files may move from now on. The saved scan goes now
-        // too, so a run that is cut short cannot leave one that describes the disk before it.
+        let count = app::summarize(report).deleted.items;
+        // Stale before the job leaves: files go from now on.
         self.stale = true;
-        self.cache_error = app::forget_saved_scan(&self.paths, &self.root);
-        self.stage = Stage::Cleaning {
-            report: report.clone(),
-            warnings: *warnings,
+        self.last = None;
+        self.stage = Stage::Removing {
+            disposal: mode.disposal(),
             count,
         };
         Ok(job)
     }
 
-    /// Takes the result of the job `begin_cleanup` handed out. Ignored in any other stage.
-    pub fn finish_cleanup(&mut self, outcome: CleanupOutcome) {
-        if !self.cleaning() {
-            return;
-        }
-        self.history_error = outcome.history_error;
-        self.stage = Stage::Done {
-            report: outcome.report,
-            available_delta: outcome.available_delta,
-        };
-    }
-}
+    // --- the run: removing, rescanning, finding junk ---
 
-/// (count, bytes) of the results matching `pred`.
-pub fn tally(report: &CleanupReport, pred: fn(&ItemOutcome) -> bool) -> (usize, u64) {
-    let matching = report.results.iter().filter(|(_, outcome)| pred(outcome));
-    (
-        matching.clone().count(),
-        matching.map(|(item, _)| item.bytes).sum(),
-    )
+    /// Takes the result of the job `confirm` handed out and moves on to the rescan. Ignored
+    /// in any other stage. True when the caller has to start the rescan now.
+    pub fn finish_removal(&mut self, outcome: CleanupOutcome) -> bool {
+        if !self.is_removing() {
+            return false;
+        }
+        self.last = Some(outcome.0);
+        self.stage = Stage::Rescanning;
+        true
+    }
+
+    /// The rescan has walked the disk; junk is being detected in the new tree.
+    pub fn finding_junk(&mut self) {
+        if self.stage == Stage::Rescanning {
+            self.stage = Stage::FindingJunk;
+        }
+    }
+
+    /// The rescan was stopped or gave no scan: back to the list of this scan, which stays
+    /// stale, so nothing can be cleaned until a scan completes. The result notice stays.
+    pub fn rescan_stopped(&mut self) {
+        if self.is_rescanning() {
+            self.stage = Stage::List;
+        }
+    }
+
+    /// Puts this session, built from a new scan, in the place of `previous`. The size step is
+    /// a view setting and outlives every rescan. After a cleanup of `previous`, when this is a
+    /// scan of the same root, the rest of the filter is kept too (rule chips only for rules that still have candidates, so no chip is
+    /// left that nobody can switch off) and the result notice moves over. The checked set
+    /// stays the core's default selection of the new candidates.
+    pub fn after(mut self, previous: Session) -> Session {
+        self.filter.min_size = previous.filter.min_size;
+        if previous.stale && previous.root == self.root {
+            let candidates = &self.candidates;
+            self.filter.rules = previous.filter.rules;
+            self.filter
+                .rules
+                .retain(|id| candidates.iter().any(|c| &c.rule_id == id));
+            self.filter.include_not_regenerable = previous.filter.include_not_regenerable;
+            self.last = previous.last;
+        }
+        self
+    }
+
+    // --- result notice ---
+
+    /// "Details" on the result notice: the per-item results of the last run.
+    pub fn open_details(&mut self) {
+        if self.stage == Stage::List && self.last.is_some() {
+            self.stage = Stage::Details;
+        }
+    }
+
+    /// "Back" on the Details screen.
+    pub fn close_details(&mut self) {
+        if self.stage == Stage::Details {
+            self.stage = Stage::List;
+        }
+    }
+
+    /// Dismisses the result notice, and with it the way to its Details.
+    pub fn dismiss_notice(&mut self) {
+        if matches!(self.stage, Stage::List | Stage::Details) {
+            self.last = None;
+            self.stage = Stage::List;
+        }
+    }
 }
 
 #[cfg(test)]

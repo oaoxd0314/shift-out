@@ -1,13 +1,14 @@
 //! shift-out desktop: scan, inspect junk, review and run a cleanup, show history.
 //! Rendering only lives in this file and the `*_view` modules; the logic is in
-//! `session`, `quick_select`, `explore` and `sunburst`, and every decision they make is the
-//! core's (`shift_out_core::app`).
+//! `session`, `progress`, `quick_select`, `explore` and `sunburst`, and every decision they
+//! make is the core's (`shift_out_core::app`).
 
 mod analyzer_view;
 mod explore;
 mod format;
 mod history_view;
 mod junk_view;
+mod progress;
 mod quick_select;
 mod session;
 mod settings_view;
@@ -20,11 +21,12 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, PathPromptOptions, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Application, Bounds, Context, Div, FocusHandle, KeyDownEvent,
+    PathPromptOptions, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px,
+    rgb, size,
 };
 use shift_out_core::app::{self, Category, DataPaths, Rules, ScanSource, Usage};
-use shift_out_core::model::{FileTree, NodeId, ScanProgress};
+use shift_out_core::model::{CleanupProgress, FileTree, NodeId, ScanProgress};
 use shift_out_core::platform::macos::MacOs;
 use shift_out_core::platform::{DiskUsage, Platform};
 use shift_out_core::scanner::ScanOptions;
@@ -43,13 +45,18 @@ enum View {
     Settings,
 }
 
-struct Running {
+pub(crate) struct Running {
     generation: u64,
     root: PathBuf,
     started: Instant,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<ScanProgress>>>,
+    /// Set by the worker once the disk is walked and junk detection has started.
+    detecting: Arc<AtomicBool>,
 }
+
+/// The slot the removal worker writes its progress to. The window reads it when it repaints.
+type RemovalProgress = Arc<Mutex<Option<CleanupProgress>>>;
 
 struct ShiftOut {
     home: PathBuf,
@@ -80,10 +87,14 @@ struct ShiftOut {
     /// the file itself and carries its own.
     rules: Rules,
     message: Option<String>,
+    /// Junk Inspector: progress of the removal in flight, if any.
+    removal: Option<RemovalProgress>,
+    /// Focus of the window's root, so that Escape reaches the confirm dialog.
+    focus: FocusHandle,
 }
 
 impl ShiftOut {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
         let paths = DataPaths::for_home(&home);
         ShiftOut {
@@ -104,13 +115,15 @@ impl ShiftOut {
             focused: None,
             history: Vec::new(),
             message: None,
+            removal: None,
+            focus: cx.focus_handle(),
         }
     }
 
     /// Shows the saved scan of `root` if there is one. Without one, scans only when
     /// `scan_if_missing` (the user picked this root); at launch the app waits for the button.
     fn open_root(&mut self, root: PathBuf, scan_if_missing: bool, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.cleaning() {
+        if self.running.is_some() || self.busy() {
             return;
         }
         self.generation += 1;
@@ -127,8 +140,8 @@ impl ShiftOut {
         cx.spawn(async move |this, cx| {
             let opened = load.await;
             this.update(cx, |this, cx| {
-                // An explicit scan started meanwhile wins.
-                if this.loading != Some(generation) {
+                // An explicit scan started meanwhile wins, and so does a cleanup run.
+                if this.loading != Some(generation) || this.busy() {
                     return;
                 }
                 this.loading = None;
@@ -149,14 +162,29 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// True while the confirmed cleanup is running in the background. Nothing that replaces
-    /// the session or changes the rules may start meanwhile.
-    pub(crate) fn cleaning(&self) -> bool {
-        self.session.as_ref().is_some_and(Session::is_cleaning)
+    /// True while a cleanup run is on screen: removing, rescanning or finding junk. Nothing
+    /// else that replaces the session or changes the rules may start meanwhile.
+    pub(crate) fn busy(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::is_busy)
     }
 
+    /// True while items are being removed. The window cannot be closed meanwhile.
+    pub(crate) fn removing(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::is_removing)
+    }
+
+    /// Scan and Rescan. Refused while a scan or a cleanup run is in progress.
     fn start_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.cleaning() {
+        if self.running.is_some() || self.busy() {
+            return;
+        }
+        self.scan(root, cx);
+    }
+
+    /// Scans `root` in the background and puts the result on screen. The callers decide
+    /// whether a scan may start: `start_scan`, and a cleanup run for its rescan step.
+    pub(crate) fn scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.running.is_some() {
             return;
         }
         self.loading = None;
@@ -164,6 +192,7 @@ impl ShiftOut {
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new(None));
+        let detecting = Arc::new(AtomicBool::new(false));
         self.message = None;
         self.usage = MacOs.disk_usage(&root).ok();
         self.root = root.clone();
@@ -173,6 +202,7 @@ impl ShiftOut {
             started: Instant::now(),
             cancel: cancel.clone(),
             progress: progress.clone(),
+            detecting: detecting.clone(),
         });
 
         // The scan, saving it for the next launch and junk detection run on the thread pool.
@@ -190,6 +220,7 @@ impl ShiftOut {
                 &cancel,
                 &mut on_progress,
             )?;
+            detecting.store(true, Ordering::Relaxed);
             Some(Session::new(home, root, paths, scan))
         });
         cx.spawn(async move |this, cx| {
@@ -206,9 +237,15 @@ impl ShiftOut {
                     .await;
                 let still_running = this.update(cx, |this, cx| {
                     cx.notify();
-                    this.running
-                        .as_ref()
-                        .is_some_and(|r| r.generation == generation)
+                    let running = this.running.as_ref();
+                    let running = running.filter(|r| r.generation == generation);
+                    // The rescan step of a cleanup run moves on to its last step.
+                    if running.is_some_and(|r| r.detecting.load(Ordering::Relaxed))
+                        && let Some(session) = &mut this.session
+                    {
+                        session.finding_junk();
+                    }
+                    running.is_some()
                 });
                 if !still_running.unwrap_or(false) {
                     break;
@@ -230,8 +267,10 @@ impl ShiftOut {
     }
 
     fn scan_cancelled(&mut self) {
-        if let Some(session) = &self.session {
+        if let Some(session) = &mut self.session {
             self.root = session.root.clone();
+            // The rescan of a cleanup run: back to the list, which stays out of date.
+            session.rescan_stopped();
         }
         self.usage = MacOs.disk_usage(&self.root).ok();
         self.message = Some("Scan cancelled.".to_string());
@@ -254,12 +293,13 @@ impl ShiftOut {
     }
 
     /// Puts a session on screen, whether it was just scanned or loaded from the saved scan.
-    fn show_session(&mut self, mut session: Session) {
-        // The size step is a view setting and outlives a rescan; the rest of the filter
-        // belongs to the candidates of one scan.
-        if let Some(previous) = &self.session {
-            session.set_min_size(previous.filter().min_size);
-        }
+    fn show_session(&mut self, session: Session) {
+        // What outlives the session on screen (the size step; after a cleanup the whole
+        // filter and the result notice) is the session's to decide.
+        let session = match self.session.take() {
+            Some(previous) => session.after(previous),
+            None => session,
+        };
         self.usage = MacOs.disk_usage(&session.root).ok();
         self.categories = app::breakdown(session.tree(), &self.home);
         // Every category included, at the scan root.
@@ -409,7 +449,7 @@ impl ShiftOut {
             None => self.root.display().to_string(),
         };
         let scanned = self.session.as_ref().filter(|s| s.root == self.root);
-        let cleaning = self.cleaning();
+        let (cleaning, busy) = (self.removing(), self.busy());
         let (total, status) = match (&self.running, scanned) {
             (Some(_), _) => (None, "Scanning…"),
             (None, _) if self.loading.is_some() => (None, "Loading saved scan…"),
@@ -441,8 +481,8 @@ impl ShiftOut {
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx)))
         } else {
             let label = if scanned.is_some() { "Rescan" } else { "Scan" };
-            // No scan can start while a cleanup is running.
-            ui::button("scan", label, Button::Primary, !cleaning).when(!cleaning, |b| {
+            // No scan can start while a cleanup run is in progress.
+            ui::button("scan", label, Button::Primary, !busy).when(!busy, |b| {
                 b.on_click(cx.listener(|this, _, _, cx| {
                     let root = this.root.clone();
                     this.start_scan(root, cx);
@@ -513,25 +553,24 @@ impl ShiftOut {
             )
     }
 
-    fn progress_panel(&self, running: &Running) -> AnyElement {
+    /// What a scan in progress has to say: entries, bytes, time and the folder in hand. No
+    /// percentage, because the total is not known.
+    pub(crate) fn scan_lines(&self, running: &Running) -> Vec<Div> {
         let progress = running.progress.lock().unwrap().clone();
         let (entries, bytes, dir) = match progress {
             Some(p) => (p.scanned_entries, p.scanned_bytes, p.current_dir),
             None => (0, 0, running.root.clone()),
         };
-        let line = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(130.))
-                        .flex_none()
-                        .text_color(rgb(ui::TEXT_SECONDARY))
-                        .child(label),
-                )
-                .child(div().min_w(px(0.)).truncate().child(value))
-        };
+        let elapsed = format::elapsed(running.started.elapsed().as_secs());
+        vec![
+            ui::labelled_line("Entries scanned", entries.to_string()),
+            ui::labelled_line("Found so far", human(bytes)),
+            ui::labelled_line("Elapsed", elapsed),
+            ui::labelled_line("Current folder", format::tilde(&dir, &self.home)),
+        ]
+    }
+
+    fn progress_panel(&self, running: &Running) -> AnyElement {
         div()
             .size_full()
             .flex()
@@ -540,13 +579,7 @@ impl ShiftOut {
             .gap_2()
             .px_6()
             .child(div().text_xl().pb_2().child("Scanning…"))
-            .child(line("Entries scanned", entries.to_string()))
-            .child(line("Found so far", human(bytes)))
-            .child(line(
-                "Elapsed",
-                format::elapsed(running.started.elapsed().as_secs()),
-            ))
-            .child(line("Current folder", format::tilde(&dir, &self.home)))
+            .children(self.scan_lines(running))
             .into_any_element()
     }
 }
@@ -556,6 +589,8 @@ impl Render for ShiftOut {
         let body = match (self.view, &self.running) {
             (View::History, _) => self.history_view(cx),
             (View::Settings, _) => self.settings_view(cx),
+            // A cleanup run owns the Junk Inspector from the confirm until the list is back.
+            (View::Junk, _) if self.busy() => self.junk_view(cx),
             (_, Some(running)) => self.progress_panel(running),
             (_, None) if self.loading.is_some() => {
                 ui::empty_state("Loading the saved scan…").into_any_element()
@@ -565,6 +600,15 @@ impl Render for ShiftOut {
         };
         div()
             .size_full()
+            // The confirm dialog is laid over everything in here.
+            .relative()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                // Escape closes the confirm dialog. No key confirms it.
+                if event.keystroke.key == "escape" {
+                    this.close_confirm(cx);
+                }
+            }))
             .flex()
             .bg(rgb(ui::BG))
             .text_color(rgb(ui::TEXT))
@@ -581,6 +625,7 @@ impl Render for ShiftOut {
                     .child(self.header(cx))
                     .child(div().flex_1().min_h(px(0.)).child(body)),
             )
+            .children(self.confirm_dialog(cx))
     }
 }
 
@@ -610,16 +655,17 @@ fn main() {
             },
             |window, cx| {
                 let app = cx.new(|cx| {
-                    let mut app = ShiftOut::new();
+                    let mut app = ShiftOut::new(cx);
                     // The default root is not scanned at launch; its saved scan is shown.
                     let root = app.root.clone();
                     app.open_root(root, false, cx);
                     app
                 });
-                // Closing the window quits the app, which would cut a running cleanup short
-                // before it is recorded: the window stays until the cleanup has finished.
+                // Closing the window quits the app, which would cut a removal short before it
+                // is recorded: the window stays until the removal is over. During the rescan
+                // that follows it the window can be closed.
                 let shown = app.clone();
-                window.on_window_should_close(cx, move |_, cx| !shown.read(cx).cleaning());
+                window.on_window_should_close(cx, move |_, cx| !shown.read(cx).removing());
                 app
             },
         )
