@@ -8,6 +8,7 @@ mod explore;
 mod format;
 mod history_view;
 mod junk_view;
+mod quick_select;
 mod session;
 mod sunburst;
 mod ui;
@@ -66,6 +67,8 @@ struct ShiftOut {
     category: Option<categories::Category>,
     /// Junk Inspector: candidate shown in the detail panel.
     focused: Option<usize>,
+    /// Junk Inspector: size filter on the candidate rows. Never changes the selection.
+    junk_filter: quick_select::SizeFilter,
     history: Vec<HistoryEntry>,
     message: Option<String>,
 }
@@ -87,6 +90,7 @@ impl ShiftOut {
             categories: Vec::new(),
             category: None,
             focused: None,
+            junk_filter: quick_select::SizeFilter::All,
             history: Vec::new(),
             message: None,
         }

@@ -9,6 +9,7 @@ use shift_out_core::platform::macos::MacOs;
 
 use crate::ShiftOut;
 use crate::format::{human, outcome_parts, regenerability_text, risk_label, strategy_text, tilde};
+use crate::quick_select::{self, ChipState, Item, SIZE_FILTERS};
 use crate::session::{self, Session, Stage};
 use crate::ui::{self, Button};
 
@@ -99,6 +100,9 @@ impl ShiftOut {
         }
         let (count, bytes) = session.selection_total();
         let can_review = count > 0 && !session.is_stale();
+        let items = quick_select::items(session);
+        let visible = quick_select::visible(&items, self.junk_filter).len();
+        let hidden = quick_select::hidden_selected(&items, self.junk_filter);
         let totals = session.risk_totals().map(|(risk, count, bytes)| {
             div()
                 .flex()
@@ -120,6 +124,7 @@ impl ShiftOut {
             .flex()
             .flex_col()
             .gap_2()
+            .child(self.quick_bar(&items, count > 0, cx))
             .child(
                 div()
                     .h(px(24.))
@@ -134,14 +139,27 @@ impl ShiftOut {
                     .child(head("PATH")),
             )
             .child(
-                div().flex_1().min_h(px(0.)).child(
-                    uniform_list(
-                        "junk-rows",
-                        session.candidates.len(),
-                        cx.processor(|this, range: Range<usize>, _, cx| this.junk_rows(range, cx)),
-                    )
-                    .h_full(),
-                ),
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .when(visible == 0, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .text_color(rgb(ui::MUTED))
+                                .child("No candidates match this size filter."),
+                        )
+                    })
+                    .child(
+                        uniform_list(
+                            "junk-rows",
+                            visible,
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                this.junk_rows(range, cx)
+                            }),
+                        )
+                        .h_full(),
+                    ),
             )
             .child(self.detail_panel(session))
             .child(
@@ -158,6 +176,12 @@ impl ShiftOut {
                             .flex_none()
                             .items_center()
                             .gap_3()
+                            .when(hidden > 0, |d| {
+                                d.child(div().text_color(rgb(ui::NOTICE)).child(format!(
+                                    "{hidden} selected {} hidden by filter",
+                                    if hidden == 1 { "item" } else { "items" }
+                                )))
+                            })
                             .child(format!("{count} selected · {}", human(bytes)))
                             .child(
                                 ui::button("review", "Review Cleanup", Button::Primary, can_review)
@@ -171,11 +195,138 @@ impl ShiftOut {
             )
     }
 
+    /// Risk quick-select chips and Clear on the left, the size filter on the right.
+    fn quick_bar(&self, items: &[Item], any_selected: bool, cx: &mut Context<Self>) -> Div {
+        let chip = || {
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(ui::BORDER))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+        };
+        let risks = quick_select::chips(items)
+            .into_iter()
+            .enumerate()
+            .map(|(n, chip_data)| {
+                let risk = chip_data.risk;
+                // Same box as the row checkbox: empty, a bar for some, filled for all.
+                let mark = div()
+                    .size(px(16.))
+                    .flex_none()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(ui::MUTED))
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                let (mark, state) = match chip_data.state {
+                    ChipState::None => (mark, "none selected"),
+                    ChipState::Some => (
+                        mark.child(div().w(px(8.)).h(px(2.)).bg(rgb(ui::TEXT))),
+                        "some selected",
+                    ),
+                    ChipState::All => (
+                        mark.bg(rgb(ui::ACCENT))
+                            .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::TEXT))),
+                        "all selected",
+                    ),
+                };
+                chip()
+                    .id(("risk-chip", n))
+                    .child(mark)
+                    .child(
+                        div()
+                            .text_color(ui::risk_color(risk))
+                            .child(risk_label(risk)),
+                    )
+                    .child(div().text_color(rgb(ui::MUTED)).child(format!(
+                        "{} {} · {} · {state}",
+                        chip_data.count,
+                        if chip_data.count == 1 {
+                            "item"
+                        } else {
+                            "items"
+                        },
+                        human(chip_data.bytes)
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(session) = &mut this.session {
+                            let items = quick_select::items(session);
+                            for ix in quick_select::chip_toggles(&items, risk) {
+                                session.toggle(ix);
+                            }
+                        }
+                        cx.notify();
+                    }))
+            });
+        let filters = SIZE_FILTERS.into_iter().enumerate().map(|(n, filter)| {
+            let active = self.junk_filter == filter;
+            chip()
+                .id(("size-filter", n))
+                .when(active, |d| {
+                    d.bg(rgb(ui::PANEL_HI)).border_color(rgb(ui::MUTED))
+                })
+                .when(!active, |d| d.text_color(rgb(ui::MUTED)))
+                .child(filter.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.junk_filter = filter;
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_color(rgb(ui::MUTED)).child("Select"))
+                    .children(risks)
+                    .child(
+                        ui::button("clear-selection", "Clear", Button::Secondary, any_selected)
+                            .when(any_selected, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(session) = &mut this.session {
+                                        let items = quick_select::items(session);
+                                        for ix in quick_select::clear_toggles(&items) {
+                                            session.toggle(ix);
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_color(rgb(ui::MUTED)).child("Size"))
+                    .children(filters),
+            )
+    }
+
     fn junk_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(session) = &self.session else {
             return Vec::new();
         };
+        // `range` counts the rows the size filter shows; `ix` stays the candidate's index.
+        let visible = quick_select::visible(&quick_select::items(session), self.junk_filter);
         range
+            .filter_map(|row| visible.get(row).copied())
             .filter_map(|ix| session.candidates.get(ix).map(|candidate| (ix, candidate)))
             .map(|(ix, candidate)| {
                 let selectable = session::blocked(candidate).is_none();

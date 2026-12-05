@@ -71,6 +71,8 @@ CLI（binary 名稱 `shift-out`）的指令：
 - Disk Analyzer 上方有一條類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段，接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），剩下是可用空間。下面的圖例列出顏色、類別名稱與大小；點圖例會在右側列出該類別最大的資料夾（最多 10 個），點資料夾會把旭日圖切到那裡，再點一次圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
   - 只算掃描範圍內的東西，而且 home 底下的 dot 目錄（`.npm`、`.cargo`、`.cache`…）算在 Developer；macOS 把它們算在 Documents。所以數字不會與 macOS 設定完全一致。
 - Junk Inspector 的流程：候選清單 → Review Cleanup（dry run）→ 明確確認 → 結果 → 重新掃描。真正的清除只能從確認按鈕觸發；清除後這次掃描視為過期，必須重新掃描才能再清。
+  - 候選清單上方有快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium），顯示等級、可勾選的項目數與總大小，以及目前狀態（方框圖示加上文字 none / some / all selected）。點一下勾選該等級所有可勾選項目；已經全選時再點則全部取消。旁邊的 Clear 清空所有勾選。chip 只會動到原本就能勾選的項目。
+  - 大小篩選 chip：All、≥ 1 GB、≥ 100 MB（十進位單位）。只決定清單顯示哪些列，不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filter」。
 - History：清除紀錄，dry run 也列出。
 
 ## 不做
