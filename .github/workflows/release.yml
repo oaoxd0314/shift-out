@@ -1,7 +1,9 @@
 name: Release
 
-# Push a `v*` tag to publish a GitHub Release with the desktop app as a dmg.
-# Run manually (workflow_dispatch) to build and package without publishing.
+# Push a `v*` tag to publish a GitHub Release (desktop app as a dmg, CLI as a tar.gz)
+# and to update the Homebrew tap (oaoxd0314/homebrew-tap) to that version.
+# Run manually (workflow_dispatch) to build, package and render the Homebrew files
+# without publishing anything.
 on:
   push:
     tags: ["v*"]
@@ -14,12 +16,39 @@ env:
   TARGET: aarch64-apple-darwin
   APP: Shift Out.app
   ASSET: shift-out-aarch64-apple-darwin.dmg
+  CLI_ASSET: shift-out-aarch64-apple-darwin.tar.gz
+  TAP_REPO: oaoxd0314/homebrew-tap
 
 jobs:
   release:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check version
+        # The released version is the workspace version. A tag must be exactly `v` + that
+        # version, and the tap deploy key must be present, before anything is built.
+        env:
+          HAS_TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY != '' }}
+        run: |
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "shift-out-cli") | .version')
+          echo "workspace version: $VERSION"
+          if [ -z "$VERSION" ] || [ "$VERSION" = null ]; then
+            echo "::error::could not read the workspace version"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace version (expected v$VERSION)"
+              exit 1
+            fi
+            if [ "$HAS_TAP_KEY" != true ]; then
+              echo "::error::secret TAP_DEPLOY_KEY is not set; the Homebrew tap could not be updated"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Set up toolchain
         # .cargo/config.toml pins SDKROOT to a path that only exists on the owner's machine;
@@ -36,14 +65,14 @@ jobs:
           cargo test --locked -p shift-out-desktop
 
       - name: Build
-        run: cargo build --locked --release -p shift-out-desktop --target "$TARGET"
+        run: cargo build --locked --release -p shift-out-desktop -p shift-out-cli --target "$TARGET"
 
       - name: Assemble app bundle
+        # The CLI is also placed in the bundle, so the dmg alone carries both.
         run: |
-          VERSION=$(cargo metadata --locked --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "shift-out-desktop") | .version')
           mkdir -p "dmg/$APP/Contents/MacOS"
           cp "target/$TARGET/release/shift-out-desktop" "dmg/$APP/Contents/MacOS/"
+          cp "target/$TARGET/release/shift-out" "dmg/$APP/Contents/MacOS/"
           cat > "dmg/$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,26 +95,86 @@ jobs:
 
       - name: Sign (ad-hoc)
         # No Developer ID and no notarization: Gatekeeper blocks the first launch.
+        # The nested CLI is signed first, then the bundle that seals it.
         run: |
+          codesign --force -s - "dmg/$APP/Contents/MacOS/shift-out"
           codesign --force --deep -s - "dmg/$APP"
           codesign --verify --deep --strict --verbose=2 "dmg/$APP"
 
       - name: Build dmg
         run: |
+          mkdir dist
           ln -s /Applications dmg/Applications
-          hdiutil create -volname "Shift Out" -srcfolder dmg -format UDZO -ov "$ASSET"
+          hdiutil create -volname "Shift Out" -srcfolder dmg -format UDZO -ov "dist/$ASSET"
+
+      - name: Build CLI tarball
+        # For Homebrew: the binary and the README at the archive root.
+        run: |
+          mkdir cli
+          cp "target/$TARGET/release/shift-out" README.md cli/
+          codesign --force -s - cli/shift-out
+          cli/shift-out --help > /dev/null
+          COPYFILE_DISABLE=1 tar -czf "dist/$CLI_ASSET" -C cli shift-out README.md
+
+      - name: Checksums
+        run: |
+          cd dist
           shasum -a 256 "$ASSET" > "$ASSET.sha256"
-          cat "$ASSET.sha256"
+          shasum -a 256 "$CLI_ASSET" > "$CLI_ASSET.sha256"
+          cat "$ASSET.sha256" "$CLI_ASSET.sha256"
+
+      - name: Render Homebrew formula and cask
+        run: |
+          packaging/homebrew/render.sh "$VERSION" \
+            "$(cut -d' ' -f1 "dist/$CLI_ASSET.sha256")" \
+            "$(cut -d' ' -f1 "dist/$ASSET.sha256")" \
+            dist/homebrew
+          ruby -c dist/homebrew/Formula/shift-out.rb dist/homebrew/Casks/shift-out.rb
+          cat dist/homebrew/Formula/shift-out.rb dist/homebrew/Casks/shift-out.rb
 
       - uses: actions/upload-artifact@v4
         with:
           name: shift-out-aarch64-apple-darwin
-          path: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.sha256
+          path: dist/
+          if-no-files-found: error
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" --title "$GITHUB_REF_NAME" --generate-notes
+        # Re-running a failed tag run replaces the assets, so the release always carries
+        # the files whose checksums go to the tap in the next step.
+        run: |
+          cd dist
+          FILES=("$ASSET" "$ASSET.sha256" "$CLI_ASSET" "$CLI_ASSET.sha256")
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${FILES[@]}" --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+
+      - name: Update Homebrew tap
+        if: github.ref_type == 'tag'
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        # Pushes with a write-enabled deploy key of the tap repository. The key lives only
+        # in the runner's temp directory; GitHub's host key is pinned.
+        run: |
+          KEY_DIR=$(mktemp -d "$RUNNER_TEMP/tap-key.XXXXXX")
+          trap 'rm -rf "$KEY_DIR"' EXIT
+          (umask 077 && printf '%s\n' "$TAP_DEPLOY_KEY" > "$KEY_DIR/key")
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$KEY_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $KEY_DIR/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$KEY_DIR/known_hosts -o StrictHostKeyChecking=yes"
+
+          git clone --depth 1 "git@github.com:$TAP_REPO.git" "$RUNNER_TEMP/tap"
+          cp -R dist/homebrew/. "$RUNNER_TEMP/tap/"
+          cd "$RUNNER_TEMP/tap"
+          git add Formula/shift-out.rb Casks/shift-out.rb
+          if git diff --cached --quiet; then
+            echo "tap already at $VERSION"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "shift-out $VERSION"
+          git push origin HEAD

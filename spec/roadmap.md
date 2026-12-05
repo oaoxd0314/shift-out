@@ -79,9 +79,9 @@
 
 ## 發佈
 
-- [x] Release workflow：push `v*` tag 後由 GitHub Actions 測試、build 桌面版（arm64）、組成 `Shift Out.app`、ad-hoc 簽章、打包成 `shift-out-aarch64-apple-darwin.dmg`，建立 GitHub Release 並附上 dmg 與 sha256（唯一的 release asset，不發 CLI）
+- [x] Release workflow：push `v*` tag 後由 GitHub Actions 檢查 tag 與 workspace 版本一致、測試、build 桌面版與 CLI（arm64）、組成 `Shift Out.app`（內含 CLI）、ad-hoc 簽章，建立 GitHub Release，附上 `shift-out-aarch64-apple-darwin.dmg`（App）與 `shift-out-aarch64-apple-darwin.tar.gz`（CLI），各有一個 sha256 檔
 - [ ] Developer ID 簽章與 notarization（目前只有 ad-hoc 簽章、未 notarize，第一次開啟會被 Gatekeeper 擋下，要到 System Settings > Privacy & Security 放行）
-- [ ] Homebrew tap（`brew install` / `brew upgrade`），release 後自動更新
+- [x] Homebrew tap（[oaoxd0314/homebrew-tap](https://github.com/oaoxd0314/homebrew-tap)）：formula 裝 CLI（`brew install oaoxd0314/tap/shift-out`），cask 裝 `Shift Out.app`（`brew install --cask oaoxd0314/tap/shift-out`）；release 後由同一個 workflow 從 `packaging/homebrew/` 的樣板產生並 push 到 tap。tag 觸發的發佈路徑要到下一次 release 才會第一次實際跑到；v0.1.0 只有 cask
 - [ ] Intel（`x86_64-apple-darwin`）或 universal binary
 
 ## MVP 驗收條件
