@@ -18,7 +18,10 @@ const ROW_HEIGHT: f32 = 30.0;
 const OUTCOME_ROW_HEIGHT: f32 = 46.0;
 
 fn head(label: &'static str) -> Div {
-    div().text_xs().text_color(rgb(ui::MUTED)).child(label)
+    div()
+        .text_xs()
+        .text_color(rgb(ui::TEXT_SECONDARY))
+        .child(label)
 }
 
 fn detail_line(label: &'static str, value: String) -> Div {
@@ -29,7 +32,7 @@ fn detail_line(label: &'static str, value: String) -> Div {
             div()
                 .w(px(110.))
                 .flex_none()
-                .text_color(rgb(ui::MUTED))
+                .text_color(rgb(ui::TEXT_SECONDARY))
                 .child(label),
         )
         .child(div().flex_1().min_w(px(0.)).child(value))
@@ -149,7 +152,7 @@ impl ShiftOut {
                 )
                 .child(
                     div()
-                        .text_color(rgb(ui::MUTED))
+                        .text_color(rgb(ui::TEXT_SECONDARY))
                         .child(format!("{count} · {}", human(bytes))),
                 )
         });
@@ -181,7 +184,7 @@ impl ShiftOut {
                         d.child(
                             div()
                                 .px_2()
-                                .text_color(rgb(ui::MUTED))
+                                .text_color(rgb(ui::TEXT_SECONDARY))
                                 .child("No candidates match this size filter."),
                         )
                     })
@@ -212,7 +215,7 @@ impl ShiftOut {
                             .items_center()
                             .gap_3()
                             .when(hidden > 0, |d| {
-                                d.child(div().text_color(rgb(ui::NOTICE)).child(format!(
+                                d.child(div().text_color(rgb(ui::WARNING)).child(format!(
                                     "{hidden} selected {} hidden by filter",
                                     if hidden == 1 { "item" } else { "items" }
                                 )))
@@ -243,7 +246,7 @@ impl ShiftOut {
                 .border_1()
                 .border_color(rgb(ui::BORDER))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+                .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
         };
         let risks = quick_select::chips(items)
             .into_iter()
@@ -256,7 +259,7 @@ impl ShiftOut {
                     .flex_none()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(ui::MUTED))
+                    .border_color(rgb(ui::BORDER_STRONG))
                     .flex()
                     .items_center()
                     .justify_center();
@@ -268,7 +271,8 @@ impl ShiftOut {
                     ),
                     ChipState::All => (
                         mark.bg(rgb(ui::ACCENT))
-                            .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::TEXT))),
+                            .border_color(rgb(ui::ACCENT))
+                            .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::ON_ACCENT))),
                         "all selected",
                     ),
                 };
@@ -280,7 +284,7 @@ impl ShiftOut {
                             .text_color(ui::risk_color(risk))
                             .child(risk_label(risk)),
                     )
-                    .child(div().text_color(rgb(ui::MUTED)).child(format!(
+                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(format!(
                         "{} {} · {} · {state}",
                         chip_data.count,
                         if chip_data.count == 1 {
@@ -305,9 +309,9 @@ impl ShiftOut {
             chip()
                 .id(("size-filter", n))
                 .when(active, |d| {
-                    d.bg(rgb(ui::PANEL_HI)).border_color(rgb(ui::MUTED))
+                    d.bg(ui::selected()).border_color(rgb(ui::ACCENT))
                 })
-                .when(!active, |d| d.text_color(rgb(ui::MUTED)))
+                .when(!active, |d| d.text_color(rgb(ui::TEXT_SECONDARY)))
                 .child(filter.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.junk_filter = filter;
@@ -327,7 +331,7 @@ impl ShiftOut {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().text_color(rgb(ui::MUTED)).child("Select"))
+                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("Select"))
                     .children(risks)
                     .child(
                         ui::button("clear-selection", "Clear", Button::Secondary, any_selected)
@@ -349,7 +353,7 @@ impl ShiftOut {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_color(rgb(ui::MUTED)).child("Size"))
+                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("Size"))
                     .children(filters),
             )
     }
@@ -377,12 +381,13 @@ impl ShiftOut {
                     .justify_center();
                 let checkbox = if selectable {
                     checkbox
-                        .border_color(rgb(ui::MUTED))
+                        .border_color(rgb(ui::BORDER_STRONG))
                         .cursor_pointer()
                         .hover(|style| style.border_color(rgb(ui::TEXT)))
                         .when(checked, |d| {
                             d.bg(rgb(ui::ACCENT))
-                                .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::TEXT)))
+                                .border_color(rgb(ui::ACCENT))
+                                .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::ON_ACCENT)))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -394,7 +399,7 @@ impl ShiftOut {
                         }))
                 } else {
                     // Not checkable; the detail panel states why.
-                    checkbox.border_color(rgb(ui::BORDER)).bg(rgb(ui::PANEL))
+                    checkbox.border_color(rgb(ui::BORDER)).bg(rgb(ui::SURFACE))
                 };
                 div()
                     .id(("junk-row", ix))
@@ -405,8 +410,8 @@ impl ShiftOut {
                     .gap_3()
                     .rounded_sm()
                     .cursor_pointer()
-                    .when(self.focused == Some(ix), |d| d.bg(rgb(ui::PANEL_HI)))
-                    .hover(|style| style.bg(rgb(ui::PANEL)))
+                    .when(self.focused == Some(ix), |d| d.bg(ui::selected()))
+                    .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.focused = Some(ix);
                         cx.notify();
@@ -439,7 +444,7 @@ impl ShiftOut {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_color(rgb(ui::MUTED))
+                            .text_color(rgb(ui::TEXT_SECONDARY))
                             .child(tilde(&candidate.path, &session.home)),
                     )
                     .into_any_element()
@@ -454,7 +459,9 @@ impl ShiftOut {
             .h(px(170.))
             .p_3()
             .rounded_md()
-            .bg(rgb(ui::PANEL))
+            .bg(rgb(ui::SURFACE))
+            .border_1()
+            .border_color(rgb(ui::BORDER))
             .flex()
             .flex_col()
             .gap_1()
@@ -465,7 +472,7 @@ impl ShiftOut {
         let Some((index, candidate)) = focused else {
             return panel.child(
                 div()
-                    .text_color(rgb(ui::MUTED))
+                    .text_color(rgb(ui::TEXT_SECONDARY))
                     .child("Select a row to see why it is listed and what cleaning it would do."),
             );
         };
@@ -506,7 +513,7 @@ impl ShiftOut {
                                 )
                             }),
                     )
-                    .child(div().text_color(rgb(ui::MUTED)).child(
+                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
                         "Adds this path to the ignore list of the rules file. Remove it again in Settings.",
                     )),
             )
@@ -587,7 +594,7 @@ impl ShiftOut {
                         div()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(ui::MUTED))
+                            .text_color(rgb(ui::TEXT_SECONDARY))
                             .child(second),
                     )
                     .into_any_element()
@@ -612,7 +619,7 @@ impl ShiftOut {
             .flex_col()
             .gap_2()
             .child(div().text_xl().child("Review cleanup"))
-            .child(div().text_color(rgb(ui::MUTED)).child(
+            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
                 "This was a dry run: nothing has been changed. These are the items and what would happen to each.",
             ))
             .children(saved_scan)
@@ -685,10 +692,10 @@ impl ShiftOut {
                 "Moved to the Trash: {trashed} items, {} · Skipped: {skipped} · Failed: {failed} · Not executed: {not_executed}",
                 human(trashed_bytes)
             ))
-            .child(div().text_color(rgb(ui::MUTED)).child(
+            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
                 "The items are in the Trash. Space is freed only after you empty the Trash.",
             ))
-            .children(observed.map(|text| div().text_color(rgb(ui::MUTED)).child(text)))
+            .children(observed.map(|text| div().text_color(rgb(ui::TEXT_SECONDARY)).child(text)))
             .child(
                 div()
                     .flex()
@@ -702,7 +709,7 @@ impl ShiftOut {
                     ))
                     .child(
                         div()
-                            .text_color(rgb(ui::MUTED))
+                            .text_color(rgb(ui::TEXT_SECONDARY))
                             .child("This scan is now out of date. Rescan before cleaning again."),
                     ),
             )

@@ -73,6 +73,8 @@ jobs:
           mkdir -p "dmg/$APP/Contents/MacOS"
           cp "target/$TARGET/release/shift-out-desktop" "dmg/$APP/Contents/MacOS/"
           cp "target/$TARGET/release/shift-out" "dmg/$APP/Contents/MacOS/"
+          mkdir -p "dmg/$APP/Contents/Resources"
+          cp assets/Shift.icns "dmg/$APP/Contents/Resources/Shift.icns"
           cat > "dmg/$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,6 +84,7 @@ jobs:
             <key>CFBundleDisplayName</key><string>Shift Out</string>
             <key>CFBundleIdentifier</key><string>com.oaoxd0314.shift-out</string>
             <key>CFBundleExecutable</key><string>shift-out-desktop</string>
+            <key>CFBundleIconFile</key><string>Shift</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleShortVersionString</key><string>$VERSION</string>

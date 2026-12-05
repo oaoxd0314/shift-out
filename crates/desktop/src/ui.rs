@@ -1,29 +1,97 @@
-//! Palette and the few shared widgets.
+//! Design tokens and the few shared widgets. Every colour of the app is defined here.
 
-use gpui::{Div, ElementId, Rgba, SharedString, Stateful, div, prelude::*, rgb};
+use gpui::{Div, ElementId, Hsla, Rgba, SharedString, Stateful, div, prelude::*, rgb, rgba};
 use shift_out_core::model::{ItemOutcome, RiskLevel};
 
-pub const BG: u32 = 0x1b1c22;
-pub const PANEL: u32 = 0x23252d;
-pub const PANEL_HI: u32 = 0x2e313b;
-pub const BORDER: u32 = 0x33363f;
-pub const TEXT: u32 = 0xf2f3f5;
-pub const MUTED: u32 = 0x9a9ca5;
-pub const DISABLED: u32 = 0x6b6e78;
-pub const ACCENT: u32 = 0x4a63d6;
-pub const ACCENT_HI: u32 = 0x5d76e6;
-pub const DANGER: u32 = 0xc2382f;
-pub const DANGER_HI: u32 = 0xd64a40;
-pub const FAILED: u32 = 0xff8a80;
-pub const NOTICE: u32 = 0xeac188;
+// --- brand (fixed; every other token is derived from these four) ---
 
-/// Innermost-ring colours, from the concept image. "Other" segments use `OTHER`.
-pub const SEGMENTS: [u32; 8] = [
-    0x6680ea, 0xab8bea, 0xdda868, 0x69b4a8, 0x526ad0, 0x8e6dc9, 0xbf8e52, 0x4f9a8e,
+pub const GRAPHITE: u32 = 0x17191C;
+pub const IVORY: u32 = 0xF5F5F0;
+pub const SLATE: u32 = 0x8B919A;
+pub const MINT: u32 = 0xA4D4B4;
+
+// --- surfaces: Graphite lightened in small steps. The steps stay small so that Slate
+// text keeps 4.5:1 on the lightest of them. ---
+
+/// Page background.
+pub const BG: u32 = GRAPHITE;
+/// Sidebar, cards, panels.
+pub const SURFACE: u32 = 0x1C1E22;
+/// Secondary buttons.
+pub const SURFACE_RAISED: u32 = 0x212428;
+/// Hovered rows, chips and secondary buttons.
+pub const SURFACE_HOVER: u32 = 0x262A2E;
+
+// --- lines ---
+
+/// Dividers and the edge of cards and chips (decorative: the content also separates them).
+pub const BORDER: u32 = 0x343840;
+/// The edge of a control where the edge is what shows the control: checkboxes, buttons.
+pub const BORDER_STRONG: u32 = 0x70767F;
+/// The empty part of a bar (progress, share, free space).
+pub const TRACK: u32 = BORDER;
+
+// --- text ---
+
+pub const TEXT: u32 = IVORY;
+pub const TEXT_SECONDARY: u32 = SLATE;
+pub const TEXT_DISABLED: u32 = 0x646A72;
+
+// --- accent ---
+
+pub const ACCENT: u32 = MINT;
+pub const ACCENT_HOVER: u32 = 0xB8DFC6;
+/// Text and marks on an accent or danger fill.
+pub const ON_ACCENT: u32 = GRAPHITE;
+/// Alpha of [`selected`], out of 255 (about 8%).
+pub const SELECTED_ALPHA: u32 = 0x14;
+
+/// Selection and focus tint: Mint at low alpha, over the page or a surface.
+pub fn selected() -> Rgba {
+    rgba((ACCENT << 8) | SELECTED_ALPHA)
+}
+
+// --- semantic, at about the saturation and lightness of Mint ---
+
+/// Success, low risk.
+pub const SUCCESS: u32 = MINT;
+/// Notices, medium risk, skipped items.
+pub const WARNING: u32 = 0xE0BE8A;
+/// Errors, high risk, the destructive button.
+pub const DANGER: u32 = 0xE5897B;
+pub const DANGER_HOVER: u32 = 0xEE9E91;
+/// Protected items.
+pub const INFO: u32 = 0x8FB4E0;
+
+// --- data visualisation ---
+
+/// Categorical hues, Mint first. Neighbours (the list wraps around) differ clearly in hue;
+/// a label and a size always accompany the colour.
+pub const DATAVIZ: [u32; 8] = [
+    MINT, 0x8FB4E0, 0xE0BE8A, 0xB9A4E0, 0xB7CC7A, 0xD99BC4, 0x6CBFD0, 0xE5897B,
 ];
-pub const OTHER: u32 = 0x5a5f6b;
+/// "Other" sunburst segments and the space a scan did not cover: a neutral, Slate darkened.
+pub const DATAVIZ_NEUTRAL: u32 = 0x6F757E;
 /// Storage categories, indexed by `Category as usize`. The legend always carries the name.
-pub const CATEGORIES: [u32; 6] = [0x6680ea, 0xdda868, 0x69b4a8, 0xab8bea, 0xe0796b, 0xc77fb5];
+pub const CATEGORIES: [u32; 6] = [
+    DATAVIZ[0], DATAVIZ[1], DATAVIZ[2], DATAVIZ[3], DATAVIZ[4], DATAVIZ[5],
+];
+/// How much darker each sunburst ring is than the one inside it (HSL lightness).
+pub const RING_STEP: f32 = 0.06;
+
+/// Sunburst segment colour: the hue of its innermost-ring ancestor, one step darker per
+/// ring outwards, lighter while hovered.
+pub fn segment_color(group: usize, other: bool, ring: u8, hovered: bool) -> Hsla {
+    let base = if other {
+        DATAVIZ_NEUTRAL
+    } else {
+        DATAVIZ[group % DATAVIZ.len()]
+    };
+    let mut color: Hsla = rgb(base).into();
+    let ring = if other { 0.0 } else { f32::from(ring) };
+    color.l = (color.l - RING_STEP * ring + if hovered { 0.08 } else { 0.0 }).clamp(0.0, 0.92);
+    color
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Button {
@@ -33,16 +101,27 @@ pub enum Button {
 }
 
 /// A button without its click handler. Disabled buttons get no pointer and no hover.
+/// Every kind has a 1px border so that all buttons are the same size.
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: Button,
     enabled: bool,
 ) -> Stateful<Div> {
-    let (bg, hover) = match kind {
-        Button::Primary => (ACCENT, ACCENT_HI),
-        Button::Secondary => (PANEL_HI, BORDER),
-        Button::Danger => (DANGER, DANGER_HI),
+    // (fill, border, text), at rest and hovered.
+    let (rest, hover) = match kind {
+        Button::Primary => (
+            (ACCENT, ACCENT, ON_ACCENT),
+            (ACCENT_HOVER, ACCENT_HOVER, ON_ACCENT),
+        ),
+        Button::Secondary => (
+            (SURFACE_RAISED, BORDER_STRONG, TEXT),
+            (SURFACE_HOVER, TEXT_SECONDARY, TEXT),
+        ),
+        Button::Danger => (
+            (DANGER, DANGER, ON_ACCENT),
+            (DANGER_HOVER, DANGER_HOVER, ON_ACCENT),
+        ),
     };
     let base = div()
         .id(id)
@@ -50,31 +129,35 @@ pub fn button(
         .px_3()
         .py_1()
         .rounded_md()
+        .border_1()
         .child(label.into());
     if enabled {
-        base.bg(rgb(bg))
-            .text_color(rgb(TEXT))
+        base.bg(rgb(rest.0))
+            .border_color(rgb(rest.1))
+            .text_color(rgb(rest.2))
             .cursor_pointer()
-            .hover(move |style| style.bg(rgb(hover)))
+            .hover(move |style| style.bg(rgb(hover.0)).border_color(rgb(hover.1)))
     } else {
-        base.bg(rgb(PANEL)).text_color(rgb(DISABLED))
+        base.bg(rgb(SURFACE))
+            .border_color(rgb(BORDER))
+            .text_color(rgb(TEXT_DISABLED))
     }
 }
 
 pub fn risk_color(risk: RiskLevel) -> Rgba {
     rgb(match risk {
-        RiskLevel::Low => 0x8ad0c2,
-        RiskLevel::Medium => 0xeac188,
-        RiskLevel::High => 0xbda3f8,
-        RiskLevel::Protected => MUTED,
+        RiskLevel::Low => SUCCESS,
+        RiskLevel::Medium => WARNING,
+        RiskLevel::High => DANGER,
+        RiskLevel::Protected => INFO,
     })
 }
 
 pub fn outcome_color(outcome: &ItemOutcome) -> Rgba {
     rgb(match outcome {
-        ItemOutcome::Trashed | ItemOutcome::WouldTrash => 0x8ad0c2,
-        ItemOutcome::Failed(_) => FAILED,
-        ItemOutcome::Skipped(_) | ItemOutcome::NotExecuted(_) => NOTICE,
+        ItemOutcome::Trashed | ItemOutcome::WouldTrash => SUCCESS,
+        ItemOutcome::Failed(_) => DANGER,
+        ItemOutcome::Skipped(_) | ItemOutcome::NotExecuted(_) => WARNING,
     })
 }
 
@@ -87,7 +170,7 @@ pub fn empty_state(message: impl Into<SharedString>) -> Div {
         .items_center()
         .justify_center()
         .gap_4()
-        .child(div().text_color(rgb(MUTED)).child(message.into()))
+        .child(div().text_color(rgb(TEXT_SECONDARY)).child(message.into()))
 }
 
 pub fn notice(message: impl Into<SharedString>) -> Div {
@@ -95,7 +178,200 @@ pub fn notice(message: impl Into<SharedString>) -> Div {
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(rgb(PANEL))
-        .text_color(rgb(NOTICE))
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .text_color(rgb(WARNING))
         .child(message.into())
+}
+
+/// WCAG 2 contrast of the tokens. Pure arithmetic on the constants; no window.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channels(color: u32) -> [f64; 3] {
+        [16, 8, 0].map(|shift| f64::from((color >> shift) & 0xff))
+    }
+
+    /// Relative luminance, WCAG 2.x.
+    fn luminance(color: u32) -> f64 {
+        let [r, g, b] = channels(color).map(|c| {
+            let c = c / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The selection tint composited over an opaque background.
+    fn selected_over(bg: u32) -> u32 {
+        let alpha = f64::from(SELECTED_ALPHA) / 255.0;
+        let (fg, bg) = (channels(ACCENT), channels(bg));
+        (0..3).fold(0, |out, i| {
+            (out << 8) | (fg[i] * alpha + bg[i] * (1.0 - alpha)).round() as u32
+        })
+    }
+
+    fn hex(color: Hsla) -> u32 {
+        let c = Rgba::from(color);
+        [c.r, c.g, c.b]
+            .iter()
+            .fold(0, |out, v| (out << 8) | (v * 255.0).round() as u32)
+    }
+
+    fn distance(a: u32, b: u32) -> f64 {
+        let (a, b) = (channels(a), channels(b));
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
+    }
+
+    #[test]
+    fn brand_colours_are_exact() {
+        assert_eq!(GRAPHITE, 0x17191C);
+        assert_eq!(IVORY, 0xF5F5F0);
+        assert_eq!(SLATE, 0x8B919A);
+        assert_eq!(MINT, 0xA4D4B4);
+        assert_eq!(
+            (BG, TEXT, TEXT_SECONDARY, ACCENT),
+            (GRAPHITE, IVORY, SLATE, MINT)
+        );
+    }
+
+    #[test]
+    fn selection_tint_is_mint_at_low_alpha() {
+        let tint = selected();
+        assert_eq!(hex(tint.into()), MINT);
+        assert!(tint.a > 0.0 && tint.a < 0.15);
+    }
+
+    #[test]
+    fn tokens_meet_wcag_contrast() {
+        let surfaces = [
+            ("page", BG),
+            ("surface", SURFACE),
+            ("surface raised", SURFACE_RAISED),
+            ("surface hover", SURFACE_HOVER),
+        ];
+        let selected_page = ("selected on page", selected_over(BG));
+        let selected_surface = ("selected on surface", selected_over(SURFACE));
+        // (foreground, background, required ratio)
+        let mut checks: Vec<(String, u32, String, u32, f64)> = Vec::new();
+        let mut check = |fg: (&str, u32), bg: (&str, u32), min: f64| {
+            checks.push((fg.0.to_string(), fg.1, bg.0.to_string(), bg.1, min));
+        };
+
+        for bg in surfaces {
+            check(("text primary", TEXT), bg, 7.0);
+            check(("text secondary", TEXT_SECONDARY), bg, 4.5);
+            check(("border strong", BORDER_STRONG), bg, 3.0);
+        }
+        check(("text primary", TEXT), selected_page, 7.0);
+        check(("text primary", TEXT), selected_surface, 7.0);
+        // Secondary text sits on the tint only over the page (rows, legend). On a surface
+        // (the sidebar) the selected item uses primary text.
+        check(("text secondary", TEXT_SECONDARY), selected_page, 4.5);
+
+        check(("text on accent", ON_ACCENT), ("accent", ACCENT), 4.5);
+        check(
+            ("text on accent", ON_ACCENT),
+            ("accent hover", ACCENT_HOVER),
+            4.5,
+        );
+        check(("text on accent", ON_ACCENT), ("danger", DANGER), 4.5);
+        check(
+            ("text on accent", ON_ACCENT),
+            ("danger hover", DANGER_HOVER),
+            4.5,
+        );
+
+        let semantic = [
+            ("success", SUCCESS),
+            ("warning", WARNING),
+            ("danger", DANGER),
+            ("info", INFO),
+        ];
+        for fg in semantic {
+            for bg in surfaces {
+                check(fg, bg, 4.5);
+            }
+            check(fg, selected_page, 4.5);
+        }
+
+        check(("border", BORDER), ("page", BG), 1.3);
+        check(("border", BORDER), ("surface", SURFACE), 1.3);
+        check(("track", TRACK), ("page", BG), 1.3);
+        check(("accent", ACCENT), ("track", TRACK), 3.0);
+        // Buttons are told apart from the page by their fill as well.
+        check(("accent", ACCENT), ("page", BG), 3.0);
+        check(("danger", DANGER), ("page", BG), 3.0);
+        // Disabled text is exempt from WCAG; it still has to be readable.
+        check(("text disabled", TEXT_DISABLED), ("surface", SURFACE), 3.0);
+
+        for (i, color) in DATAVIZ.iter().enumerate() {
+            check((&format!("dataviz {i}"), *color), ("page", BG), 3.0);
+        }
+        check(("dataviz neutral", DATAVIZ_NEUTRAL), ("page", BG), 3.0);
+
+        let mut failed = Vec::new();
+        println!(
+            "{:<16} {:<7} {:<20} {:<7} {:>6} {:>5}",
+            "foreground", "hex", "background", "hex", "ratio", "min"
+        );
+        for (fg_name, fg, bg_name, bg, min) in &checks {
+            let ratio = contrast(*fg, *bg);
+            println!("{fg_name:<16} #{fg:06X} {bg_name:<20} #{bg:06X} {ratio:>6.2} {min:>5.1}");
+            if ratio < *min {
+                failed.push(format!("{fg_name} on {bg_name}: {ratio:.2} < {min}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn sunburst_rings_stay_visible_on_the_page() {
+        println!(
+            "{:<10} {:>4} {:<7} {:>6}",
+            "segment", "ring", "hex", "ratio"
+        );
+        for ring in 0..3u8 {
+            for group in 0..DATAVIZ.len() {
+                let color = hex(segment_color(group, false, ring, false));
+                let ratio = contrast(color, BG);
+                println!("group {group:<4} {ring:>4} #{color:06X} {ratio:>6.2}");
+                assert!(ratio >= 3.0, "group {group} ring {ring}: {ratio:.2}");
+            }
+            assert_eq!(hex(segment_color(0, true, ring, false)), DATAVIZ_NEUTRAL);
+        }
+    }
+
+    #[test]
+    fn dataviz_colours_are_distinguishable() {
+        // Euclidean distance in sRGB: coarse, but enough to catch near-identical colours.
+        let n = DATAVIZ.len();
+        for (i, &color) in DATAVIZ.iter().enumerate() {
+            let next = (i + 1) % n;
+            let d = distance(color, DATAVIZ[next]);
+            println!("dataviz {i} -> {next}: {d:.0}");
+            assert!(d >= 55.0, "neighbours {i} and {next} are too close: {d:.0}");
+            let d = distance(color, DATAVIZ_NEUTRAL);
+            assert!(d >= 60.0, "{i} is too close to the neutral: {d:.0}");
+            for (j, &other) in DATAVIZ.iter().enumerate().skip(i + 1) {
+                let d = distance(color, other);
+                assert!(d >= 35.0, "{i} and {j} are too close: {d:.0}");
+            }
+        }
+        for pair in CATEGORIES.windows(2) {
+            assert!(distance(pair[0], pair[1]) >= 55.0);
+        }
+        // The destructive button must not be mistaken for the primary one.
+        assert!(distance(DANGER, ACCENT) >= 90.0);
+    }
 }

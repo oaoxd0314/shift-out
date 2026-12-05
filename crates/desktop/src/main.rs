@@ -316,9 +316,18 @@ impl ShiftOut {
                 .py_2()
                 .rounded_md()
                 .cursor_pointer()
-                .text_color(rgb(if active { ui::TEXT } else { ui::MUTED }))
-                .when(active, |d| d.bg(rgb(ui::PANEL_HI)))
-                .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+                // The active item: the tint plus a bar on its left edge.
+                .border_l_2()
+                .border_color(if active {
+                    rgb(ui::ACCENT)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_color(rgb(if active { ui::TEXT } else { ui::TEXT_SECONDARY }))
+                .when(active, |d| d.bg(ui::selected()))
+                .when(!active, |d| {
+                    d.hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
+                })
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if view == View::History {
@@ -333,7 +342,9 @@ impl ShiftOut {
             .w(px(190.))
             .flex_none()
             .h_full()
-            .bg(rgb(ui::PANEL))
+            .bg(rgb(ui::SURFACE))
+            .border_r_1()
+            .border_color(rgb(ui::BORDER))
             // Room for the traffic lights of the transparent title bar.
             .pt(px(44.))
             .px_2()
@@ -345,7 +356,7 @@ impl ShiftOut {
                     .px_3()
                     .pb_2()
                     .text_xs()
-                    .text_color(rgb(ui::MUTED))
+                    .text_color(rgb(ui::TEXT_SECONDARY))
                     .child("OVERVIEW"),
             )
             .child(item("nav-analyzer", "Disk Analyzer", View::Analyzer, cx))
@@ -410,7 +421,7 @@ impl ShiftOut {
                         .h(px(6.))
                         .w_full()
                         .rounded_sm()
-                        .bg(rgb(ui::PANEL_HI))
+                        .bg(rgb(ui::TRACK))
                         .child(
                             div()
                                 .h_full()
@@ -419,12 +430,17 @@ impl ShiftOut {
                                 .bg(rgb(ui::ACCENT)),
                         ),
                 )
-                .child(div().text_xs().text_color(rgb(ui::MUTED)).child(format!(
-                    "Volume: {} used · {} free of {}",
-                    human(used),
-                    human(usage.free_bytes),
-                    human(usage.total_bytes)
-                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ui::TEXT_SECONDARY))
+                        .child(format!(
+                            "Volume: {} used · {} free of {}",
+                            human(used),
+                            human(usage.free_bytes),
+                            human(usage.total_bytes)
+                        )),
+                )
         });
         div()
             .flex_none()
@@ -448,7 +464,7 @@ impl ShiftOut {
                             .child(div().text_xl().truncate().child(name))
                             .child(
                                 div()
-                                    .text_color(rgb(ui::MUTED))
+                                    .text_color(rgb(ui::TEXT_SECONDARY))
                                     .child(format!("{total} · {status}{age}")),
                             ),
                     )
@@ -477,7 +493,7 @@ impl ShiftOut {
                     div()
                         .w(px(130.))
                         .flex_none()
-                        .text_color(rgb(ui::MUTED))
+                        .text_color(rgb(ui::TEXT_SECONDARY))
                         .child(label),
                 )
                 .child(div().min_w(px(0.)).truncate().child(value))

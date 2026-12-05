@@ -30,7 +30,12 @@ impl ShiftOut {
             )
             .into_any_element();
         }
-        let head = |label: &'static str| div().text_xs().text_color(rgb(ui::MUTED)).child(label);
+        let head = |label: &'static str| {
+            div()
+                .text_xs()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(label)
+        };
         div()
             .size_full()
             .px_6()
@@ -69,7 +74,7 @@ impl ShiftOut {
                 };
                 columns(
                     div()
-                        .text_color(rgb(ui::MUTED))
+                        .text_color(rgb(ui::TEXT_SECONDARY))
                         .child(utc(entry.started_at)),
                     div().child(if entry.dry_run { "Dry run" } else { "Cleanup" }),
                     div()
