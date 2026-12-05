@@ -8,6 +8,7 @@ cask "shift-out" do
   homepage "https://github.com/oaoxd0314/shift-out"
 
   depends_on arch: :arm64
+  depends_on :macos
 
   app "Shift Out.app"
 
