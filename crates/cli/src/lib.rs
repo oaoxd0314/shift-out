@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use shift_out_core::cleaner;
-use shift_out_core::detector::{self, RuleSet};
+use shift_out_core::detector::{self, RuleError, RuleSet, UserRules};
 use shift_out_core::model::{
     CleanupStrategy, ItemOutcome, JunkCandidate, JunkCategory, ManagedAction, Regenerability,
     RiskLevel, ScanProgress,
@@ -32,6 +32,10 @@ EXAMPLES:
       Scan and clean in one command; asks you to type `yes` first
   shift-out clean --rule app-caches --rule homebrew-cache --execute --yes
       Clean two rules without the prompt (for scripts)
+  shift-out rules set-risk pnpm-cache high
+      Change the risk of one rule in your rules file
+  shift-out rules ignore ~/Library/Caches/JetBrains
+      Never list this folder as junk
   shift-out history
       Show past cleanup runs
 
@@ -50,6 +54,11 @@ pub struct Cli {
     /// [default: <home>/Library/Application Support/shift-out/history.db]
     #[arg(long, global = true, value_name = "FILE")]
     pub db: Option<PathBuf>,
+
+    /// Your own rules file: risk overrides, ignored paths, extra rules; applied on top of the
+    /// built-in rules [default: <home>/Library/Application Support/shift-out/rules.local.toml]
+    #[arg(long, global = true, value_name = "FILE")]
+    pub rules: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -97,8 +106,58 @@ pub enum Command {
         #[arg(long, requires = "execute")]
         yes: bool,
     },
+    /// Show the rules in effect and edit your rules file (risk overrides, ignored paths)
+    #[command(after_help = "\
+Without a subcommand this is `rules list`.
+
+The rules file is rewritten on every change: comments and layout of a hand-edited file may \
+be lost.
+Custom rules (`[[rule]]` entries) are added by editing the file yourself; see `rules path`.")]
+    Rules {
+        #[command(subcommand)]
+        action: Option<RulesAction>,
+        /// Print the list as JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
     /// Show past cleanup runs, newest first
     History,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RulesAction {
+    /// List every rule with its default and effective risk, then the ignored paths (read-only)
+    List {
+        /// Print the list as JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Override the risk of one rule in your rules file
+    SetRisk {
+        /// Rule id, as listed by `shift-out rules`
+        id: String,
+        /// New risk: low, medium, high or protected
+        #[arg(value_parser = parse_any_risk)]
+        risk: RiskLevel,
+    },
+    /// Remove the risk override of one rule, back to its default risk
+    Reset {
+        /// Rule id
+        id: String,
+    },
+    /// Never list this path, or anything under it, as junk
+    Ignore {
+        /// Absolute, `~/...`, or relative to the current directory; `..` is not accepted.
+        /// A path under the home directory is stored as `~/...`
+        path: PathBuf,
+    },
+    /// Remove a path from the ignore list
+    Unignore {
+        /// The path as given to `rules ignore` or as listed by `shift-out rules`
+        path: PathBuf,
+    },
+    /// Print the location of your rules file
+    Path,
 }
 
 /// Which candidates `junk` lists and `clean` selects.
@@ -143,8 +202,7 @@ impl Filters {
     }
 
     /// A typo in `--rule` must not silently select nothing.
-    fn check_rules(&self) -> CliResult<()> {
-        let known = RuleSet::builtin()?;
+    fn check_rules(&self, known: &RuleSet) -> CliResult<()> {
         for id in &self.rule {
             if !known.rules.iter().any(|rule| &rule.id == id) {
                 let ids: Vec<&str> = known.rules.iter().map(|rule| rule.id.as_str()).collect();
@@ -156,6 +214,13 @@ impl Filters {
             }
         }
         Ok(())
+    }
+}
+
+fn parse_any_risk(text: &str) -> Result<RiskLevel, String> {
+    match text {
+        "protected" => Ok(RiskLevel::Protected),
+        _ => parse_risk(text).map_err(|_| "accepted levels are low, medium, high, protected".into()),
     }
 }
 
@@ -226,14 +291,24 @@ pub fn run(
         None => Ok(home.clone()),
     };
 
+    let rules_path = cli
+        .rules
+        .clone()
+        .unwrap_or_else(|| UserRules::default_path(&home));
+
     match &cli.command {
+        Command::Rules { action, json } => {
+            cmd_rules(action.as_ref(), *json, &rules_path, &home, out)?;
+            Ok(true)
+        }
         Command::Scan { path, top } => {
             cmd_scan(&root_of(path)?, *top, platform, out)?;
             Ok(true)
         }
         Command::Junk { path, json, filters } => {
-            filters.check_rules()?;
-            cmd_junk(&root_of(path)?, &home, *json, filters, out)?;
+            let (rules, _) = effective_rules(&rules_path)?;
+            filters.check_rules(&rules)?;
+            cmd_junk(&root_of(path)?, &home, *json, filters, &rules, out)?;
             Ok(true)
         }
         Command::Clean {
@@ -243,7 +318,18 @@ pub fn run(
             execute,
             yes,
         } => {
-            filters.check_rules()?;
+            let (rules, user) = effective_rules(&rules_path)?;
+            filters.check_rules(&rules)?;
+            let user_note = (!user.is_empty()).then(|| {
+                format!(
+                    "User rules in effect: {} ({} override(s), {} ignore(s), {} extra rule(s))",
+                    rules_path.display(),
+                    user.overrides().len(),
+                    user.ignores().len(),
+                    rules.rules.iter().filter(|rule| rule.user_defined).count()
+                )
+            });
+            let risk_defaulted = filters.risk.is_empty() && !*include_medium;
             let mut filters = filters.clone();
             if *include_medium {
                 filters.risk = vec![RiskLevel::Low, RiskLevel::Medium];
@@ -252,6 +338,9 @@ pub fn run(
             }
             let opts = CleanOptions {
                 filters,
+                risk_defaulted,
+                rules,
+                user_note,
                 execute: *execute,
                 yes: *yes,
             };
@@ -363,8 +452,20 @@ fn cmd_scan(
 
 // --- junk ---
 
-fn detect(result: &ScanResult, home: &Path) -> CliResult<Vec<JunkCandidate>> {
-    Ok(detector::detect(&result.tree, &RuleSet::builtin()?, home))
+/// Built-in rules with the user's file applied, and the file's contents. Fails closed: a file
+/// that cannot be read or applied is an error, never an empty file. Warnings go to stderr.
+fn effective_rules(path: &Path) -> CliResult<(RuleSet, UserRules)> {
+    let named = |err: RuleError| match err {
+        // The other variants already start with the path.
+        RuleError::Invalid(_) => format!("user rules file {}: {err}", path.display()),
+        _ => format!("user rules file {err}"),
+    };
+    let user = UserRules::load(path).map_err(named)?;
+    let (set, warnings) = RuleSet::builtin()?.with_user(&user).map_err(named)?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok((set, user))
 }
 
 /// What `clean` may ever select, whatever the filters say: trashable, not irreplaceable and
@@ -392,10 +493,11 @@ fn cmd_junk(
     home: &Path,
     json: bool,
     filters: &Filters,
+    rules: &RuleSet,
     out: &mut dyn Write,
 ) -> CliResult<()> {
     let result = scan_with_progress(root);
-    let mut candidates = detect(&result, home)?;
+    let mut candidates = detector::detect(&result.tree, rules, home);
     candidates.retain(|c| filters.matches(c));
 
     if json {
@@ -513,6 +615,11 @@ hold data you cannot get back; check every line.";
 struct CleanOptions {
     /// `risk` is never empty here: `run` fills in the default.
     filters: Filters,
+    /// Neither `--risk` nor `--include-medium` was given.
+    risk_defaulted: bool,
+    rules: RuleSet,
+    /// One line about the user's rules file, when it is not empty.
+    user_note: Option<String>,
     execute: bool,
     yes: bool,
 }
@@ -529,17 +636,46 @@ fn cmd_clean(
     let result = scan_with_progress(root);
     let high = opts.filters.risk.contains(&RiskLevel::High);
     writeln!(out, "{}", opts.filters.describe())?;
+    if let Some(note) = &opts.user_note {
+        writeln!(out, "{note}")?;
+    }
     if high {
         writeln!(out, "{HIGH_RISK_WARNING}")?;
     }
     writeln!(out)?;
     warn_incomplete(&result, out)?;
-    let (selected, excluded) = select_for_clean(detect(&result, home)?, &opts.filters);
+    let candidates = detector::detect(&result.tree, &opts.rules, home);
+    // Risk levels that `--rule` alone would have reached, had the risk not defaulted to low.
+    let mut other_risks: Vec<RiskLevel> = Vec::new();
+    if opts.risk_defaulted && !opts.filters.rule.is_empty() {
+        let any_risk = Filters {
+            risk: Vec::new(),
+            ..opts.filters.clone()
+        };
+        other_risks.extend(
+            candidates
+                .iter()
+                .filter(|c| any_risk.matches(c) && cleanable(c))
+                .map(|c| c.risk),
+        );
+        other_risks.sort();
+        other_risks.dedup();
+    }
+    let (selected, excluded) = select_for_clean(candidates, &opts.filters);
     let plan = cleaner::plan(&result.tree, &selected);
     let planned_bytes: u64 = plan.items.iter().map(|item| item.bytes).sum();
 
     if plan.items.is_empty() {
         writeln!(out, "Nothing to clean under {}.", root.display())?;
+        if !other_risks.is_empty() {
+            let levels: Vec<&str> = other_risks.iter().map(|&risk| risk_label(risk)).collect();
+            writeln!(
+                out,
+                "Hint: these rules have candidates above the default `low` risk; add \
+                 `--risk {}` to select them.",
+                levels.join(",")
+            )?;
+        }
     }
     let note_excluded = |out: &mut dyn Write| {
         if excluded == 0 {
@@ -695,6 +831,178 @@ fn print_outcomes(
         }
     }
     Ok(())
+}
+
+// --- rules ---
+
+fn cmd_rules(
+    action: Option<&RulesAction>,
+    json: bool,
+    file: &Path,
+    home: &Path,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    if let Some(RulesAction::Path) = action {
+        writeln!(out, "{}", file.display())?;
+        return Ok(());
+    }
+    // Also for the mutating actions: a file that is already broken is never rewritten.
+    let (set, mut user) = effective_rules(file)?;
+    let rule = |id: &str| set.rules.iter().find(|rule| rule.id == id);
+
+    let changed = match action {
+        None => return Ok(list_rules(&set, &user, json, file, out)?),
+        Some(RulesAction::List { json: list_json }) => {
+            return Ok(list_rules(&set, &user, json || *list_json, file, out)?);
+        }
+        Some(RulesAction::Path) => unreachable!("handled above"),
+        Some(RulesAction::SetRisk { id, risk }) => {
+            let rule = rule(id).ok_or_else(|| {
+                format!("unknown rule id `{id}`: nothing was changed. See `shift-out rules` for the ids")
+            })?;
+            if rule.default_risk == RiskLevel::Protected {
+                return Err(format!(
+                    "`{id}` is a Protected rule; its risk cannot be changed. Nothing was changed"
+                )
+                .into());
+            }
+            user.set_risk(id, *risk);
+            format!(
+                "{id}: risk {} -> {} (default {})",
+                risk_label(rule.risk),
+                risk_label(*risk),
+                risk_label(rule.default_risk)
+            )
+        }
+        Some(RulesAction::Reset { id }) => {
+            if !user.clear_risk(id) {
+                writeln!(out, "No override for `{id}` in {}; nothing was changed.", file.display())?;
+                return Ok(());
+            }
+            match rule(id) {
+                Some(rule) => format!(
+                    "{id}: override removed, risk is back to {}",
+                    risk_label(rule.default_risk)
+                ),
+                None => format!("{id}: override removed"),
+            }
+        }
+        Some(RulesAction::Ignore { path }) => {
+            let path = ignore_path(path, home)?;
+            if user.ignores().contains(&path) {
+                writeln!(out, "{path} is already ignored; nothing was changed.")?;
+                return Ok(());
+            }
+            user.add_ignore(&path)?;
+            format!("Ignoring {path}")
+        }
+        Some(RulesAction::Unignore { path }) => {
+            let written = path.to_string_lossy().into_owned();
+            let stored = ignore_path(path, home)?;
+            if !user.remove_ignore(&stored) && !user.remove_ignore(&written) {
+                writeln!(out, "{stored} is not in the ignore list; nothing was changed.")?;
+                return Ok(());
+            }
+            format!("No longer ignoring {stored}")
+        }
+    };
+    // Never save a file that would then fail to load.
+    RuleSet::builtin()?.with_user(&user)?;
+    user.save(file)?;
+    writeln!(out, "{changed}\nSaved {}", file.display())?;
+    Ok(())
+}
+
+/// The form an ignore path is stored in: absolute, or `~/...` when it is under `home`.
+/// Relative paths are resolved against the current directory. `..` is left in, so the core
+/// rejects it.
+fn ignore_path(path: &Path, home: &Path) -> CliResult<String> {
+    let path = if path.starts_with("~") || path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    // Drops `.` components and trailing slashes.
+    let path: PathBuf = path.components().collect();
+    let path = match path.strip_prefix(home) {
+        Ok(rest) if !rest.as_os_str().is_empty() => Path::new("~").join(rest),
+        _ => path,
+    };
+    Ok(path
+        .to_str()
+        .ok_or_else(|| format!("{}: not valid UTF-8", path.display()))?
+        .to_string())
+}
+
+fn list_rules(
+    set: &RuleSet,
+    user: &UserRules,
+    json: bool,
+    file: &Path,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let overrides = user.overrides();
+    let overridden = |id: &str| overrides.iter().any(|(rule, _)| rule == id);
+    let rules = set.list();
+    let ignores = user.ignores();
+
+    if json {
+        writeln!(out, "{{")?;
+        writeln!(out, "  \"file\": {},", json_str(&file.to_string_lossy()))?;
+        writeln!(out, "  \"rules\": [")?;
+        for (i, rule) in rules.iter().enumerate() {
+            writeln!(
+                out,
+                "    {{\"id\": {}, \"name\": {}, \"category\": {}, \"default_risk\": {}, \
+                 \"risk\": {}, \"overridden\": {}, \"user_defined\": {}}}{}",
+                json_str(&rule.id),
+                json_str(&rule.name),
+                json_str(category_label(rule.category)),
+                json_str(risk_label(rule.default_risk)),
+                json_str(risk_label(rule.risk)),
+                overridden(&rule.id),
+                rule.user_defined,
+                if i + 1 < rules.len() { "," } else { "" }
+            )?;
+        }
+        writeln!(out, "  ],")?;
+        let quoted: Vec<String> = ignores.iter().map(|path| json_str(path)).collect();
+        writeln!(out, "  \"ignores\": [{}]", quoted.join(", "))?;
+        return writeln!(out, "}}");
+    }
+
+    writeln!(out, "{:<34}  {:<12}  {:<9}  {:<9}  NOTE", "ID", "CATEGORY", "DEFAULT", "RISK")?;
+    for rule in &rules {
+        let mut notes = Vec::new();
+        if overridden(&rule.id) {
+            notes.push("overridden");
+        }
+        if rule.user_defined {
+            notes.push("user-defined");
+        }
+        let line = format!(
+            "{:<34}  {:<12}  {:<9}  {:<9}  {}",
+            rule.id,
+            category_label(rule.category),
+            risk_label(rule.default_risk),
+            risk_label(rule.risk),
+            notes.join(", ")
+        );
+        writeln!(out, "{}", line.trim_end())?;
+    }
+    writeln!(out, "\nIgnored paths:")?;
+    if ignores.is_empty() {
+        writeln!(out, "  (none)")?;
+    }
+    for path in &ignores {
+        writeln!(out, "  {path}")?;
+    }
+    writeln!(
+        out,
+        "\nRules file: {}{}",
+        file.display(),
+        if file.exists() { "" } else { " (not created yet)" }
+    )
 }
 
 // --- history ---

@@ -49,9 +49,14 @@ CLI（binary 名稱 `shift-out`）的指令：
 | `scan [PATH]` | 掃描並列出最大的項目，唯讀 | `--top <N>` |
 | `junk [PATH]` | 列出候選項目、理由、風險、副作用，唯讀 | `--json`、`--risk`、`--min-size`、`--rule` |
 | `clean [PATH]` | 依風險、大小、規則選出項目並移到垃圾桶；預設是 dry run | `--risk`、`--min-size`、`--rule`、`--include-medium`、`--execute`、`--yes` |
+| `rules [list]` | 列出所有規則（id、類別、原本風險、有效風險、是否被 override、是否為使用者自訂）、ignore 清單與規則檔路徑，唯讀 | `--json` |
+| `rules set-risk <ID> <RISK>` | 在使用者規則檔裡改一條規則的風險（`low`、`medium`、`high`、`protected`） | |
+| `rules reset <ID>` | 移除一條規則的風險 override | |
+| `rules ignore <PATH>` / `rules unignore <PATH>` | 把路徑加入 / 移出 ignore 清單 | |
+| `rules path` | 只印出使用者規則檔的路徑 | |
 | `history` | 列出過去的清除紀錄 | |
 
-`PATH` 預設是 home。全域旗標：`--home`（規則裡 `~` 的展開位置與預設掃描根目錄）、`--db`（清除紀錄資料庫）。`--execute` 會要求輸入 `yes` 確認，`--yes` 跳過這個確認。`scan --top <N>` 是列出幾個最大的直接子項目，預設 20。
+`PATH` 預設是 home。全域旗標：`--home`（規則裡 `~` 的展開位置與預設掃描根目錄）、`--db`（清除紀錄資料庫）、`--rules`（使用者規則檔，預設 `<home>/Library/Application Support/shift-out/rules.local.toml`，跟著 `--home`）。`--execute` 會要求輸入 `yes` 確認，`--yes` 跳過這個確認。`scan --top <N>` 是列出幾個最大的直接子項目，預設 20。
 
 `junk` 與 `clean` 共用三個篩選旗標；`junk` 用來篩選列出的項目（`--json` 也一樣），`clean` 用來篩選要清的項目：
 
@@ -67,6 +72,16 @@ CLI（binary 名稱 `shift-out`）的指令：
 - `--include-medium` 是 `--risk low,medium` 的簡寫，兩者不能同時使用。
 - 輸出的第一行會列出這次套用的篩選條件（風險、最小容量、規則），dry run 與 `--execute` 都一樣。
 - `--risk` 包含 `high` 時，dry run 的輸出與 `--execute` 的確認提示都會顯示明顯的警告。
+
+使用者規則檔（格式與語意見 [junk-detection.md](junk-detection.md) 的「使用者規則檔」）：
+
+- `junk` 與 `clean` 的規則集一律是內建規則加上使用者規則檔。檔案壞掉或套用失敗（例如 override 一條內建的 Protected 規則）就直接報錯並以非零結束，錯誤訊息帶檔案路徑，不掃描也不清除。警告（例如 override 指到不存在的 rule id）印到 stderr，照常執行。
+- 檔案不是空的時候，`clean` 在 `Filters:` 那行下面多印一行，列出檔案路徑與 override、ignore、額外規則的數量。
+- `--rule` 以有效的規則集驗證，所以使用者自訂規則的 id 也能用。
+- `clean` 有給 `--rule` 但沒給 `--risk` / `--include-medium`，而且這些規則的候選項目只因為預設的 `low` 而一個都沒選到時，會印一行提示該加哪個 `--risk`。
+- `rules set-risk` 的 id 必須在有效的規則集裡；原本風險是 Protected 的規則一律拒絕，不寫檔。`rules reset` 在沒有 override 時只說明沒有東西可移除。
+- `rules ignore` 的路徑：相對路徑先以目前目錄展開；home 底下的路徑存成 `~/...`；含 `..` 的路徑拒絕。
+- 會寫檔的子指令流程都是：載入 → 修改 → 用 `with_user` 再驗證一次 → 存檔 → 印出改了什麼。原本就壞掉的檔案不會被改寫。存檔會重新產生整個檔案，手動編輯時寫的註解可能消失。自訂規則（`[[rule]]`）要自己編輯檔案加入，CLI 不提供指令。
 
 一行指令掃描並清除的例子：`shift-out clean ~/Library --risk low,medium --min-size 1GB --execute`。`shift-out --help` 列出所有指令、全域旗標與範例；每個指令的 `--help` 列出各旗標可接受的值與預設值。
 

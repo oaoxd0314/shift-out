@@ -124,12 +124,31 @@ impl Env {
         let db = self.side_dir.path().join("history.db");
         let mut argv = vec!["shift-out", "--home", home.to_str().unwrap()];
         argv.extend(["--db", db.to_str().unwrap()]);
+        let rules = self.rules_file();
+        argv.extend(["--rules", rules.to_str().unwrap()]);
         argv.extend(args);
         let cli = Cli::try_parse_from(argv).unwrap();
         let mut out = Vec::new();
         let ok = run(&cli, &self.platform, &mut stdin.as_bytes(), &mut out)
             .map_err(|err| err.to_string())?;
         Ok((ok, String::from_utf8(out).unwrap()))
+    }
+
+    /// The user rules file every run is pointed at; outside the fake home, absent by default.
+    fn rules_file(&self) -> PathBuf {
+        self.side_dir.path().join("rules.local.toml")
+    }
+
+    fn write_rules(&self, text: &str) {
+        fs::write(self.rules_file(), text).unwrap();
+    }
+
+    fn rules_text(&self) -> Option<String> {
+        fs::read_to_string(self.rules_file()).ok()
+    }
+
+    fn err(&self, args: &[&str]) -> String {
+        self.run_with_home(&self.home(), args, "").unwrap_err()
     }
 
     /// Candidates as reported by `junk --json`, paths relative to the fake home.
@@ -527,13 +546,17 @@ fn help_lists_every_command_the_globals_and_examples() {
         "history ",
         "--home <DIR>",
         "--db <FILE>",
+        "rules ",
+        "--rules <FILE>",
+        "shift-out rules set-risk ",
+        "shift-out rules ignore ",
         "EXAMPLES:",
         "shift-out clean ~/Library --risk low,medium --min-size 1GB --execute",
     ] {
         assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
     }
     // Each command has a one-line description next to its name.
-    for command in ["scan", "junk", "clean", "history"] {
+    for command in ["scan", "junk", "clean", "rules", "history"] {
         let line = help
             .lines()
             .find(|line| line.trim_start().starts_with(&format!("{command} ")))
@@ -552,6 +575,23 @@ fn help_lists_every_command_the_globals_and_examples() {
         assert!(clean.contains(expected), "missing {expected:?} in:\n{clean}");
     }
     assert!(parse_error(&["junk", "--help"]).contains("--json"));
+    let rules = parse_error(&["rules", "--help"]);
+    for expected in [
+        "list ",
+        "set-risk ",
+        "reset ",
+        "ignore ",
+        "unignore ",
+        "path ",
+        "--json",
+        "--rules <FILE>",
+        "comments",
+        "[[rule]]",
+    ] {
+        assert!(rules.contains(expected), "missing {expected:?} in:\n{rules}");
+    }
+    let set_risk = parse_error(&["rules", "set-risk", "--help"]);
+    assert!(set_risk.contains("low, medium, high or protected"), "{set_risk}");
     let scan = parse_error(&["scan", "--help"]);
     assert!(scan.contains("--top <N>") && scan.contains("[default: 20]"), "{scan}");
 }
@@ -763,4 +803,410 @@ fn clean_execute_with_filters_trashes_exactly_the_selected_set() {
     assert!(!out.contains("Type `yes`"), "{out}");
     assert!(out.contains(&format!("moved to the Trash, {} item(s)", expected.len())), "{out}");
     env.assert_only_gone(&expected);
+}
+
+const CACHE_A: &str = "Library/Caches/com.example.a";
+const CACHE_B: &str = "Library/Caches/com.example.b";
+const DERIVED: &str = "Library/Developer/Xcode/DerivedData";
+
+const EXTRA_RULE: &str = r#"
+[[rule]]
+id = "my-tool-cache"
+name = "My Tool Cache"
+category = "cache"
+enabled = true
+
+[rule.match]
+path = "~/.mytool/cache"
+
+[rule.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Cache of my own tool"
+side_effect = "Rebuilt on next run"
+
+[rule.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+"#;
+
+fn risk_of(cands: &[Cand], path: &str) -> Option<String> {
+    cands.iter().find(|c| c.path == path).map(|c| c.risk.clone())
+}
+
+#[test]
+fn override_raising_a_rule_takes_it_out_of_the_default_clean() {
+    let env = Env::new();
+    assert!(env.dry_run(&[]).contains(&CACHE_A.to_string()));
+    env.write_rules("[[override]]\nrule = \"app-caches\"\nrisk = \"high\"\n");
+
+    let cands = env.candidates();
+    assert_eq!(risk_of(&cands, CACHE_A).as_deref(), Some("high"));
+    assert_eq!(risk_of(&cands, CACHE_B).as_deref(), Some("high"));
+    let (_, table) = env.run(&["junk"], "");
+    assert!(table.contains("Risk set to High in rules.local.toml"), "{table}");
+
+    let selected = env.dry_run(&[]);
+    assert!(!selected.is_empty(), "other low-risk items are still selected");
+    assert!(!selected.iter().any(|p| p.starts_with("Library/Caches/com.example")), "{selected:?}");
+
+    let (_, out) = env.run(&["clean"], "");
+    let mut lines = out.lines();
+    assert!(lines.next().unwrap().starts_with("Filters: "), "{out}");
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "User rules in effect: {} (1 override(s), 0 ignore(s), 0 extra rule(s))",
+            env.rules_file().display()
+        ),
+        "{out}"
+    );
+
+    let (ok, _) = env.run(&["clean", "--execute", "--yes"], "");
+    assert!(ok);
+    assert!(env.exists("Library/Caches/com.example.a/data.bin"));
+    assert!(env.exists("Library/Caches/com.example.b/sub/blob"));
+}
+
+#[test]
+fn override_lowering_a_rule_puts_it_into_the_default_clean() {
+    let env = Env::new();
+    assert!(!env.dry_run(&[]).contains(&DERIVED.to_string()));
+    // Logs are medium too, but not regenerable: lowering them must not make them cleanable.
+    env.write_rules(
+        "[[override]]\nrule = \"xcode-derived-data\"\nrisk = \"low\"\n\n\
+         [[override]]\nrule = \"user-logs\"\nrisk = \"low\"\n",
+    );
+    assert_eq!(risk_of(&env.candidates(), DERIVED).as_deref(), Some("low"));
+    let selected = env.dry_run(&[]);
+    assert!(selected.contains(&DERIVED.to_string()), "{selected:?}");
+    assert!(!selected.iter().any(|p| p.starts_with("Library/Logs")), "{selected:?}");
+
+    let (ok, out) = env.run(&["clean", "--execute", "--yes"], "");
+    assert!(ok, "{out}");
+    env.assert_only_gone(&selected);
+    assert!(!env.exists(DERIVED));
+    assert!(env.exists("Library/Logs/x/app.log"));
+}
+
+#[test]
+fn ignored_path_is_neither_listed_nor_cleaned() {
+    let env = Env::new();
+    let before = env.candidates().len();
+    env.write_rules("[[ignore]]\npath = \"~/Library/Caches/com.example.a\"\n");
+
+    let cands = env.candidates();
+    assert_eq!(cands.len(), before - 1);
+    assert!(risk_of(&cands, CACHE_A).is_none());
+    assert!(risk_of(&cands, CACHE_B).is_some());
+    let (_, table) = env.run(&["junk"], "");
+    assert!(!table.contains("com.example.a") && table.contains("com.example.b"), "{table}");
+
+    let selected = env.dry_run(&[]);
+    assert!(!selected.contains(&CACHE_A.to_string()) && selected.contains(&CACHE_B.to_string()));
+    let (_, out) = env.run(&["clean"], "");
+    assert!(out.contains("(0 override(s), 1 ignore(s), 0 extra rule(s))"), "{out}");
+
+    let (ok, out) = env.run(&["clean", "--execute", "--yes"], "");
+    assert!(ok, "{out}");
+    env.assert_only_gone(&selected);
+    assert!(env.exists("Library/Caches/com.example.a/data.bin"));
+}
+
+#[test]
+fn broken_rules_file_stops_everything_before_scanning() {
+    let env = Env::new();
+    let before = env.listing();
+    let file = env.rules_file().display().to_string();
+    for (text, expected) in [
+        ("this is not toml [[", "TOML"),
+        ("[[override]]\nrule = \"app-caches\"\nrisk = \"low\"\ncommand = \"rm -rf\"\n", "command"),
+        ("[[override]]\nrule = \"app-caches\"\nrisk = \"sky-high\"\n", "sky-high"),
+        ("[[ignore]]\npath = \"~/Library/../Documents\"\n", ".."),
+        // A built-in Protected rule cannot be overridden, whatever the new risk.
+        ("[[override]]\nrule = \"vm-swap-sleepimage\"\nrisk = \"low\"\n", "Protected"),
+        ("[[override]]\nrule = \"system-temp-folders\"\nrisk = \"protected\"\n", "Protected"),
+    ] {
+        env.write_rules(text);
+        for args in [
+            &["clean", "--execute", "--yes"][..],
+            &["clean", "--include-medium", "--execute", "--yes"],
+            &["clean"],
+            &["junk"],
+            &["junk", "--json"],
+            &["rules"],
+            &["rules", "set-risk", "app-caches", "high"],
+            &["rules", "ignore", "/somewhere"],
+        ] {
+            let err = env.err(args);
+            assert!(err.contains(&file), "{args:?} must name the file: {err}");
+            assert!(err.contains(expected) || expected == "TOML", "{args:?}: {err}");
+        }
+        assert_eq!(env.rules_text().as_deref(), Some(text), "the broken file is left as it is");
+    }
+    assert_eq!(env.listing(), before);
+    assert_eq!(env.trash_count(), 0);
+    env.write_rules("");
+    let (_, history) = env.run(&["history"], "");
+    assert!(history.contains("No cleanup runs recorded"), "{history}");
+}
+
+/// Runs the real binary, for exit codes and stderr. Read-only commands only.
+fn binary(env: &Env, args: &[&str]) -> std::process::Output {
+    assert!(!args.contains(&"--execute"), "the real binary must never clean");
+    std::process::Command::new(env!("CARGO_BIN_EXE_shift-out"))
+        .arg("--home")
+        .arg(env.home())
+        .arg("--db")
+        .arg(env.side_dir.path().join("history.db"))
+        .arg("--rules")
+        .arg(env.rules_file())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn override_for_an_unknown_rule_is_a_warning_and_the_run_continues() {
+    let env = Env::new();
+    let plain = binary(&env, &["junk", "--json"]);
+    assert!(plain.status.success());
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("warning"));
+
+    env.write_rules("[[override]]\nrule = \"renamed-rule\"\nrisk = \"high\"\n");
+    let output = binary(&env, &["junk", "--json"]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("warning: ") && stderr.contains("unknown rule `renamed-rule`"), "{stderr}");
+    assert_eq!(output.stdout, plain.stdout, "the override has no effect and stdout stays clean");
+    assert_eq!(sorted(env.dry_run(&[])), sorted(env.selected(&["low"])));
+
+    // Exit codes of the fail-closed paths.
+    env.write_rules("not toml [[");
+    for args in [&["junk"][..], &["clean"], &["rules"]] {
+        let output = binary(&env, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(env.rules_file().to_str().unwrap()), "{stderr}");
+    }
+}
+
+#[test]
+fn user_defined_rule_is_detected_and_accepted_by_rule_filter() {
+    let env = Env::new();
+    env.write(".mytool/cache/blob");
+    assert!(env.err(&["junk", "--rule", "my-tool-cache"]).contains("unknown rule id"));
+
+    env.write_rules(EXTRA_RULE);
+    let cands = env.junk_json(&["--rule", "my-tool-cache"]);
+    assert_eq!(cands.len(), 1);
+    assert_eq!((cands[0].path.as_str(), cands[0].rule_id.as_str()), (".mytool/cache", "my-tool-cache"));
+    assert_eq!(env.dry_run(&["--rule", "my-tool-cache"]), [".mytool/cache"]);
+    let (_, out) = env.run(&["clean", "--rule", "my-tool-cache"], "");
+    assert!(out.contains("(0 override(s), 0 ignore(s), 1 extra rule(s))"), "{out}");
+    assert!(env.err(&["clean", "--rule", "my-tool-cach"]).contains("my-tool-cache"));
+
+    let (_, list) = env.run(&["rules"], "");
+    let line = list.lines().find(|l| l.starts_with("my-tool-cache ")).unwrap();
+    assert!(line.ends_with("user-defined"), "{line}");
+
+    // Editing through the CLI keeps the hand-written rule.
+    env.run(&["rules", "set-risk", "my-tool-cache", "medium"], "");
+    assert!(env.rules_text().unwrap().contains("[[rule]]"));
+    assert!(env.dry_run(&["--rule", "my-tool-cache"]).is_empty());
+    assert_eq!(env.dry_run(&["--rule", "my-tool-cache", "--risk", "medium"]), [".mytool/cache"]);
+}
+
+#[test]
+fn rules_set_risk_and_reset() {
+    let env = Env::new();
+    assert_eq!(env.rules_text(), None);
+
+    // Refused without creating the file.
+    for (args, expected) in [
+        (&["rules", "set-risk", "vm-swap-sleepimage", "low"][..], "`vm-swap-sleepimage` is a Protected rule"),
+        (&["rules", "set-risk", "system-temp-folders", "protected"], "is a Protected rule"),
+        (&["rules", "set-risk", "app-cache", "high"], "unknown rule id `app-cache`"),
+    ] {
+        let err = env.err(args);
+        assert!(err.contains(expected) && err.contains("othing was changed"), "{err}");
+        assert_eq!(env.rules_text(), None);
+    }
+    assert!(parse_error(&["rules", "set-risk", "app-caches", "extreme"])
+        .contains("accepted levels are low, medium, high, protected"));
+
+    let (ok, out) = env.run(&["rules", "set-risk", "app-caches", "high"], "");
+    assert!(ok);
+    assert!(out.contains("app-caches: risk low -> high (default low)"), "{out}");
+    assert!(out.contains(&format!("Saved {}", env.rules_file().display())), "{out}");
+    assert_eq!(risk_of(&env.candidates(), CACHE_A).as_deref(), Some("high"));
+    assert!(!env.dry_run(&[]).contains(&CACHE_A.to_string()));
+
+    // Replaces the override; a rule may be raised to protected.
+    let (_, out) = env.run(&["rules", "set-risk", "app-caches", "protected"], "");
+    assert!(out.contains("app-caches: risk high -> protected (default low)"), "{out}");
+    assert_eq!(env.rules_text().unwrap().matches("[[override]]").count(), 1);
+    assert_eq!(risk_of(&env.candidates(), CACHE_A).as_deref(), Some("protected"));
+    let (_, list) = env.run(&["rules"], "");
+    let line = list.lines().find(|l| l.starts_with("app-caches ")).unwrap();
+    assert_eq!(line.split_whitespace().collect::<Vec<_>>(), ["app-caches", "cache", "low", "protected", "overridden"]);
+
+    // The refusals leave an existing file byte-identical.
+    let saved = env.rules_text();
+    env.err(&["rules", "set-risk", "vm-swap-sleepimage", "low"]);
+    env.err(&["rules", "set-risk", "nope", "low"]);
+    assert_eq!(env.rules_text(), saved);
+
+    let (_, out) = env.run(&["rules", "reset", "app-caches"], "");
+    assert!(out.contains("app-caches: override removed, risk is back to low"), "{out}");
+    assert_eq!(risk_of(&env.candidates(), CACHE_A).as_deref(), Some("low"));
+    assert!(env.dry_run(&[]).contains(&CACHE_A.to_string()));
+    let saved = env.rules_text();
+    let (ok, out) = env.run(&["rules", "reset", "app-caches"], "");
+    assert!(ok);
+    assert!(out.contains("No override for `app-caches`") && out.contains("nothing was changed"), "{out}");
+    assert_eq!(env.rules_text(), saved);
+}
+
+#[test]
+fn rules_ignore_and_unignore() {
+    let env = Env::new();
+    let under_home = env.home().join("Library/Caches/com.example.a/");
+    let (ok, out) = env.run(&["rules", "ignore", under_home.to_str().unwrap()], "");
+    assert!(ok);
+    assert!(out.contains("Ignoring ~/Library/Caches/com.example.a\n"), "{out}");
+    assert!(env.rules_text().unwrap().contains("path = \"~/Library/Caches/com.example.a\""));
+    assert!(risk_of(&env.candidates(), CACHE_A).is_none());
+    assert!(!env.dry_run(&[]).contains(&CACHE_A.to_string()));
+
+    // Already there, in either spelling.
+    let saved = env.rules_text();
+    let (_, out) = env.run(&["rules", "ignore", "~/Library/Caches/com.example.a"], "");
+    assert!(out.contains("already ignored"), "{out}");
+    assert_eq!(env.rules_text(), saved);
+
+    // `..` is rejected in every form, and nothing is written.
+    let dotdot = env.home().join("Library/../Documents");
+    for path in [dotdot.to_str().unwrap(), "~/Library/../Documents", "../somewhere", "a/../b"] {
+        let err = env.err(&["rules", "ignore", path]);
+        assert!(err.contains(".."), "{err}");
+        assert_eq!(env.rules_text(), saved);
+    }
+
+    // Outside home stays absolute; relative is resolved against the current directory.
+    env.run(&["rules", "ignore", "/opt/somewhere/cache"], "");
+    env.run(&["rules", "ignore", "./rel/dir"], "");
+    let cwd = std::env::current_dir().unwrap();
+    let (_, list) = env.run(&["rules"], "");
+    let tail = &list[list.find("Ignored paths:").unwrap()..];
+    assert_eq!(
+        tail.lines().skip(1).take(3).map(str::trim).collect::<Vec<_>>(),
+        ["~/Library/Caches/com.example.a", "/opt/somewhere/cache", cwd.join("rel/dir").to_str().unwrap()],
+        "{list}"
+    );
+    assert!(list.trim_end().ends_with(&format!("Rules file: {}", env.rules_file().display())), "{list}");
+
+    let (_, out) = env.run(&["rules", "unignore", under_home.to_str().unwrap()], "");
+    assert!(out.contains("No longer ignoring ~/Library/Caches/com.example.a"), "{out}");
+    assert!(risk_of(&env.candidates(), CACHE_A).is_some());
+    env.run(&["rules", "unignore", "rel/dir"], "");
+    let text = env.rules_text().unwrap();
+    assert_eq!(text.matches("[[ignore]]").count(), 1, "{text}");
+    assert!(text.contains("/opt/somewhere/cache"), "{text}");
+
+    let saved = env.rules_text();
+    let (ok, out) = env.run(&["rules", "unignore", "/never/added"], "");
+    assert!(ok);
+    assert!(out.contains("/never/added is not in the ignore list"), "{out}");
+    assert_eq!(env.rules_text(), saved);
+}
+
+#[test]
+fn rules_list_json_and_path() {
+    let env = Env::new();
+    let (ok, out) = env.run(&["rules", "path"], "");
+    assert!(ok);
+    assert_eq!(out, format!("{}\n", env.rules_file().display()));
+    // Without --rules the file follows --home.
+    let home = env.home();
+    let cli = Cli::try_parse_from(["shift-out", "--home", home.to_str().unwrap(), "rules", "path"]).unwrap();
+    let mut default = Vec::new();
+    run(&cli, &env.platform, &mut "".as_bytes(), &mut default).unwrap();
+    assert_eq!(
+        String::from_utf8(default).unwrap(),
+        format!("{}/Library/Application Support/shift-out/rules.local.toml\n", home.display())
+    );
+
+    let (_, table) = env.run(&["rules"], "");
+    assert!(table.starts_with("ID "), "{table}");
+    assert!(table.contains("Ignored paths:\n  (none)"), "{table}");
+    assert!(table.trim_end().ends_with("(not created yet)"), "{table}");
+    assert_eq!(env.run(&["rules", "list"], "").1, table);
+    assert_eq!(env.rules_text(), None, "listing never creates the file");
+
+    env.write_rules(&format!(
+        "[[override]]\nrule = \"app-caches\"\nrisk = \"medium\"\n\n\
+         [[ignore]]\npath = \"~/a \\\"quoted\\\" dir\"\n\n[[ignore]]\npath = \"/b\"\n{EXTRA_RULE}"
+    ));
+    let (ok, json) = env.run(&["rules", "--json"], "");
+    assert!(ok);
+    assert_eq!(env.run(&["rules", "list", "--json"], "").1, json);
+    let table = env.run(&["rules"], "").1;
+    let known = table.lines().skip(1).take_while(|line| !line.is_empty()).count();
+    let rows: Vec<&str> = json.lines().filter(|line| line.starts_with("    {\"id\": ")).collect();
+    assert_eq!(rows.len(), known);
+    assert!(rows.len() > 40);
+    assert!(json.starts_with("{\n  \"file\": \"") && json.ends_with("]\n}\n"), "{json}");
+    // Every row but the last ends with a comma; every row has the same keys.
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.ends_with("},"), i + 1 < rows.len(), "{row}");
+        for key in ["\"name\": \"", "\"category\": \"", "\"default_risk\": \"", "\"risk\": \"", "\"overridden\": ", "\"user_defined\": "] {
+            assert_eq!(row.matches(key).count(), 1, "{row}");
+        }
+    }
+    let row = rows.iter().find(|r| r.contains("\"id\": \"app-caches\"")).unwrap();
+    assert!(row.contains("\"default_risk\": \"low\", \"risk\": \"medium\", \"overridden\": true, \"user_defined\": false"), "{row}");
+    let row = rows.iter().find(|r| r.contains("\"id\": \"my-tool-cache\"")).unwrap();
+    assert!(row.contains("\"overridden\": false, \"user_defined\": true"), "{row}");
+    assert!(json.contains("  \"ignores\": [\"~/a \\\"quoted\\\" dir\", \"/b\"]\n"), "{json}");
+    // If python3 is around, let a real parser have the last word.
+    if let Ok(mut child) = std::process::Command::new("python3")
+        .args(["-I", "-c", "import json,sys; d=json.load(sys.stdin); assert len(d['rules'])>40 and len(d['ignores'])==2"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success(), "python3 could not parse:\n{json}");
+    }
+}
+
+#[test]
+fn clean_hints_at_the_risk_level_when_rule_alone_selects_nothing() {
+    let env = Env::new();
+    let hint = "Hint: these rules have candidates above the default `low` risk; add `--risk medium` to select them.";
+    let (_, out) = env.run(&["clean", "--rule", "xcode-derived-data"], "");
+    assert!(out.contains("Nothing to clean") && out.contains(hint), "{out}");
+    let (_, out) = env.run(&["clean", "--rule", "xcode-derived-data", "--execute", "--yes"], "");
+    assert!(out.contains(hint), "{out}");
+    assert_eq!(env.trash_count(), 0);
+
+    for args in [
+        // The risk was chosen explicitly.
+        &["clean", "--rule", "xcode-derived-data", "--risk", "low"][..],
+        // Something is selected.
+        &["clean", "--rule", "xcode-derived-data", "--rule", "app-caches"],
+        &["clean", "--rule", "xcode-derived-data", "--include-medium"],
+        // Medium, but managed or not regenerable: a higher risk level would not help.
+        &["clean", "--rule", "npm-cache"],
+        &["clean", "--rule", "user-logs"],
+        // No --rule.
+        &["clean", "--min-size", "1GB"],
+        // The candidate is below --min-size anyway.
+        &["clean", "--rule", "xcode-derived-data", "--min-size", "1GB"],
+    ] {
+        let (_, out) = env.run(args, "");
+        assert!(!out.contains("Hint:"), "{args:?}:\n{out}");
+    }
 }
