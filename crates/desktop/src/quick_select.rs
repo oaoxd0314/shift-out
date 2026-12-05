@@ -1,5 +1,7 @@
 //! Junk Inspector quick selection and size filter: which checkboxes a chip flips, the state a
-//! chip shows, and which rows a size filter leaves visible. No UI types.
+//! chip shows, and which rows a size filter leaves visible. The two compose like the CLI's
+//! `--risk` and `--min-size`: a chip covers its risk level within the rows the filter shows.
+//! No UI types.
 //!
 //! Nothing here selects anything itself. The functions return candidate indexes for
 //! `Session::toggle`, which keeps its own guard on what is selectable.
@@ -41,7 +43,8 @@ pub enum ChipState {
     All,
 }
 
-/// One risk level's quick-select chip. Counts only the selectable candidates of that risk.
+/// One risk level's quick-select chip. Counts only the selectable candidates of that risk
+/// that the size filter shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chip {
     pub risk: RiskLevel,
@@ -50,26 +53,41 @@ pub struct Chip {
     pub state: ChipState,
 }
 
-fn selectable_of(items: &[Item], risk: RiskLevel) -> impl Iterator<Item = (usize, &Item)> {
-    items
-        .iter()
-        .enumerate()
-        .filter(move |(_, item)| item.selectable && item.risk == risk)
+impl Chip {
+    /// Nothing of this risk passes the size filter, so a click would do nothing.
+    pub fn disabled(&self) -> bool {
+        self.count == 0
+    }
 }
 
-/// A chip for every risk level that has at least one selectable candidate.
-pub fn chips(items: &[Item]) -> Vec<Chip> {
+fn selectable_of(
+    items: &[Item],
+    risk: RiskLevel,
+    filter: SizeFilter,
+) -> impl Iterator<Item = (usize, &Item)> {
+    items.iter().enumerate().filter(move |(_, item)| {
+        item.selectable && item.risk == risk && item.bytes >= filter.min_bytes()
+    })
+}
+
+/// A chip for every risk level that has at least one selectable candidate, whatever the
+/// filter, so the chips stay put when the filter changes. Its numbers and state cover only
+/// what `filter` shows.
+pub fn chips(items: &[Item], filter: SizeFilter) -> Vec<Chip> {
     RISKS
         .into_iter()
         .filter_map(|risk| {
-            let count = selectable_of(items, risk).count();
-            let checked = selectable_of(items, risk)
+            let count = selectable_of(items, risk, filter).count();
+            let checked = selectable_of(items, risk, filter)
                 .filter(|(_, item)| item.checked)
                 .count();
-            (count > 0).then(|| Chip {
+            let any = selectable_of(items, risk, SizeFilter::All).next().is_some();
+            any.then(|| Chip {
                 risk,
                 count,
-                bytes: selectable_of(items, risk).map(|(_, item)| item.bytes).sum(),
+                bytes: selectable_of(items, risk, filter)
+                    .map(|(_, item)| item.bytes)
+                    .sum(),
                 state: match checked {
                     0 => ChipState::None,
                     n if n == count => ChipState::All,
@@ -81,16 +99,17 @@ pub fn chips(items: &[Item]) -> Vec<Chip> {
 }
 
 /// Indexes to toggle when the chip of `risk` is clicked: the unchecked selectable candidates
-/// of that risk, or all of them when every one is already checked.
-pub fn chip_toggles(items: &[Item], risk: RiskLevel) -> Vec<usize> {
-    let all_checked = selectable_of(items, risk).all(|(_, item)| item.checked);
-    selectable_of(items, risk)
+/// of that risk that `filter` shows, or all of them when every one is already checked. Rows
+/// the filter hides are never included.
+pub fn chip_toggles(items: &[Item], risk: RiskLevel, filter: SizeFilter) -> Vec<usize> {
+    let all_checked = selectable_of(items, risk, filter).all(|(_, item)| item.checked);
+    selectable_of(items, risk, filter)
         .filter(|(_, item)| all_checked || !item.checked)
         .map(|(ix, _)| ix)
         .collect()
 }
 
-/// Indexes to toggle for "Clear": everything that is checked.
+/// Indexes to toggle for "Clear": everything that is checked, hidden rows included.
 pub fn clear_toggles(items: &[Item]) -> Vec<usize> {
     (0..items.len()).filter(|&ix| items[ix].checked).collect()
 }
@@ -219,7 +238,11 @@ mod tests {
     }
 
     fn click(session: &mut Session, risk: RiskLevel) {
-        let ids = chip_toggles(&items(session), risk);
+        click_in(session, risk, SizeFilter::All);
+    }
+
+    fn click_in(session: &mut Session, risk: RiskLevel, filter: SizeFilter) {
+        let ids = chip_toggles(&items(session), risk, filter);
         apply(session, ids);
     }
 
@@ -230,7 +253,11 @@ mod tests {
     }
 
     fn chip(session: &Session, risk: RiskLevel) -> Chip {
-        *chips(&items(session))
+        chip_in(session, risk, SizeFilter::All)
+    }
+
+    fn chip_in(session: &Session, risk: RiskLevel, filter: SizeFilter) -> Chip {
+        *chips(&items(session), filter)
             .iter()
             .find(|chip| chip.risk == risk)
             .unwrap()
@@ -239,7 +266,7 @@ mod tests {
     #[test]
     fn chips_exist_only_for_risks_with_selectable_candidates() {
         let session = session();
-        let chips = chips(&items(&session));
+        let chips = chips(&items(&session), SizeFilter::All);
 
         assert_eq!(
             chips.iter().map(|chip| chip.risk).collect::<Vec<_>>(),
@@ -272,7 +299,7 @@ mod tests {
         session.toggle(1);
         assert_eq!(checked(&session), [0, 3]);
 
-        assert_eq!(chip_toggles(&items(&session), Low), [1]);
+        assert_eq!(chip_toggles(&items(&session), Low, SizeFilter::All), [1]);
         click(&mut session, Low);
         assert_eq!(checked(&session), [0, 1, 3]);
     }
@@ -285,22 +312,26 @@ mod tests {
             assert!(session::blocked(&session.candidates[ix]).is_some());
         }
 
-        for risk in RISKS {
-            let ids = chip_toggles(&items(&session), risk);
-            assert!(ids.iter().all(|ix| !not_selectable.contains(ix)));
-            apply(&mut session, ids);
-            assert!(
-                checked(&session)
-                    .iter()
-                    .all(|ix| !not_selectable.contains(ix))
-            );
+        for filter in SIZE_FILTERS {
+            for risk in RISKS {
+                let ids = chip_toggles(&items(&session), risk, filter);
+                assert!(ids.iter().all(|ix| !not_selectable.contains(ix)));
+                apply(&mut session, ids);
+                assert!(
+                    checked(&session)
+                        .iter()
+                        .all(|ix| !not_selectable.contains(ix))
+                );
+            }
+            // High and Protected have no chip and nothing to toggle.
+            assert!(chip_toggles(&items(&session), High, filter).is_empty());
+            assert!(chip_toggles(&items(&session), Protected, filter).is_empty());
+            if filter == SizeFilter::All {
+                // Every chip clicked once from the default: Low off, Medium on.
+                assert_eq!(checked(&session), [2, 5]);
+                assert_eq!(session.selection_total().0, 2);
+            }
         }
-        // High and Protected have no chip and nothing to toggle.
-        assert!(chip_toggles(&items(&session), High).is_empty());
-        assert!(chip_toggles(&items(&session), Protected).is_empty());
-        // Every chip clicked once from the default: Low off, Medium on.
-        assert_eq!(checked(&session), [2, 5]);
-        assert_eq!(session.selection_total().0, 2);
     }
 
     #[test]
@@ -320,6 +351,104 @@ mod tests {
         assert_eq!(chip(&session, Low).state, ChipState::All);
         click(&mut session, Low);
         assert_eq!(chip(&session, Low).state, ChipState::None);
+    }
+
+    #[test]
+    fn chip_under_a_filter_describes_only_what_the_filter_shows() {
+        let mut session = session();
+
+        // Low: 0 and 1 are at least 1 GB (1 is exactly 1 GB), 3 is exactly 100 MB.
+        let low = chip_in(&session, Low, SizeFilter::AtLeast1Gb);
+        assert_eq!((low.count, low.bytes), (2, 2 * GB + 1));
+        assert_eq!(low.state, ChipState::All);
+        let low = chip_in(&session, Low, SizeFilter::AtLeast100Mb);
+        assert_eq!((low.count, low.bytes), (3, 2 * GB + 1 + MB100));
+        // Medium: 2 is one byte under 1 GB, 5 is one byte under 100 MB. Index 4 is exactly
+        // 100 MB but not selectable.
+        let medium = chip_in(&session, Medium, SizeFilter::AtLeast100Mb);
+        assert_eq!((medium.count, medium.bytes), (1, GB - 1));
+        assert_eq!(medium.state, ChipState::None);
+
+        // The state follows the shown rows only: 3 is unchecked but hidden at 1 GB.
+        session.toggle(3);
+        assert_eq!(
+            chip_in(&session, Low, SizeFilter::AtLeast1Gb).state,
+            ChipState::All
+        );
+        assert_eq!(
+            chip_in(&session, Low, SizeFilter::AtLeast100Mb).state,
+            ChipState::Some
+        );
+        session.toggle(0);
+        assert_eq!(
+            chip_in(&session, Low, SizeFilter::AtLeast1Gb).state,
+            ChipState::Some
+        );
+        session.toggle(1);
+        assert_eq!(
+            chip_in(&session, Low, SizeFilter::AtLeast1Gb).state,
+            ChipState::None
+        );
+    }
+
+    #[test]
+    fn chip_under_a_filter_selects_exactly_what_the_filter_shows() {
+        let mut session = session();
+        let ids = clear_toggles(&items(&session));
+        apply(&mut session, ids);
+
+        click_in(&mut session, Low, SizeFilter::AtLeast1Gb);
+        assert_eq!(checked(&session), [0, 1]);
+        assert_eq!(chip(&session, Low).state, ChipState::Some);
+
+        // 3 is exactly 100 MB and is included; 5 is one byte less and is not.
+        click_in(&mut session, Medium, SizeFilter::AtLeast100Mb);
+        click_in(&mut session, Low, SizeFilter::AtLeast100Mb);
+        assert_eq!(checked(&session), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn chip_under_a_filter_deselects_only_what_the_filter_shows() {
+        let mut session = session();
+        assert_eq!(checked(&session), [0, 1, 3]);
+
+        // Everything shown is checked, so the click deselects it; hidden 3 stays selected.
+        click_in(&mut session, Low, SizeFilter::AtLeast1Gb);
+        assert_eq!(checked(&session), [3]);
+        assert_eq!(hidden_selected(&items(&session), SizeFilter::AtLeast1Gb), 1);
+        assert_eq!(
+            chip_in(&session, Low, SizeFilter::AtLeast1Gb).state,
+            ChipState::None
+        );
+
+        click_in(&mut session, Low, SizeFilter::AtLeast1Gb);
+        assert_eq!(checked(&session), [0, 1, 3]);
+    }
+
+    #[test]
+    fn chip_with_nothing_under_the_filter_is_disabled_and_toggles_nothing() {
+        let mut session = session();
+        session.toggle(2);
+        let before = checked(&session);
+
+        // Medium still has its chip, in the same place, with nothing to act on.
+        let chips = chips(&items(&session), SizeFilter::AtLeast1Gb);
+        assert_eq!(
+            chips.iter().map(|chip| chip.risk).collect::<Vec<_>>(),
+            [Low, Medium]
+        );
+        assert!(!chips[0].disabled());
+        assert!(chips[1].disabled());
+        assert_eq!((chips[1].count, chips[1].bytes), (0, 0));
+        // The hidden checked row does not show in the state.
+        assert_eq!(chips[1].state, ChipState::None);
+
+        assert!(chip_toggles(&items(&session), Medium, SizeFilter::AtLeast1Gb).is_empty());
+        click_in(&mut session, Medium, SizeFilter::AtLeast1Gb);
+        assert_eq!(checked(&session), before);
+
+        assert!(!chip(&session, Medium).disabled());
+        assert!(!chip_in(&session, Medium, SizeFilter::AtLeast100Mb).disabled());
     }
 
     #[test]
@@ -371,5 +500,7 @@ mod tests {
         apply(&mut session, ids);
         assert_eq!(session.selection_total(), (0, 0));
         assert!(clear_toggles(&items(&session)).is_empty());
+        // Clear takes no filter: the rows a filter hides (2, 3, 5 at 1 GB) went with the rest.
+        assert_eq!(hidden_selected(&items(&session), SizeFilter::AtLeast1Gb), 0);
     }
 }

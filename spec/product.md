@@ -151,8 +151,8 @@ CLI 每次執行都重新掃描，不使用桌面版的 scan cache。
 - 候選清單的欄位：SIZE、RISK、RULE、PATH，由大到小。
 - 可以勾選的項目：風險是 Low 或 Medium，而且處理方式是移到垃圾桶。Protected、High、inspect-only、managed 的項目列在清單裡但不能勾選，詳細面板會說明原因。
 - 掃描完成時自動勾選的只有 Low、移到垃圾桶、而且不是 `not_regenerable` 的項目。
-- 快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium），顯示等級、可勾選的項目數與總大小，以及目前狀態（none selected、some selected、all selected）。點一下勾選該等級所有可勾選項目；已經全選時再點則全部取消。旁邊的 `Clear` 清空所有勾選。chip 只會動到原本就能勾選的項目。
-- 大小篩選 chip：`All`、`≥ 1 GB`、`≥ 100 MB`（十進位單位）。只決定清單顯示哪些列，不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filter」。
+- 快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium），和大小篩選一起作用，等同 CLI 的 `--risk` 加 `--min-size`。chip 顯示等級，以及該等級在目前大小篩選下可勾選的項目數、總大小與狀態（none selected、some selected、all selected）。點一下勾選這些項目；這些項目已經全選時再點則全部取消。chip 不會動到被大小篩選隱藏的列，也只會動到原本就能勾選的項目。該等級在目前篩選下沒有可勾選項目時，chip 留在原位，顯示「0 items」且不能點。chip 旁有一行說明「Select applies to the sizes shown」。旁邊的 `Clear` 清空所有勾選，包含被篩選隱藏的項目。
+- 大小篩選 chip：`All`、`≥ 1 GB`、`≥ 100 MB`（十進位單位，剛好等於門檻的項目算在內）。決定清單顯示哪些列，以及快速選取 chip 作用的範圍。切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filter」。
 - 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因。
 - 詳細面板的「Never clean this」：把該項目的路徑加進使用者規則檔的 ignore 清單（home 底下的路徑存成 `~/...`，其他存絕對路徑），存檔後立刻重新辨識。
 - Review 畫面列出每個項目在 dry run 的結果與副作用，以及會移到垃圾桶的項目數與容量；按鈕是 `Cancel` 與 `Move N items to Trash`。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。

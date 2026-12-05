@@ -245,9 +245,10 @@ impl ShiftOut {
             )
     }
 
-    /// Risk quick-select chips and Clear on the left, the size filter on the right.
+    /// Risk quick-select chips and Clear on the left, the size filter on the right. The risk
+    /// chips cover only the rows the size filter shows.
     fn quick_bar(&self, items: &[Item], any_selected: bool, cx: &mut Context<Self>) -> Div {
-        let chip = || {
+        let chip_box = || {
             div()
                 .px_2()
                 .py_1()
@@ -257,14 +258,33 @@ impl ShiftOut {
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(ui::BORDER))
+        };
+        let chip = || {
+            chip_box()
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
         };
-        let risks = quick_select::chips(items)
+        let risks = quick_select::chips(items, self.junk_filter)
             .into_iter()
             .enumerate()
             .map(|(n, chip_data)| {
                 let risk = chip_data.risk;
+                if chip_data.disabled() {
+                    // Nothing of this risk at the sizes shown: kept in place, not clickable.
+                    return chip_box()
+                        .id(("risk-chip", n))
+                        .text_color(rgb(ui::TEXT_DISABLED))
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .flex_none()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(ui::BORDER)),
+                        )
+                        .child(risk_label(risk))
+                        .child("0 items");
+                }
                 // Same box as the row checkbox: empty, a bar for some, filled for all.
                 let mark = div()
                     .size(px(16.))
@@ -309,7 +329,7 @@ impl ShiftOut {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(session) = &mut this.session {
                             let items = quick_select::items(session);
-                            for ix in quick_select::chip_toggles(&items, risk) {
+                            for ix in quick_select::chip_toggles(&items, risk, this.junk_filter) {
                                 session.toggle(ix);
                             }
                         }
@@ -358,6 +378,11 @@ impl ShiftOut {
                                     cx.notify();
                                 }))
                             }),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(ui::TEXT_SECONDARY))
+                            .child("Select applies to the sizes shown"),
                     ),
             )
             .child(
