@@ -110,7 +110,7 @@ pub fn scan(
 ```
 
 - 只讀 metadata：名稱、類型、logical size、allocated size、mtime、device ID、inode。不讀檔案內容。
-- 多個 reader thread 讀目錄，一個 builder 建樹。Reader 各自從同一個佇列取目錄，讀完一個目錄（一次 `std::fs::read_dir`，每個項目一次 `symlink_metadata`）就把整個目錄的項目與 metadata 當成一批資料送回；builder 在呼叫 `scan` 的那個 thread 上，是唯一接觸檔案樹的 thread。用 `std::thread::scope` 與標準函式庫的 channel，沒有額外的 crate。「讀一個目錄」是單獨的函式 `read_directory(path, cancel) -> DirListing`，回傳的是純資料（名稱與 metadata、目錄層級的錯誤、個別項目的錯誤、是否被取消），整個 scanner 只有這裡向檔案系統詢問目錄內容。
+- 多個 reader thread 讀目錄，一個 builder 建樹。Reader 各自從同一個佇列取目錄，讀完一個目錄（一次 `std::fs::read_dir`，每個項目一次 `symlink_metadata`）就把整個目錄的項目與 metadata 當成一批資料送回；builder 在呼叫 `scan` 的那個 thread 上，是唯一接觸檔案樹的 thread。用 `std::thread::scope` 與標準函式庫的 channel，沒有額外的 crate。「讀一個目錄」是單獨的函式 `read_directory(path, cancel) -> DirListing`，回傳的是純資料（名稱與 metadata、目錄層級的錯誤、個別項目的錯誤、是否被取消），整個 scanner 只有這裡向檔案系統詢問目錄內容。另一種讀法 `getattrlistbulk` 量測後沒有採用（見「用 `getattrlistbulk` 讀目錄：量測結果與決定」）。
 - `ScanOptions.threads` 是 reader thread 的數量，0 表示預設值 `scanner::default_threads()`：可用的核心數，最多 16。兩個 client 都用預設值。不論幾個 thread，得到的樹都相同。
 - 不跟隨 symlink。掃描根目錄本身如果是 symlink 會被解析（它是呼叫端明確指定的路徑）；底下遇到的 symlink 只記錄成一個節點。
 - 預設不跨越 volume：device ID 與根目錄不同的目錄只記錄成一個節點，不往下走。`ScanOptions.cross_volumes` 設為 true 才會進去；兩個 client 都用預設值。
@@ -175,6 +175,50 @@ Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器�
 - 1 個 reader 比 baseline 慢（deep 約 10%、large 約 15%）：逐層走訪讓連續讀到的目錄彼此不相鄰，加上排序與 thread 之間的傳遞。
 - 每個項目成本的修改對時間的影響在量測的變動範圍內（flat 1 個 thread 489 ms 對 456 ms）：時間主要花在 system call。配置次數以計數的 allocator 量過一次（1 個 reader；allocator 只用於量測，不在 repository 裡）：flat 每個項目 4.006 次降到 2.007 次，deep（8,185 個目錄、40,921 個項目）5.214 次降到 3.414 次。每個檔案項目剩下的 2 次，一次是節點裡的名稱，一次在 `std::fs::ReadDir` 內部（它自己保存一份名稱），scanner 自己的迴圈是每個檔案項目 1 次；目錄另外每個約 7 次（開啟目錄、路徑、子節點清單、結果的 `Vec`）。
 - Peak RSS 是整個 process 的最高值，各次執行之間變動很大（flat 在不同執行是 103 到 324 MiB）。large 依序量 1、2、4、8、11 個 thread 時：只加入多個 reader 的版本從 186 MiB 升到 223 MiB，最終版本從 147 MiB 升到 189 MiB（baseline 148 MiB）。
+
+### 用 `getattrlistbulk` 讀目錄：量測結果與決定
+
+`read_directory` 用一次 `read_dir` 加每個項目一次 `symlink_metadata` 讀一個目錄。macOS 另有 `getattrlistbulk`：一次 system call 回傳一批項目的名稱與 metadata。這個讀法實作並量測過（2026-12-05），**沒有採用**：`read_directory` 維持逐項讀取，bulk 的程式不在 repository 裡。
+
+採用的條件是兩項都成立：deep 與 large 在預設的 thread 數（這台機器 11）中位數至少快 15%；任何形狀在 1、4、11 個 thread 都沒有慢超過 5%。兩項都不成立：deep 在 11 個 thread 只快 2.9%，large 在 4 與 11 個 thread 分別慢 11.8% 與 28.7%。
+
+| 形狀 | Thread 數 | 逐項 `lstat` | `getattrlistbulk` | 差異 |
+|---|---|---|---|---|
+| flat（200,201） | 1 | 493 ms（458、493、500） | 223 ms（223、236、217） | 快 54.8% |
+| | 4 | 178 ms（167、180、178） | 74 ms（74、76、72） | 快 58.5% |
+| | 11 | 201 ms（197、201、201） | 111 ms（98、111、128） | 快 44.6% |
+| deep（204,601） | 1 | 2,759 ms（2,641、2,759、2,761） | 2,266 ms（2,155、2,266、2,348） | 快 17.9% |
+| | 4 | 919 ms（851、922、919） | 826 ms（866、826、794） | 快 10.1% |
+| | 11 | 841 ms（835、841、847） | 817 ms（817、811、819） | 快 2.9% |
+| large（501,271） | 1 | 36.9 s | 30.1 s | 快 18.3% |
+| | 4 | 9.88 s | 11.04 s | 慢 11.8% |
+| | 11 | 4.98 s | 6.41 s | 慢 28.7% |
+
+量測方式：同一台機器（Apple M3 Pro 11 核心）、release build、`SCANNER_BENCH_THREADS=1,4,11`。flat 與 deep 是兩種讀法交替各執行 3 次，每次執行每個 thread 數掃描 7 次；表中是 3 次執行的中位數取中位數，括號內是各次執行的中位數。large 是兩種讀法各執行 1 次（各自產生一棵樹），每個 thread 數掃描 3 次，表中是那 3 次的中位數；11 個 thread 的 3 次掃描，逐項讀法是 4.97 到 5.08 s，bulk 是 6.37 到 6.41 s。量測期間機器上有其他 process（load average 5 到 8）。
+
+- flat 每個目錄有 1,000 個項目，bulk 省掉每個項目一次的 system call，所以快一倍以上。
+- deep 每個目錄只有 6 個項目，開啟目錄、讀到結束、關閉的成本與讀法無關；1 個 thread 快 18%，thread 越多差距越小。
+- large 的項目數超過 vnode cache，這是 home 目錄的情況，也是預設 thread 數所依據的形狀：1 個 thread 時 bulk 快 18%，多個 thread 時 bulk 比較慢。原因沒有量測。
+
+量測的那份實作在 APFS 上與 `lstat` 逐欄位相同，測過的項目種類：空檔、一般檔、sparse 檔、有 extended attribute 的檔、有 resource fork 的檔、檔案系統壓縮的檔（`ditto --hfsCompression`）、hard link、symlink（含目標不存在的）、目錄、FIFO、socket、mtime 早於 1970 年的檔。對應如下，日後重新評估時可以直接用：
+
+| `lstat` 的欄位 | `getattrlistbulk` 的 attribute |
+|---|---|
+| 類型 | `ATTR_CMN_OBJTYPE` |
+| `st_size` | 檔案 `ATTR_FILE_DATALENGTH`，目錄 `ATTR_DIR_DATALENGTH` |
+| `st_blocks × 512` | 檔案 `ATTR_FILE_ALLOCSIZE`，目錄 `ATTR_DIR_ALLOCSIZE`，進位到 512 的倍數 |
+| mtime | `ATTR_CMN_MODTIME` |
+| `st_dev` | `ATTR_CMN_DEVID` |
+| `st_ino` | `ATTR_CMN_FILEID` |
+| `st_nlink` | 檔案 `ATTR_FILE_LINKCOUNT`，目錄 `ATTR_DIR_ENTRYCOUNT` 加 2 |
+
+bulk 的紀錄與 `lstat` 不同的情況，這些項目或目錄要回到逐項讀取，結果才會相同：
+
+- Mount point（`ATTR_DIR_MOUNTSTATUS`）與 firmlink（`ATTR_CMN_FLAGS` 的 `SF_FIRMLINK`，例如 `/Users`）：紀錄描述的是被蓋住的那個目錄，device ID 是上層 volume 的。直接採用會讓掃描跨越 volume。
+- 有 `UF_DATAVAULT` flag 的項目（例如 `/private/var/db/DifferentialPrivacy`）：`lstat` 回傳 `EPERM`，bulk 照樣回傳它的 metadata。
+- 可以列出但不能 search 的目錄（mode 0400）：bulk 對整個目錄回傳 `EACCES`；逐項讀取得到名稱，以及每個項目各一筆錯誤。
+- APFS 以外的檔案系統：exFAT 上空檔的 inode 與部分 mtime 和 `lstat` 不一致；HFS+ 與 FAT32 的小樣本一致，但紀錄裡的 attribute 不完整（HFS+ 是目錄，FAT32 是所有項目），這些項目都要另外 `lstat`。量測的實作只在 APFS 上用 bulk。
+- `getattrlistbulk` 只回報寫了幾筆紀錄，不回報寫了幾個 byte，所以每筆紀錄的長度與名稱的位置只能對照整個 buffer 檢查。
 
 ## 容量的三種定義
 
