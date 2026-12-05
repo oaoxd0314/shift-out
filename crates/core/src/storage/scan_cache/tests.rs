@@ -26,7 +26,9 @@ const ROOT: &str = "/scan/root";
 ///         ├ denied(5)   PermissionDenied, no identity
 ///         ├ broken(6)   Error, no mtime
 ///         ├ link(7)     symlink, mtime before the epoch
-///         └ sock(8)     Other, u64::MAX sizes
+///         ├ sock(8)     Other, u64::MAX sizes
+///         ├ hard(9)     second name of a.txt, 0 bytes; the file has 3 links
+///         └ lone(10)    a file with 2 links whose other name is not in the tree
 fn sample() -> CachedScan {
     let mut nodes = vec![
         node(0, None, b"root", FileKind::Directory),
@@ -38,7 +40,15 @@ fn sample() -> CachedScan {
         node(6, Some(0), b"broken", FileKind::Directory),
         node(7, Some(0), b"link", FileKind::Symlink),
         node(8, Some(0), b"sock", FileKind::Other),
+        node(9, Some(0), b"hard", FileKind::File),
+        node(10, Some(0), b"lone", FileKind::File),
     ];
+    nodes[9].identity = nodes[3].identity;
+    nodes[9].logical_size = 0;
+    nodes[9].allocated_size = 0;
+    let mut hard_links = HardLinks::default();
+    hard_links.push(3, &[3, 9]);
+    hard_links.push(2, &[10]);
     nodes[5].scan_status = ScanStatus::PermissionDenied;
     nodes[5].identity = None;
     nodes[6].scan_status = ScanStatus::Error;
@@ -56,7 +66,7 @@ fn sample() -> CachedScan {
             root_id: 0,
             root_path: PathBuf::from(ROOT),
             children_index: vec![
-                vec![1, 5, 6, 7, 8],
+                vec![1, 5, 6, 7, 8, 9, 10],
                 vec![2, 4],
                 vec![3],
                 vec![],
@@ -65,7 +75,10 @@ fn sample() -> CachedScan {
                 vec![],
                 vec![],
                 vec![],
+                vec![],
+                vec![],
             ],
+            hard_links,
         },
         errors: vec![
             ScanError {
@@ -102,12 +115,20 @@ fn scan_cache_round_trips_every_field() {
     let scan = sample();
     assert!(scan.tree.nodes[4].name.to_str().is_none());
 
+    assert_eq!(scan.tree.hard_links.len(), 2);
     assert_eq!(loaded(&dir), Some(scan.clone()));
+    let back = loaded(&dir).unwrap().tree.hard_links;
+    let files: Vec<(u64, Vec<NodeId>)> = back
+        .iter()
+        .map(|file| (file.link_count, file.names.to_vec()))
+        .collect();
+    assert_eq!(files, [(3, vec![3, 9]), (2, vec![10])]);
 
     // An empty scan of a root that could not be read, complete, no errors.
     let mut minimal = scan;
     minimal.tree.nodes.truncate(1);
     minimal.tree.children_index = vec![vec![]];
+    minimal.tree.hard_links = HardLinks::default();
     minimal.errors.clear();
     minimal.complete = true;
     minimal.scanned_at = UNIX_EPOCH;
@@ -170,13 +191,130 @@ fn scan_cache_wrong_magic_or_version_is_none() {
 }
 
 #[test]
-fn scan_cache_file_of_the_previous_version_is_none() {
+fn scan_cache_file_of_an_earlier_version_is_none() {
     let (dir, path, bytes) = saved();
-    // Version 1 was the same layout without the trailing checksum.
+    // Version 1 has no trailing checksum.
     let mut old = bytes[..bytes.len() - CHECKSUM_BYTES as usize].to_vec();
     old[8..12].copy_from_slice(&1u32.to_le_bytes());
     fs::write(&path, &old).unwrap();
     assert_eq!(loaded(&dir), None);
+
+    // Version 2 has no hard-link table. A file that says version 2 is not read at all, even
+    // when everything else about it, the checksum included, is in order.
+    for version in [2u32, VERSION - 1] {
+        let mut old = bytes[..bytes.len() - CHECKSUM_BYTES as usize].to_vec();
+        old[8..12].copy_from_slice(&version.to_le_bytes());
+        let checksum = fnv1a(FNV_OFFSET, &old);
+        old.extend_from_slice(&checksum.to_le_bytes());
+        fs::write(&path, &old).unwrap();
+        assert_eq!(loaded(&dir), None, "version {version}");
+    }
+    // The same rewrite with the current version loads: only the version made the difference.
+    let mut current = bytes[..bytes.len() - CHECKSUM_BYTES as usize].to_vec();
+    let checksum = fnv1a(FNV_OFFSET, &current);
+    current.extend_from_slice(&checksum.to_le_bytes());
+    assert_eq!(current, bytes);
+    fs::write(&path, &current).unwrap();
+    assert_eq!(loaded(&dir), Some(sample()));
+}
+
+/// The bytes of `scan` as `save` writes them, with a valid checksum.
+fn encoded(scan: &CachedScan) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode(&mut bytes, scan).unwrap();
+    let checksum = fnv1a(FNV_OFFSET, &bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn scan_cache_hard_link_table_that_does_not_fit_the_nodes_is_none() {
+    let (dir, path, bytes) = saved();
+    assert_eq!(encoded(&sample()), bytes);
+
+    // Each of these is a well-formed file with a correct checksum; only the table is wrong.
+    type Break = (&'static str, fn(&mut FileTree));
+    let broken: [Break; 8] = [
+        ("a name that is no node", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(3, &[3, 99]);
+        }),
+        ("names of two different files", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(3, &[3, 10]);
+        }),
+        ("a directory as a name", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(2, &[2]);
+        }),
+        ("a second name that has bytes", |tree| {
+            tree.nodes[9].allocated_size = 4096;
+        }),
+        ("a link count of 1", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(1, &[10]);
+        }),
+        ("names out of order", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(3, &[9, 3]);
+        }),
+        ("files out of order", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(2, &[10]);
+            tree.hard_links.push(3, &[3, 9]);
+        }),
+        ("a node named twice", |tree| {
+            tree.hard_links = HardLinks::default();
+            tree.hard_links.push(3, &[3, 9]);
+            tree.hard_links.push(3, &[9]);
+        }),
+    ];
+    for (what, break_it) in broken {
+        let mut scan = sample();
+        break_it(&mut scan.tree);
+        assert!(scan.tree.check_hard_links().is_err(), "{what}");
+        // `save` refuses it, and a file that holds it is not loaded.
+        assert!(
+            matches!(save(dir.path(), &scan), Err(StorageError::Corrupt(_))),
+            "{what}"
+        );
+        fs::write(&path, encoded(&scan)).unwrap();
+        assert_eq!(loaded(&dir), None, "{what}");
+    }
+
+    // A table that claims more files or names than the file can hold is not allocated for.
+    let mut scan = sample();
+    scan.tree.hard_links = HardLinks::default();
+    let empty_table = encoded(&scan);
+    let at = empty_table.len() - encoded_tail(&scan).len() - 1;
+    assert_eq!(empty_table[at], 0, "the table's file count");
+    for claim in [u64::from(u32::MAX), u64::MAX] {
+        let mut huge = empty_table[..at].to_vec();
+        put_uint(&mut huge, claim).unwrap();
+        huge.extend_from_slice(&empty_table[at + 1..empty_table.len() - 8]);
+        let checksum = fnv1a(FNV_OFFSET, &huge);
+        huge.extend_from_slice(&checksum.to_le_bytes());
+        fs::write(&path, &huge).unwrap();
+        assert_eq!(loaded(&dir), None, "claimed {claim} files");
+    }
+
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(loaded(&dir), Some(sample()));
+}
+
+/// What `encode` writes after the hard-link table: the errors, the end marker, and here the
+/// checksum's 8 bytes.
+fn encoded_tail(scan: &CachedScan) -> Vec<u8> {
+    let mut tail = Vec::new();
+    put_uint(&mut tail, scan.errors.len() as u64).unwrap();
+    for error in &scan.errors {
+        put_bytes(&mut tail, error.path.as_os_str().as_bytes()).unwrap();
+        tail.push(status_code(error.kind));
+        put_bytes(&mut tail, error.message.as_bytes()).unwrap();
+    }
+    tail.extend_from_slice(&END);
+    tail.extend_from_slice(&[0u8; 8]);
+    tail
 }
 
 #[test]
@@ -439,6 +577,7 @@ fn scan_cache_million_nodes_save_and_load() {
             root_id: 0,
             root_path: PathBuf::from(ROOT),
             children_index,
+            hard_links: HardLinks::default(),
         },
         errors: Vec::new(),
         complete: true,

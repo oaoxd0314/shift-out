@@ -1,7 +1,8 @@
-use std::fs::{self, File, Metadata, Permissions};
+use std::collections::BTreeMap;
+use std::fs::{self, File, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,8 +39,73 @@ fn assert_invariants(tree: &FileTree) {
         assert_eq!(n.id as usize, i);
         for &child in tree.children(n.id) {
             assert_eq!(tree.node(child).parent_id, Some(n.id));
+            assert!(child > n.id, "a child has a larger id than its parent");
         }
     }
+    assert_eq!(tree.check_hard_links(), Ok(()));
+}
+
+/// The order the scanner promises, which depends on the content of the tree only: the
+/// children of a directory are sorted by name and have consecutive ids, and directories are
+/// read level by level, so the first children of the nodes ascend with the nodes.
+fn assert_canonical_order(tree: &FileTree) {
+    let mut next = 1;
+    for node in &tree.nodes {
+        let children = tree.children(node.id);
+        for (position, &child) in children.iter().enumerate() {
+            assert_eq!(child, next + position as NodeId, "ids are level by level");
+        }
+        next += children.len() as NodeId;
+        let names: Vec<_> = children.iter().map(|&c| &tree.node(c).name).collect();
+        assert!(
+            names.windows(2).all(|pair| pair[0] < pair[1]),
+            "children of {:?} are sorted by name",
+            tree.path_of(node.id)
+        );
+    }
+    assert_eq!(next as usize, tree.nodes.len());
+}
+
+/// Kind and sizes of every node by its path below the root: what a scan says about a tree,
+/// without the things that differ between two copies of it (ids of inodes, times).
+fn sizes_by_path(tree: &FileTree) -> BTreeMap<PathBuf, (FileKind, u64, u64)> {
+    let mut sizes = BTreeMap::new();
+    for node in &tree.nodes {
+        let path = tree.path_of(node.id);
+        let below = path.strip_prefix(&tree.root_path).unwrap().to_path_buf();
+        // A directory's own blocks depend on how it was filled; leave them out by taking
+        // the sum of what is below it.
+        let allocated = match node.kind {
+            FileKind::Directory => allocated_below(tree, node.id),
+            _ => node.allocated_size,
+        };
+        sizes.insert(below, (node.kind, node.logical_size, allocated));
+    }
+    sizes
+}
+
+fn allocated_below(tree: &FileTree, dir: NodeId) -> u64 {
+    tree.children(dir)
+        .iter()
+        .map(|&child| match tree.node(child).kind {
+            FileKind::Directory => allocated_below(tree, child),
+            _ => tree.node(child).allocated_size,
+        })
+        .sum()
+}
+
+/// (link count, paths of the names below the root) of every multi-link file.
+fn links_by_path(tree: &FileTree) -> Vec<(u64, Vec<PathBuf>)> {
+    tree.hard_links
+        .iter()
+        .map(|file| {
+            let names = file.names.iter().map(|&name| {
+                let path = tree.path_of(name);
+                path.strip_prefix(&tree.root_path).unwrap().to_path_buf()
+            });
+            (file.link_count, names.collect())
+        })
+        .collect()
 }
 
 #[test]
@@ -129,17 +195,205 @@ fn scanner_hard_link_counted_once() {
     let orig = node(&result, &root.join("orig.bin"));
     let alias = node(&result, &root.join("alias.bin"));
     assert_eq!(orig.identity, alias.identity);
-    let mut logical = [orig.logical_size, alias.logical_size];
-    logical.sort();
-    assert_eq!(logical, [0, 50_000]);
-    assert_eq!(orig.allocated_size.min(alias.allocated_size), 0);
+    // Both names are in one directory: the one that sorts first carries the bytes, although
+    // the other one was created first.
+    assert_eq!((alias.logical_size, orig.logical_size), (50_000, 0));
+    assert!(alias.allocated_size >= 50_000);
+    assert_eq!(orig.allocated_size, 0);
 
     let root_node = result.tree.node(result.tree.root_id);
     assert_eq!(root_node.logical_size, 50_000);
     assert_eq!(
         root_node.allocated_size,
-        orig.allocated_size.max(alias.allocated_size)
+        alias.allocated_size + fs::metadata(root).unwrap().blocks() * 512
     );
+    assert_eq!(
+        links_by_path(&result.tree),
+        [(
+            2,
+            vec![PathBuf::from("alias.bin"), PathBuf::from("orig.bin")]
+        )]
+    );
+    assert_invariants(&result.tree);
+}
+
+/// One file with names in different directories, laid out by `build`, which decides the
+/// order in which the directories and the names come into being.
+fn linked_tree(build: fn(&Path)) -> (tempfile::TempDir, ScanResult) {
+    let tmp = tempfile::tempdir().unwrap();
+    build(tmp.path());
+    let result = run(tmp.path());
+    assert!(result.complete);
+    assert_invariants(&result.tree);
+    assert_canonical_order(&result.tree);
+    (tmp, result)
+}
+
+#[test]
+fn scanner_hard_link_attribution_does_not_depend_on_creation_order() {
+    // The same content three times. The linked file has three names: one in `b`, one in
+    // `z`, and one two levels down in `m/in`.
+    fn plain_files(root: &Path) {
+        write(&root.join("b/other.bin"), 700);
+        write(&root.join("m/in/extra.bin"), 9000);
+        write(&root.join("z/zz.bin"), 10);
+    }
+    let forward = |root: &Path| {
+        for dir in ["b", "m/in", "z"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        write(&root.join("b/name-b"), 30_000);
+        fs::hard_link(root.join("b/name-b"), root.join("m/in/name-deep")).unwrap();
+        fs::hard_link(root.join("b/name-b"), root.join("z/name-z")).unwrap();
+        plain_files(root);
+    };
+    let backward = |root: &Path| {
+        for dir in ["z", "m/in", "b"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        plain_files(root);
+        write(&root.join("z/name-z"), 30_000);
+        fs::hard_link(root.join("z/name-z"), root.join("m/in/name-deep")).unwrap();
+        fs::hard_link(root.join("z/name-z"), root.join("b/name-b")).unwrap();
+    };
+    let deep_first = |root: &Path| {
+        fs::create_dir_all(root.join("m/in")).unwrap();
+        write(&root.join("m/in/name-deep"), 30_000);
+        // Many other entries are made before the remaining names, so the directories do not
+        // list them in the same position.
+        for filler in 0..40 {
+            write(&root.join(format!("m/in/filler-{filler:02}")), 1);
+        }
+        for dir in ["z", "b"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::hard_link(root.join("m/in/name-deep"), root.join("z/name-z")).unwrap();
+        fs::hard_link(root.join("m/in/name-deep"), root.join("b/name-b")).unwrap();
+        plain_files(root);
+        for filler in 0..40 {
+            fs::remove_file(root.join(format!("m/in/filler-{filler:02}"))).unwrap();
+        }
+    };
+
+    let (_a, first) = linked_tree(forward);
+    let (_b, second) = linked_tree(backward);
+    let (_c, third) = linked_tree(deep_first);
+
+    // `b/name-b` and `z/name-z` are equally shallow; `b/name-b` sorts first.
+    let expected_links = [(
+        3,
+        vec![
+            PathBuf::from("b/name-b"),
+            PathBuf::from("z/name-z"),
+            PathBuf::from("m/in/name-deep"),
+        ],
+    )];
+    let sizes = sizes_by_path(&first.tree);
+    assert_eq!(sizes[Path::new("b/name-b")].1, 30_000);
+    assert_eq!(sizes[Path::new("z/name-z")], (FileKind::File, 0, 0));
+    assert_eq!(sizes[Path::new("m/in/name-deep")], (FileKind::File, 0, 0));
+    assert_eq!(sizes[Path::new("b")].1, 30_700);
+    assert_eq!(sizes[Path::new("z")].1, 10);
+    assert_eq!(sizes[Path::new("m")].1, 9000);
+    assert_eq!(sizes[Path::new("")].1, 39_710);
+    for other in [&second, &third] {
+        assert_eq!(sizes_by_path(&other.tree), sizes);
+        assert_eq!(links_by_path(&other.tree), expected_links);
+        // The same content gives the same ids, node for node.
+        assert_eq!(first.tree.nodes.len(), other.tree.nodes.len());
+        // The root's own name is the tempdir's.
+        for (ours, theirs) in first.tree.nodes.iter().zip(&other.tree.nodes).skip(1) {
+            assert_eq!(
+                (&ours.name, ours.parent_id, ours.kind, ours.logical_size),
+                (
+                    &theirs.name,
+                    theirs.parent_id,
+                    theirs.kind,
+                    theirs.logical_size
+                )
+            );
+        }
+        assert_eq!(first.tree.children_index, other.tree.children_index);
+    }
+    assert_eq!(links_by_path(&first.tree), expected_links);
+
+    // A second scan of an unchanged tree is the same tree in every field.
+    for (tmp, result) in [(&_a, &first), (&_b, &second), (&_c, &third)] {
+        assert_eq!(run(tmp.path()).tree, result.tree);
+    }
+}
+
+#[test]
+fn scanner_shallowest_name_carries_and_a_name_outside_the_root_is_counted_by_the_link_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scanned");
+    fs::create_dir_all(root.join("a/deep/er")).unwrap();
+    fs::create_dir_all(root.join("zz")).unwrap();
+    fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+    // `a/deep/er/first` sorts before `zz/last` as a path, and `zz/last` is shallower.
+    write(&root.join("a/deep/er/first"), 8000);
+    fs::hard_link(root.join("a/deep/er/first"), root.join("zz/last")).unwrap();
+    fs::hard_link(
+        root.join("a/deep/er/first"),
+        tmp.path().join("elsewhere/third"),
+    )
+    .unwrap();
+    // A file whose only other name is outside the root.
+    write(&root.join("zz/solo"), 500);
+    fs::hard_link(root.join("zz/solo"), tmp.path().join("elsewhere/solo")).unwrap();
+
+    let result = run(&root);
+    assert!(result.complete);
+    assert_invariants(&result.tree);
+    assert_canonical_order(&result.tree);
+    assert_eq!(node(&result, &root.join("zz/last")).logical_size, 8000);
+    assert_eq!(node(&result, &root.join("a/deep/er/first")).logical_size, 0);
+    assert_eq!(node(&result, &root.join("a")).logical_size, 0);
+    assert_eq!(node(&result, &root.join("zz/solo")).logical_size, 500);
+    assert_eq!(
+        links_by_path(&result.tree),
+        [
+            (
+                3,
+                vec![PathBuf::from("zz/last"), PathBuf::from("a/deep/er/first")]
+            ),
+            (2, vec![PathBuf::from("zz/solo")]),
+        ]
+    );
+}
+
+#[test]
+fn scanner_orders_a_directory_by_name_whatever_the_file_system_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // Names whose byte order differs from the order of creation and from case-insensitive
+    // order; some are directories with children of their own.
+    let names = [
+        "zeta", "Alpha", "beta", "a.b", "a", "a-b", "B", "10", "9", "_x", "~y", "é", "aa",
+    ];
+    for (position, name) in names.iter().enumerate() {
+        if position % 3 == 0 {
+            fs::create_dir(root.join(name)).unwrap();
+            for inner in ["q", "P", "r", "0"] {
+                write(&root.join(name).join(inner), 10);
+            }
+        } else {
+            write(&root.join(name), 10);
+        }
+    }
+    let result = run(root);
+    assert!(result.complete);
+    assert_invariants(&result.tree);
+    assert_canonical_order(&result.tree);
+    let listed: Vec<_> = result
+        .tree
+        .children(result.tree.root_id)
+        .iter()
+        .map(|&child| result.tree.node(child).name.to_str().unwrap())
+        .collect();
+    let mut sorted = names.to_vec();
+    sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    assert_eq!(listed, sorted);
 }
 
 #[test]
@@ -217,7 +471,7 @@ fn scanner_cancel_inside_a_large_directory_stops_before_the_rest() {
         &cancel,
         &mut |_| cancel.store(true, Ordering::Relaxed),
         Duration::ZERO,
-        |_, meta| meta.dev(),
+        |_, device| device,
     );
 
     assert!(!result.complete);
@@ -252,12 +506,8 @@ fn scanner_directory_on_another_device_is_listed_but_not_entered() {
     write(&root.join("mount/inner/b.bin"), 200);
 
     // Pretends `mount` is the mount point of another volume.
-    fn fake_device(path: &Path, meta: &Metadata) -> u64 {
-        if path.ends_with("mount") {
-            meta.dev() + 1
-        } else {
-            meta.dev()
-        }
+    fn fake_device(name: &std::ffi::OsStr, device: u64) -> u64 {
+        if name == "mount" { device + 1 } else { device }
     }
     let scan_as = |cross_volumes| {
         scan_with(

@@ -13,6 +13,7 @@ fn tree(entries: &[(&str, u64)]) -> FileTree {
         root_id: 0,
         root_path: PathBuf::from("/"),
         children_index: vec![Vec::new()],
+        hard_links: Default::default(),
     };
     for &(path, size) in entries {
         let mut cur = 0;
@@ -1874,4 +1875,189 @@ fn detector_rejects_the_permanent_delete_id_and_names_remove() {
             other => panic!("expected the rule to be rejected, got {other:?}"),
         }
     }
+}
+
+// --- the reclaimable estimate and hard links: real files in a tempdir, really scanned ---
+
+const STORE: &str = "Library/Caches/store";
+
+/// A fake home with a content store at `STORE` holding `store/plain` (never linked) and
+/// whatever `link` adds. Returns the scan of the home and the store's candidate.
+fn scanned_store(link: fn(home: &Path, outside: &Path)) -> (FileTree, JunkCandidate) {
+    let tmp = tempfile::tempdir().unwrap();
+    // Resolved, so the path the rule expands to is the one the scan recorded.
+    let base = tmp.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let outside = base.join("outside-the-scan");
+    std::fs::create_dir_all(home.join(STORE)).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(home.join(STORE).join("plain"), vec![1u8; 10_000]).unwrap();
+    link(&home, &outside);
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let scan = crate::scanner::scan(&home, &Default::default(), &cancel, &mut |_| {});
+    assert!(scan.complete);
+    let target = format!(r#"path = "~/{STORE}""#);
+    let rules = parse(&rule("store", &target, "low", "remove")).unwrap();
+    let mut found = detect(&scan.tree, &rules, &home);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, home.join(STORE));
+    (scan.tree, found.remove(0))
+}
+
+fn allocated(tree: &FileTree, rel: &str) -> u64 {
+    tree.node(tree.find(&tree.root_path.join(rel)).unwrap())
+        .allocated_size
+}
+
+fn shared_file(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, vec![2u8; 50_000]).unwrap();
+}
+
+#[test]
+fn detector_estimate_counts_a_file_whose_links_are_all_inside_the_candidate() {
+    let (tree, store) = scanned_store(|home, _| {
+        shared_file(&home.join(STORE).join("files/aa/blob"));
+        std::fs::create_dir_all(home.join(STORE).join("index")).unwrap();
+        std::fs::hard_link(
+            home.join(STORE).join("files/aa/blob"),
+            home.join(STORE).join("index/blob-by-name"),
+        )
+        .unwrap();
+    });
+    assert_eq!(tree.hard_links.len(), 1);
+    let size = allocated(&tree, STORE);
+    assert!(size >= 60_000);
+    // Removing the store removes both names, so the file is freed: the estimate is the size.
+    assert_eq!(store.estimated_reclaimable_bytes, Some(size));
+}
+
+#[test]
+fn detector_estimate_leaves_out_a_file_linked_from_outside_the_candidate() {
+    // The store's name is the shallower one, so the tree shows the bytes inside the store.
+    let (tree, store) = scanned_store(|home, _| {
+        shared_file(&home.join(STORE).join("blob"));
+        let project = home.join("code/project/node_modules/pkg/lib");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::hard_link(home.join(STORE).join("blob"), project.join("index.js")).unwrap();
+    });
+    let blob = allocated(&tree, &format!("{STORE}/blob"));
+    assert!(blob >= 50_000, "the store's name carries the bytes");
+    assert_eq!(
+        allocated(&tree, "code/project/node_modules/pkg/lib/index.js"),
+        0
+    );
+    let size = allocated(&tree, STORE);
+    // The size the tree shows includes the shared file; the estimate does not: the project
+    // still has it after the store is gone.
+    assert_eq!(store.estimated_reclaimable_bytes, Some(size - blob));
+    assert_eq!(
+        store.estimated_reclaimable_bytes,
+        Some(allocated(&tree, &format!("{STORE}/plain")) + own_blocks(&tree, STORE))
+    );
+}
+
+#[test]
+fn detector_estimate_is_the_same_when_the_outside_name_carries_the_bytes() {
+    // The other name is shallower than the store's, so the tree shows the bytes there and
+    // the store's name as 0 bytes.
+    let (tree, store) = scanned_store(|home, _| {
+        shared_file(&home.join("linked.bin"));
+        std::fs::hard_link(home.join("linked.bin"), home.join(STORE).join("blob")).unwrap();
+    });
+    assert!(allocated(&tree, "linked.bin") >= 50_000);
+    assert_eq!(allocated(&tree, &format!("{STORE}/blob")), 0);
+    assert_eq!(
+        store.estimated_reclaimable_bytes,
+        Some(allocated(&tree, STORE))
+    );
+    assert_eq!(
+        store.estimated_reclaimable_bytes,
+        Some(allocated(&tree, &format!("{STORE}/plain")) + own_blocks(&tree, STORE))
+    );
+}
+
+#[test]
+fn detector_estimate_leaves_out_a_file_with_a_link_outside_the_scanned_root() {
+    let (tree, store) = scanned_store(|home, outside| {
+        shared_file(&home.join(STORE).join("blob"));
+        std::fs::hard_link(home.join(STORE).join("blob"), outside.join("kept")).unwrap();
+    });
+    // The scan saw one name; the file system says there are two.
+    let links: Vec<_> = tree.hard_links.iter().collect();
+    assert_eq!(links.len(), 1);
+    assert_eq!((links[0].link_count, links[0].names.len()), (2, 1));
+    let blob = allocated(&tree, &format!("{STORE}/blob"));
+    assert!(blob >= 50_000);
+    assert_eq!(
+        store.estimated_reclaimable_bytes,
+        Some(allocated(&tree, STORE) - blob)
+    );
+}
+
+#[test]
+fn detector_estimate_judges_each_candidate_on_its_own() {
+    // Two candidates hold one name each of the same file: neither frees it alone.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    for cache in ["a", "b"] {
+        std::fs::create_dir_all(home.join("Library/Caches").join(cache)).unwrap();
+        std::fs::write(
+            home.join("Library/Caches").join(cache).join("own"),
+            vec![3u8; 5000],
+        )
+        .unwrap();
+    }
+    shared_file(&home.join("Library/Caches/a/shared"));
+    std::fs::hard_link(
+        home.join("Library/Caches/a/shared"),
+        home.join("Library/Caches/b/shared"),
+    )
+    .unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let tree = crate::scanner::scan(&home, &Default::default(), &cancel, &mut |_| {}).tree;
+    let rules = parse(&rule(
+        "caches",
+        r#"children_of = "~/Library/Caches""#,
+        "low",
+        "remove",
+    ))
+    .unwrap();
+    let found = detect(&tree, &rules, &home);
+    assert_eq!(found.len(), 2);
+    for candidate in &found {
+        let rel = candidate.path.strip_prefix(&home).unwrap();
+        let own = allocated(&tree, rel.join("own").to_str().unwrap());
+        assert_eq!(
+            candidate.estimated_reclaimable_bytes,
+            Some(own + own_blocks(&tree, rel.to_str().unwrap())),
+            "{rel:?}"
+        );
+    }
+    // The helper answers for any set of nodes, and for none.
+    let caches = tree.find(&home.join("Library/Caches")).unwrap();
+    assert_eq!(
+        reclaimable_estimates(&tree, &[caches]),
+        [tree.node(caches).allocated_size],
+        "both names are inside `Caches`"
+    );
+    assert!(reclaimable_estimates(&tree, &[]).is_empty());
+}
+
+/// The blocks of the directories at and below `rel` themselves.
+fn own_blocks(tree: &FileTree, rel: &str) -> u64 {
+    fn walk(tree: &FileTree, id: NodeId) -> u64 {
+        let node = tree.node(id);
+        if node.kind != FileKind::Directory {
+            return 0;
+        }
+        let children = tree.children(id);
+        let below: u64 = children
+            .iter()
+            .map(|&child| tree.node(child).allocated_size)
+            .sum();
+        node.allocated_size - below + children.iter().map(|&c| walk(tree, c)).sum::<u64>()
+    }
+    walk(tree, tree.find(&tree.root_path.join(rel)).unwrap())
 }

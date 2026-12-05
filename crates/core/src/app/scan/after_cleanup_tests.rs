@@ -28,6 +28,23 @@ const FILES: &[(&str, usize)] = &[
     ("other/keep.txt", 100),
 ];
 
+/// Hard-linked files of `Env::with_links`: (the name that carries the bytes, the other
+/// names, length). `OUTSIDE/` is a directory that is not under the scanned root.
+const LINKED: &[(&str, &[&str], usize)] = &[
+    // Three names in three folders.
+    (
+        "links/a/blob",
+        &["links/b/blob", "deep/a/b/c/blob-link"],
+        40_000,
+    ),
+    // Both names in one folder.
+    ("all/one", &["all/two"], 15_000),
+    // Two names in two folders.
+    ("duo/first", &["leaf/second"], 21_000),
+    // One name in the tree, one outside the root.
+    ("links/b/out", &["OUTSIDE/kept"], 8000),
+];
+
 struct Env {
     root: TempDir,
     side: TempDir,
@@ -72,6 +89,41 @@ impl Env {
     fn walk(&self) -> FileTree {
         let none = AtomicBool::new(false);
         scanner::scan(self.root(), &ScanOptions::default(), &none, &mut |_| {}).tree
+    }
+
+    /// The fake root with hard-linked files added to it: (first name, the other names). The
+    /// first name is the one the scanner counts the file at: the shallowest, and among
+    /// equally shallow ones the path that sorts first.
+    fn with_links() -> Env {
+        let env = Env::new();
+        let root = env.root();
+        let outside = env.side.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        for (first, others, len) in LINKED {
+            let first = root.join(first);
+            fs::create_dir_all(first.parent().unwrap()).unwrap();
+            fs::write(&first, vec![9u8; *len]).unwrap();
+            for other in *others {
+                let other = match other.strip_prefix("OUTSIDE/") {
+                    Some(name) => outside.join(name),
+                    None => root.join(other),
+                };
+                fs::create_dir_all(other.parent().unwrap()).unwrap();
+                fs::hard_link(&first, other).unwrap();
+            }
+        }
+        env
+    }
+
+    /// Moves `rel` out of the fake root, as moving it to a Trash outside the root would.
+    fn move_out(&self, rel: &str) {
+        let path = self.root().join(rel);
+        assert!(path.starts_with(self.root()) && path != self.root());
+        let to = self
+            .side
+            .path()
+            .join(format!("trashed-{}", rel.replace('/', "-")));
+        fs::rename(path, to).unwrap();
     }
 
     /// Removes `rel` from the fake root for real, as a cleanup would. Only ever a path
@@ -143,9 +195,24 @@ fn size(tree: &FileTree, root: &Path, rel: &str) -> (u64, u64) {
 /// child order. Also: the ids are dense, the tree is one `scan_cache::save` accepts, and it
 /// reads back unchanged.
 fn assert_matches_a_walk(env: &Env, before: &Scan, rels: &[&str]) -> Scan {
-    let report = deleted(before, env.root(), rels);
-    for rel in rels {
-        env.remove(rel);
+    let results: Vec<_> = rels
+        .iter()
+        .map(|rel| (*rel, ItemOutcome::Deleted))
+        .collect();
+    assert_outcomes_match_a_walk(env, before, &results)
+}
+
+/// [`assert_matches_a_walk`] with the outcome of each item: `Deleted` items are deleted from
+/// the disk, `Trashed` ones are moved out of the scanned root.
+fn assert_outcomes_match_a_walk(env: &Env, before: &Scan, results: &[(&str, ItemOutcome)]) -> Scan {
+    let report = report(before, env.root(), results);
+    let rels: Vec<&str> = results.iter().map(|(rel, _)| *rel).collect();
+    let rels = &rels[..];
+    for (rel, outcome) in results {
+        match outcome {
+            ItemOutcome::Trashed => env.move_out(rel),
+            _ => env.remove(rel),
+        }
     }
     let untouched = before.clone();
     let after = save_scan_after_cleanup(&env.paths, before, &report).expect("updated in memory");
@@ -502,6 +569,7 @@ fn synthetic(count: usize, dirs: usize) -> Scan {
             root_id: 0,
             root_path: PathBuf::from("/synthetic"),
             children_index,
+            hard_links: Default::default(),
         },
         errors: Vec::new(),
         complete: true,
@@ -579,5 +647,230 @@ fn app_timing_of_the_update_on_a_million_nodes() {
         after.tree.nodes.len(),
         extra,
         std::mem::size_of::<NodeId>() + 1
+    );
+}
+
+/// (link count, names below the root) of every multi-link file of `tree`.
+fn links(tree: &FileTree) -> Vec<(u64, Vec<String>)> {
+    tree.hard_links
+        .iter()
+        .map(|file| {
+            let names = file.names.iter().map(|&name| {
+                let path = tree.path_of(name);
+                let below = path.strip_prefix(&tree.root_path).unwrap();
+                below.to_str().unwrap().to_string()
+            });
+            (file.link_count, names.collect())
+        })
+        .collect()
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn the_scan_of_the_linked_root_counts_each_file_at_its_first_name() {
+    let env = Env::with_links();
+    let scan = env.scan();
+    assert_eq!(scan.tree.check_hard_links(), Ok(()));
+    for (first, others, len) in LINKED {
+        assert_eq!(
+            size(&scan.tree, env.root(), first).0,
+            *len as u64,
+            "{first}"
+        );
+        for other in others.iter().filter(|other| !other.starts_with("OUTSIDE/")) {
+            assert_eq!(size(&scan.tree, env.root(), other), (0, 0), "{other}");
+        }
+    }
+    // Ordered by the id of the first name: level by level, then by path.
+    assert_eq!(
+        links(&scan.tree),
+        [
+            (2, names(&["all/one", "all/two"])),
+            (2, names(&["duo/first", "leaf/second"])),
+            (
+                3,
+                names(&["links/a/blob", "links/b/blob", "deep/a/b/c/blob-link"])
+            ),
+            (2, names(&["links/b/out"])),
+        ]
+    );
+}
+
+#[test]
+fn removing_a_folder_that_holds_all_links_of_a_file_matches_a_walk_of_the_disk() {
+    let env = Env::with_links();
+    let before = env.scan();
+    let (root, all) = (
+        size(&before.tree, env.root(), ""),
+        size(&before.tree, env.root(), "all"),
+    );
+    assert_eq!(all.0, 15_000);
+
+    let after = assert_matches_a_walk(&env, &before, &["all"]);
+
+    assert_eq!(
+        size(&after.tree, env.root(), ""),
+        (root.0 - all.0, root.1 - all.1)
+    );
+    assert_eq!(links(&after.tree).len(), 3);
+    assert!(
+        !links(&after.tree)
+            .iter()
+            .any(|(_, names)| names[0] == "all/one")
+    );
+}
+
+#[test]
+fn removing_the_folder_with_the_carrying_name_moves_the_bytes_to_the_next_name() {
+    let env = Env::with_links();
+    let before = env.scan();
+    let blob = size(&before.tree, env.root(), "links/a/blob");
+    assert_eq!(blob.0, 40_000);
+    let (root, links_dir, b) = (
+        size(&before.tree, env.root(), ""),
+        size(&before.tree, env.root(), "links"),
+        size(&before.tree, env.root(), "links/b"),
+    );
+    let a = size(&before.tree, env.root(), "links/a");
+
+    let after = assert_matches_a_walk(&env, &before, &["links/a"]);
+
+    // The file is still on disk under two names; `links/b/blob` carries it now.
+    assert_eq!(size(&after.tree, env.root(), "links/b/blob"), blob);
+    assert_eq!(
+        size(&after.tree, env.root(), "deep/a/b/c/blob-link"),
+        (0, 0)
+    );
+    assert_eq!(
+        size(&after.tree, env.root(), "links/b"),
+        (b.0 + blob.0, b.1 + blob.1)
+    );
+    // `links` lost the folder and kept the file; so did the root.
+    assert_eq!(
+        size(&after.tree, env.root(), "links"),
+        (links_dir.0 - a.0 + blob.0, links_dir.1 - a.1 + blob.1)
+    );
+    assert_eq!(
+        size(&after.tree, env.root(), ""),
+        (root.0 - a.0 + blob.0, root.1 - a.1 + blob.1)
+    );
+    assert!(
+        links(&after.tree).contains(&(2, names(&["links/b/blob", "deep/a/b/c/blob-link"]))),
+        "{:?}",
+        links(&after.tree)
+    );
+}
+
+#[test]
+fn removing_a_folder_with_a_name_that_does_not_carry_changes_no_bytes_of_the_file() {
+    let env = Env::with_links();
+    let before = env.scan();
+    let blob = size(&before.tree, env.root(), "links/a/blob");
+    let (root, b) = (
+        size(&before.tree, env.root(), ""),
+        size(&before.tree, env.root(), "links/b"),
+    );
+
+    // `links/b` holds a second name of `blob`, and the only name in the tree of `out`.
+    let after = assert_matches_a_walk(&env, &before, &["links/b"]);
+
+    assert_eq!(size(&after.tree, env.root(), "links/a/blob"), blob);
+    assert_eq!(
+        size(&after.tree, env.root(), ""),
+        (root.0 - b.0, root.1 - b.1)
+    );
+    assert_eq!(
+        links(&after.tree),
+        [
+            (2, names(&["all/one", "all/two"])),
+            (2, names(&["duo/first", "leaf/second"])),
+            (2, names(&["links/a/blob", "deep/a/b/c/blob-link"])),
+        ]
+    );
+}
+
+#[test]
+fn a_file_left_with_one_link_is_an_ordinary_file_again() {
+    let env = Env::with_links();
+    let before = env.scan();
+    let first = size(&before.tree, env.root(), "duo/first");
+    assert_eq!(first.0, 21_000);
+    let leaf = size(&before.tree, env.root(), "leaf");
+
+    // The carrying name goes: the other name takes the bytes and the file has one link.
+    let after = assert_matches_a_walk(&env, &before, &["duo"]);
+    assert_eq!(size(&after.tree, env.root(), "leaf/second"), first);
+    assert_eq!(
+        size(&after.tree, env.root(), "leaf"),
+        (leaf.0 + first.0, leaf.1 + first.1)
+    );
+    assert!(
+        !links(&after.tree)
+            .iter()
+            .any(|(_, names)| names.contains(&"leaf/second".to_string()))
+    );
+
+    // The other way round, on a new root: the name that does not carry goes.
+    let env = Env::with_links();
+    let before = env.scan();
+    let after = assert_matches_a_walk(&env, &before, &["leaf"]);
+    assert_eq!(size(&after.tree, env.root(), "duo/first"), first);
+    assert_eq!(links(&after.tree).len(), 3);
+}
+
+#[test]
+fn removing_two_of_three_names_in_one_cleanup_leaves_the_bytes_at_the_third() {
+    let env = Env::with_links();
+    let before = env.scan();
+    let blob = size(&before.tree, env.root(), "links/a/blob");
+    let deep = size(&before.tree, env.root(), "deep");
+
+    let after = assert_matches_a_walk(&env, &before, &["links", "all", "top.txt"]);
+
+    assert_eq!(size(&after.tree, env.root(), "deep/a/b/c/blob-link"), blob);
+    for ancestor in ["deep/a/b/c", "deep/a/b", "deep/a", "deep"] {
+        let was = size(&before.tree, env.root(), ancestor);
+        assert_eq!(
+            size(&after.tree, env.root(), ancestor),
+            (was.0 + blob.0, was.1 + blob.1),
+            "{ancestor}"
+        );
+    }
+    assert_eq!(size(&after.tree, env.root(), "deep").0, deep.0 + 40_000);
+    // One link is left, so the file is not in the table; `duo` is untouched.
+    assert_eq!(
+        links(&after.tree),
+        [(2, names(&["duo/first", "leaf/second"]))]
+    );
+}
+
+#[test]
+fn a_name_moved_to_the_trash_is_still_a_link_of_the_file() {
+    let env = Env::with_links();
+    let before = env.scan();
+    let first = size(&before.tree, env.root(), "duo/first");
+    let blob = size(&before.tree, env.root(), "links/a/blob");
+
+    // `duo` is moved out of the root, `links/a` is deleted. The file of `duo` keeps both
+    // links, one of them where the scan does not look.
+    let results = [
+        ("duo", ItemOutcome::Trashed),
+        ("links/a", ItemOutcome::Deleted),
+    ];
+    let after = assert_outcomes_match_a_walk(&env, &before, &results);
+
+    assert_eq!(size(&after.tree, env.root(), "leaf/second"), first);
+    assert_eq!(size(&after.tree, env.root(), "links/b/blob"), blob);
+    assert_eq!(
+        links(&after.tree),
+        [
+            (2, names(&["all/one", "all/two"])),
+            (2, names(&["leaf/second"])),
+            (2, names(&["links/b/blob", "deep/a/b/c/blob-link"])),
+            (2, names(&["links/b/out"])),
+        ]
     );
 }

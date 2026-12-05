@@ -419,6 +419,7 @@ mod tests {
             root_id: 0,
             root_path: PathBuf::from(root),
             children_index: Vec::new(),
+            hard_links: Default::default(),
         };
         let root_id = push(&mut tree, None, "", FileKind::Directory);
         add(&mut tree, root_id, DIR_BLOCK);
@@ -1051,6 +1052,7 @@ mod tests {
             root_id: 0,
             root_path: PathBuf::from("/"),
             children_index: Vec::with_capacity(NODES),
+            hard_links: Default::default(),
         };
         let mut push = |parent: Option<NodeId>, name: String, kind: FileKind| -> NodeId {
             let id = tree.nodes.len() as NodeId;

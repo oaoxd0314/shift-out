@@ -240,6 +240,7 @@ fn tree_with_cache_dir(root: &Path) -> (FileTree, PathBuf, PathBuf) {
         root_id: 0,
         root_path: root.to_path_buf(),
         children_index: vec![vec![1], vec![2], vec![]],
+        hard_links: Default::default(),
     };
     (tree, dir, file)
 }

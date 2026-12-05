@@ -7,11 +7,13 @@
 //! ```text
 //! magic[8] version:u32le complete:u8 scanned_at root_path node_count
 //! node*   = parent+1 (0 = none) name flags logical allocated [mtime] [device inode]
+//! linked_file_count linked_file* = link_count name_count first_name (name - previous name)*
 //! error_count error* = path kind:u8 message
 //! end[4] checksum:u64le
 //! ```
 //!
 //! Node ids are not stored: a node's id is its position. `children_index` is rebuilt on load.
+//! A linked file is one entry of `FileTree::hard_links`; its names are node ids.
 //! The checksum is FNV-1a 64 over every byte before it. It catches accidental corruption (any
 //! change confined to one byte always changes it); it is not a defence against tampering.
 //! Any change to this layout must bump `VERSION`; a file with another version is ignored.
@@ -25,13 +27,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::StorageError;
-use crate::model::{FileIdentity, FileKind, FileNode, FileTree, NodeId, ScanError, ScanStatus};
+use crate::model::{
+    FileIdentity, FileKind, FileNode, FileTree, HardLinks, NodeId, ScanError, ScanStatus,
+};
 
 #[cfg(test)]
 mod tests;
 
 const MAGIC: [u8; 8] = *b"SHOUTSCN";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const END: [u8; 4] = *b"END\n";
 const CHECKSUM_BYTES: u64 = 8;
 /// Longest name, path or message accepted in either direction.
@@ -40,6 +44,7 @@ const IO_BUFFER: usize = 256 * 1024;
 /// Smallest encodings, used to reject counts the file cannot possibly hold.
 const MIN_NODE_BYTES: u64 = 5;
 const MIN_ERROR_BYTES: u64 = 3;
+const MIN_LINKED_FILE_BYTES: u64 = 3;
 
 const HAS_MTIME: u8 = 1 << 4;
 const MTIME_BEFORE_EPOCH: u8 = 1 << 5;
@@ -204,7 +209,8 @@ fn is_stale(path: &Path, is_tmp: bool) -> io::Result<bool> {
 
 /// The shape the scanner produces and `decode` rebuilds: ids are positions, node 0 is the
 /// root and the only node without a parent, parents come before their children, and
-/// `children_index` lists each node's children in id order.
+/// `children_index` lists each node's children in id order, and `hard_links` describes the
+/// nodes (`FileTree::check_hard_links`).
 fn check_tree(tree: &FileTree) -> Result<(), &'static str> {
     let count = tree.nodes.len();
     if count == 0 || count > u32::MAX as usize || tree.root_id != 0 {
@@ -239,7 +245,7 @@ fn check_tree(tree: &FileTree) -> Result<(), &'static str> {
     if listed != count - 1 {
         return Err("children_index does not match parent_id");
     }
-    Ok(())
+    tree.check_hard_links()
 }
 
 fn write_file(path: &Path, scan: &CachedScan) -> io::Result<()> {
@@ -351,6 +357,18 @@ fn encode(w: &mut impl Write, scan: &CachedScan) -> io::Result<()> {
         if let Some(identity) = node.identity {
             put_uint(w, identity.device_id)?;
             put_uint(w, identity.inode)?;
+        }
+    }
+
+    put_uint(w, scan.tree.hard_links.len() as u64)?;
+    for file in scan.tree.hard_links.iter() {
+        put_uint(w, file.link_count)?;
+        put_uint(w, file.names.len() as u64)?;
+        let mut previous = 0;
+        for &name in file.names {
+            // Names ascend (`check_tree`), so the differences are small and never negative.
+            put_uint(w, u64::from(name.wrapping_sub(previous)))?;
+            previous = name;
         }
     }
 
@@ -518,6 +536,26 @@ fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<(CachedSc
         });
     }
 
+    let mut hard_links = HardLinks::default();
+    let mut names = Vec::new();
+    for _ in 0..get_count(r, file_len, MIN_LINKED_FILE_BYTES)? {
+        let link_count = get_uint(r)?;
+        let name_count = get_count(r, file_len, 1)?;
+        names.clear();
+        let mut previous = 0u64;
+        for _ in 0..name_count {
+            previous = previous
+                .checked_add(get_uint(r)?)
+                .filter(|&name| name < count as u64)
+                .ok_or_else(|| invalid("hard link name out of range"))?;
+            names.push(previous as NodeId);
+        }
+        if link_count > u64::from(u32::MAX) {
+            return Err(invalid("link count out of range"));
+        }
+        hard_links.push(link_count, &names);
+    }
+
     let error_count = get_count(r, file_len, MIN_ERROR_BYTES)?;
     let mut errors = Vec::with_capacity(error_count);
     for _ in 0..error_count {
@@ -539,13 +577,16 @@ fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<(CachedSc
     if end != END || r.read(&mut [0u8; 1])? != 0 {
         return Err(invalid("missing end marker or trailing bytes"));
     }
+    let tree = FileTree {
+        nodes,
+        root_id: 0,
+        root_path,
+        children_index,
+        hard_links,
+    };
+    tree.check_hard_links().map_err(invalid)?;
     let scan = CachedScan {
-        tree: FileTree {
-            nodes,
-            root_id: 0,
-            root_path,
-            children_index,
-        },
+        tree,
         errors,
         complete,
         scanned_at,

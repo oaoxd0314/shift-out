@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use super::paths::DataPaths;
 use crate::model::{
-    CleanupReport, FileNode, FileTree, ItemOutcome, NodeId, ScanError, ScanProgress,
+    CleanupReport, FileNode, FileTree, HardLinks, ItemOutcome, NodeId, ScanError, ScanProgress,
 };
 use crate::scanner::{self, ScanOptions};
 use crate::storage::scan_cache::{self, CachedScan};
@@ -120,10 +120,14 @@ fn save(paths: &DataPaths, scan: Scan) -> Scan {
 /// removed item is not a node of this tree below its root with the identity the report
 /// names. Nothing is guessed in those cases, and `scan` is never changed.
 ///
+/// Files with several hard links follow the scanner's rule, so the result is what a walk of
+/// the disk reports: a name inside a removed subtree leaves the file's entry in
+/// `FileTree::hard_links`, and when it was the name that carried the file's bytes, the
+/// remaining name with the smallest id takes them over, in its own node and in every
+/// ancestor. The file's link count goes down by its deleted names; a name moved to the Trash
+/// is still a link, so it does not. A file left with a single link leaves the table.
+///
 /// Known inaccuracies, until the next scan that walks the disk:
-/// - The scanner counts a file with several hard links once, at the first name it saw.
-///   Removing the subtree that held that name removes those bytes from the totals even when
-///   another name of the file is still in the tree, where it shows as 0 bytes.
 /// - Items moved to the Trash leave the tree. When the Trash folder itself is inside the
 ///   scanned root, a walk of the disk would find them there; the updated scan does not.
 /// - A directory that lost a child keeps the modification time and the own block count the
@@ -137,7 +141,12 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
     }
     let tree = &scan.tree;
     let count = tree.nodes.len();
-    let mut flagged = vec![false; count];
+    // How each node leaves the tree; `STAYS` for the others. Filled for the reported items
+    // here and for everything below them in the pass that follows.
+    const STAYS: u8 = 0;
+    const DELETED: u8 = 1;
+    const TRASHED: u8 = 2;
+    let mut leaves = vec![STAYS; count];
     let mut removed_paths = Vec::new();
     for (item, outcome) in &report.results {
         match outcome {
@@ -149,7 +158,8 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
                 if id == tree.root_id || !same {
                     return None;
                 }
-                flagged[id as usize] = true;
+                let deleted = matches!(outcome, ItemOutcome::Deleted);
+                leaves[id as usize] = if deleted { DELETED } else { TRASHED };
                 removed_paths.push(item.path.as_path());
             }
             ItemOutcome::Skipped(_)
@@ -166,16 +176,20 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
     let mut tops = Vec::new();
     let mut kept: usize = 0;
     for (index, node) in tree.nodes.iter().enumerate() {
-        let parent_gone = match node.parent_id {
+        let inherited = match node.parent_id {
             // A parent that does not come first is not the scanner's shape.
             Some(parent) if parent as usize >= index => return None,
-            Some(parent) => new_id[parent as usize] == GONE,
-            None => false,
+            Some(parent) => leaves[parent as usize],
+            None => STAYS,
         };
-        if parent_gone {
+        if inherited != STAYS {
+            // Inside a removed item. An item of its own keeps its own outcome.
+            if leaves[index] == STAYS {
+                leaves[index] = inherited;
+            }
             continue;
         }
-        if flagged[index] {
+        if leaves[index] != STAYS {
             tops.push(index);
             continue;
         }
@@ -214,6 +228,52 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
         }
     }
 
+    // Hard links: the names that stay, and for a file that lost its carrying name the bytes
+    // move to the first name that stays.
+    let mut files: Vec<(u64, usize, usize)> = Vec::new();
+    let mut names: Vec<NodeId> = Vec::new();
+    for file in tree.hard_links.iter() {
+        let start = names.len();
+        let mut deleted = 0;
+        for &name in file.names {
+            match new_id.get(name as usize).copied()? {
+                GONE if leaves[name as usize] == DELETED => deleted += 1,
+                GONE => {}
+                kept => names.push(kept),
+            }
+        }
+        let staying = names.len() - start;
+        if staying == 0 {
+            continue;
+        }
+        let carrier = file.names[0] as usize;
+        if new_id[carrier] == GONE {
+            let (logical, allocated) = {
+                let was = &tree.nodes[carrier];
+                (was.logical_size, was.allocated_size)
+            };
+            let mut heir = Some(names[start]);
+            while let Some(id) = heir {
+                let node = &mut nodes[id as usize];
+                node.logical_size = node.logical_size.checked_add(logical)?;
+                node.allocated_size = node.allocated_size.checked_add(allocated)?;
+                heir = node.parent_id;
+            }
+        }
+        let link_count = file.link_count.saturating_sub(deleted).max(staying as u64);
+        if link_count < 2 {
+            names.truncate(start);
+        } else {
+            files.push((link_count, start, staying));
+        }
+    }
+    // A file whose bytes moved may have a first name that is out of order now.
+    files.sort_by_key(|&(_, start, _)| names[start]);
+    let mut hard_links = HardLinks::default();
+    for (link_count, start, staying) in files {
+        hard_links.push(link_count, &names[start..start + staying]);
+    }
+
     let errors = scan.errors.iter().filter(|error| {
         let inside = |removed: &&Path| error.path.starts_with(removed);
         !removed_paths.iter().any(inside)
@@ -224,6 +284,7 @@ pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
             root_id: new_id[tree.root_id as usize],
             root_path: tree.root_path.clone(),
             children_index,
+            hard_links,
         },
         errors: errors.cloned().collect(),
         complete: scan.complete,

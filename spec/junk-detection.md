@@ -142,7 +142,17 @@ pub enum CleanupStrategy {
 }
 ```
 
-`reasons` 保留所有命中規則的理由；其餘欄位來自勝出的那條規則。`estimated_reclaimable_bytes` 填該節點的 allocated size。`detect` 回傳的清單依預估容量由大到小排序。
+`reasons` 保留所有命中規則的理由；其餘欄位來自勝出的那條規則。`detect` 回傳的清單依預估容量由大到小排序。
+
+`estimated_reclaimable_bytes` 是移除這個候選項目預估能釋放的容量，由 `detector::reclaimable_estimates(tree, nodes)` 算出（`detect` 在決定留下哪些候選項目之後呼叫它）：
+
+- 該節點的 allocated size，扣掉「在候選項目之外還有 hard link」的檔案。
+- 有多個 hard link 的檔案只有在所有 link 都在這個候選項目裡面時才計入。有一個 link 在別處（樹裡的其他位置，或掃描範圍之外）就算 0：移除候選項目之後檔案還在，空間不會釋放。判斷依據是 `FileTree::hard_links` 裡的 link 數與名稱，不論樹把這個檔案的容量算在哪個名稱。
+- 例：package manager 的 content store 把檔案 hard link 到各個專案的資料夾。Store 這個候選項目的預估容量只含沒有被任何專案連結的檔案，可能遠小於它在檔案樹上顯示的大小。
+- 每個候選項目各自判斷，不考慮一起被選取的其他候選項目，所以多個項目的預估加總只會偏低。
+- 不偵測 APFS clone 與 snapshot，見 [architecture.md](architecture.md) 的「容量的三種定義」。
+
+預估容量可能小於該節點的 allocated size（`scan` 與 Analyzer 顯示的是後者）。篩選（`--min-size`）、排序、清除計畫的 `CleanupItem.bytes` 與清除結果的統計都用預估容量。
 
 ## 風險分級
 

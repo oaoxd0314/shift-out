@@ -43,7 +43,7 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 |---|---|---|
 | `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、手動挑選的項目怎麼選、不能選的原因文字、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`is_not_regenerable`、`exclusion_reason`、`managed_command`、`matches`、`select`、`select_among`、`Selection`、`validate_rule_ids`、`parse_size`、`parse_risks`、`parse_risk_level` |
 | `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`user_is_empty`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
-| `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、清除後的掃描結果與它的存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`scan_after_cleanup`、`save_scan_after_cleanup`、`prune_saved_scans` |
+| `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、清除後的掃描結果（含 hard link 的容量歸屬）與它的存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`scan_after_cleanup`、`save_scan_after_cleanup`、`prune_saved_scans` |
 | `app::cleanup` | 一次清除從頭到尾：刪除存檔、執行、寫入清除紀錄、統計各種結果與釋放的容量 | `run_cleanup`、`CleanupRun`（`freed_bytes`）、`summarize`、`Summary`、`Tally` |
 | `app::categories` | 類別容量的分類與統計、只算一部分類別時的檔案樹、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`Usage`、`FilteredView`、`CategorySet`、`Category::parse`、`MAX_FOLDERS` |
 | `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
@@ -86,13 +86,15 @@ pub struct FileTree {
     pub root_id: NodeId,
     pub root_path: PathBuf,                   // root 的絕對路徑
     pub children_index: Vec<Vec<NodeId>>,     // children_index[id] = id 的子節點
+    pub hard_links: HardLinks,                // link 數大於 1 的檔案與它們在樹裡的名稱
 }
 ```
 
 - 目錄節點的 `logical_size` 與 `allocated_size` 是整棵子樹的加總。
 - 檔名用 `OsString`，不強制 UTF-8。
 - 節點不存完整路徑，需要時沿 `parent_id` 重建（`path_of`）；反向用 `find(path)` 逐層比對名稱。
-- Scanner 產生的樹，root 是 node 0，parent 的 id 一定比 child 小。
+- Scanner 產生的樹，root 是 node 0，parent 的 id 一定比 child 小；同一個目錄的子節點依名稱排序、id 連續；id 的順序只由檔案樹的內容決定（見「Scanner」）。
+- `HardLinks` 是一張另外存放的表，不在 `FileNode` 上加欄位：每個 link 數大於 1 的檔案一筆，內容是檔案系統回報的 link 數，以及這個檔案在樹裡的所有名稱（node id，由小到大）。第一個名稱承載這個檔案的容量，其餘名稱的節點是 0 bytes；檔案的 identity 與大小就是第一個名稱那個節點的值，表裡不重複存。記憶體是每個檔案 12 bytes 加上每個名稱 4 bytes（兩個名稱都在樹裡的檔案是 20 bytes）。存取只透過 `HardLinks::iter`、`len`、`is_empty`、`push`；`FileTree::check_hard_links` 檢查表與節點一致。
 
 `JunkCandidate` 與 `CleanupPlan` 分別定義在 [junk-detection.md](junk-detection.md) 與 [cleanup.md](cleanup.md)。
 
@@ -112,7 +114,8 @@ pub fn scan(
 - 不跟隨 symlink。掃描根目錄本身如果是 symlink 會被解析（它是呼叫端明確指定的路徑）；底下遇到的 symlink 只記錄成一個節點。
 - 預設不跨越 volume：device ID 與根目錄不同的目錄只記錄成一個節點，不往下走。`ScanOptions.cross_volumes` 設為 true 才會進去；兩個 client 都用預設值。
 - 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size（`st_blocks × 512`）包含目錄自己的 block，所以總和與 `du` 一致。
-- Hard link：link 數大於 1 的檔案以 device ID + inode 去重，只有第一次遇到的路徑計入容量，其餘路徑的容量是 0。
+- 走訪順序固定，與檔案系統列出目錄內容的順序無關：每個目錄的項目先依名稱排序（逐 byte 比較）才成為節點；目錄一層一層讀，同一層的目錄依 id 順序，全部讀完才讀下一層。所以 id 先依深度、再依路徑（逐個 component 比較）遞增，同一棵檔案樹每次掃描得到的節點 id、子節點順序與容量都相同。
+- Hard link：link 數大於 1 的檔案（目錄除外）以 device ID + inode 辨認，整棵樹只算一次，算在 id 最小的那個名稱：最淺的名稱；深度相同時取路徑排序在前的。其餘名稱的容量是 0。這條規則只看檔案樹的內容，所以容量算在哪個名稱不會因為掃描而改變，總和仍與 `du` 一致。每個這樣的檔案記在 `FileTree::hard_links`：檔案系統回報的 link 數，以及掃描看到的名稱。link 數比看到的名稱多，表示還有名稱在掃描範圍之外。
 - 單一項目或目錄讀取失敗不中止掃描：錯誤記在 `errors`（路徑、是權限不足還是其他錯誤、訊息），讀不到的目錄的 `scan_status` 標成 `PermissionDenied` 或 `Error`，`complete` 變成 false。掃描途中消失的項目直接略過。
 - 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。
 - Cooperative cancellation：每開始處理一個目錄前檢查一次 `cancel`，在同一個目錄內每讀 256 個項目再檢查一次，所以項目很多的目錄也會很快停下。被取消的掃描回傳到目前為止的樹（已讀到的節點都掛在樹上，容量照常往上加總），`complete` 是 false。
@@ -160,7 +163,14 @@ Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器�
 - **APFS clone**：不同 inode 仍可能共享區塊，程式不偵測。
 - **Snapshot**：刪除的檔案可能仍被 snapshot 保留，刪除成功不等於空間增加。
 
-因此候選項目的 `estimated_reclaimable_bytes` 型別是 `Option<u64>`，目前一律填該節點的 allocated size，當作估計值。清除後另外回報觀測到的可用空間變化（見 [cleanup.md](cleanup.md)）。磁碟已用量與掃描總和的差額顯示為「not covered by this scan」，不歸類為垃圾。
+候選項目的 `estimated_reclaimable_bytes` 型別是 `Option<u64>`，由 `detector::reclaimable_estimates` 算出，是估計值：
+
+- 起點是該節點的 allocated size（整個子樹的加總）。
+- Hard link 計入：有多個 link 的檔案只有在它**所有的 link 都在這個候選項目裡面**時才算進去，因為移除候選項目才真的釋放它。只要有一個 link 在候選項目之外（樹裡的別處，或掃描範圍之外，後者由 link 數大於看到的名稱數得知），這個檔案算 0，不論樹把它的容量顯示在哪個名稱。
+- 每個候選項目各自判斷：兩個候選項目合起來才包含某個檔案的所有 link 時，兩邊都算 0，所以加總偏低而不會偏高。
+- APFS clone 與 snapshot 不計入。
+
+所以同一個資料夾有兩個可能不同的數字：檔案樹上的 allocated size（`scan`、Analyzer 顯示的大小），與候選項目的預估可釋放容量（`junk`、`clean`、Junk 頁面顯示的大小，也是 `--min-size`、排序、清除計畫與清除結果統計所用的數字）。後者不會比前者大。兩個 client 都只讀 core 給的值（`app::reclaimable_bytes(candidate)` 與節點的 `allocated_size`），不自己重算。清除後另外回報觀測到的可用空間變化（見 [cleanup.md](cleanup.md)）。磁碟已用量與掃描總和的差額顯示為「not covered by this scan」，不歸類為垃圾。
 
 ## Platform
 
@@ -195,12 +205,12 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 掃描結果存檔，讓 client 不必每次都重掃。檔案格式在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`、`prune`）；什麼時候存、什麼時候用、什麼時候刪由 `app::scan` 決定，兩個 client 都透過它，共用同一批存檔。
 
 - **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
-- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
+- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status；hard link 表的每個檔案存 link 數與名稱的 node id，id 以與前一個的差值存）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
 - **隱私**：檔案包含掃描範圍內的所有檔名，所以只留在本機、權限 0600。寫入是先寫同目錄的暫存檔、`fsync`、再 rename，不會留下寫到一半的檔。
-- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 2），整數用 LEB128，結尾是 end marker 與 checksum。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
-- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
+- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 3；版本 3 加入 hard link 表），整數用 LEB128，結尾是 end marker 與 checksum。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
+- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納、hard link 表與節點不一致（名稱不是存在的節點、是目錄、identity 不同、順序不對、同一個節點出現兩次、link 數小於 2、第一個以外的名稱有容量），一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
 - **Checksum**：檔案最後 8 bytes 是前面所有 bytes 的 FNV-1a 64-bit hash，存檔時邊寫邊算，載入時邊讀邊算，不符就當作沒有存檔。數值被改掉但結構仍一致的損毀（例如某個 size 變了）靠它擋下；只改到單一 byte 的損毀一定會被發現。它防的是意外損毀，不是防竄改。
-- **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
+- **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增、hard link 表通過 `check_hard_links`）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
 - **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）開始時刪除該根目錄的存檔，結束後存回清除後的掃描結果（需要重新掃描時不存）；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
 - **清理（`prune`）**：`prune(dir)` 刪除存檔目錄裡用不到的檔案並回傳刪掉的數量：記錄的根目錄已經不存在的存檔、格式版本不同的存檔、存檔中斷留下的暫存檔（`*.tmp`）。只處理檔名是 `*.scan` 或 `*.tmp`、開頭是 magic 的一般檔案；其他檔案、symlink、子目錄、header 讀不出來的檔、無法確認根目錄是否存在的存檔都不動。根目錄在沒掛上的外接磁碟時也算不存在。不能與同一個目錄的 `save` 同時執行。
 - **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`run_cleanup`、`forget_saved_scan` 或 `forget_saved_scan_after` 在真正清除時刪除；`save_scan_after_cleanup` 在清除結束後存回清除後的掃描結果，它的 `scanned_at` 是原本那次掃描的時間。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由這些函式回傳訊息（`run_cleanup` 放在 `CleanupRun.saved_scan_error`）；兩者都只顯示訊息，不影響這次的掃描結果。

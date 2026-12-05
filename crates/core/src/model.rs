@@ -53,6 +53,74 @@ pub struct FileTree {
     pub root_path: PathBuf,
     /// `children_index[id as usize]` = child ids of node `id`. Same length as `nodes`.
     pub children_index: Vec<Vec<NodeId>>,
+    /// Every file of this tree that has more than one hard link.
+    pub hard_links: HardLinks,
+}
+
+/// The files with more than one hard link, and the names each has in the tree.
+///
+/// A file with several names is one set of bytes. The tree counts it once: the name with the
+/// smallest node id (the first one in `names`) carries the file's sizes, every other name is
+/// a node of 0 bytes. The scanner gives ids in an order that depends only on the directory
+/// tree's content (see `scanner`), so which name carries is the same on every scan.
+///
+/// Stored flat, because a package manager's content store can hold millions of such files:
+/// 12 bytes per file plus 4 bytes per name seen. The file's identity and sizes are not
+/// repeated here; they are those of the carrying node.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HardLinks {
+    /// Ascending by carrying node id.
+    files: Vec<LinkedFile>,
+    /// The names of all files, one file after the other; ascending within a file.
+    names: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinkedFile {
+    link_count: u32,
+    first_name: u32,
+    name_count: u32,
+}
+
+/// One file with more than one hard link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedNames<'a> {
+    /// How many names the file system says the file has, including names outside the scanned
+    /// root. Always more than 1.
+    pub link_count: u64,
+    /// The nodes that are names of this file, ascending; never empty. The first one carries
+    /// the file's sizes.
+    pub names: &'a [NodeId],
+}
+
+impl HardLinks {
+    /// Number of files with more than one hard link.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = LinkedNames<'_>> {
+        self.files.iter().map(|file| LinkedNames {
+            link_count: u64::from(file.link_count),
+            names: &self.names
+                [file.first_name as usize..(file.first_name + file.name_count) as usize],
+        })
+    }
+
+    /// Appends one file. `names` must be ascending and not empty, and files must be added in
+    /// ascending order of their first name; [`FileTree::check_hard_links`] verifies both.
+    pub fn push(&mut self, link_count: u64, names: &[NodeId]) {
+        self.files.push(LinkedFile {
+            link_count: u32::try_from(link_count).unwrap_or(u32::MAX),
+            first_name: self.names.len() as u32,
+            name_count: names.len() as u32,
+        });
+        self.names.extend_from_slice(names);
+    }
 }
 
 impl FileTree {
@@ -91,6 +159,52 @@ impl FileTree {
                 .find(|&&child| self.node(child).name == name)?;
         }
         Some(cur)
+    }
+
+    /// Whether `hard_links` describes this tree: files ordered by their first name, names
+    /// ascending, every name a node that is not a directory and is a name of one file only,
+    /// all names of a file with the same identity, link counts above 1, and every name but
+    /// the first of 0 bytes.
+    pub fn check_hard_links(&self) -> Result<(), &'static str> {
+        let mut last_first = None;
+        // One bit per node: already a name of some file.
+        let mut named = vec![0u64; self.nodes.len().div_ceil(64)];
+        for file in self.hard_links.iter() {
+            let Some(&first) = file.names.first() else {
+                return Err("a hard-linked file without a name");
+            };
+            if file.link_count < 2 || last_first.is_some_and(|last| last >= first) {
+                return Err("hard-linked files are not in order");
+            }
+            last_first = Some(first);
+            if !file.names.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err("names of a hard-linked file are not in order");
+            }
+            let identity = self
+                .nodes
+                .get(first as usize)
+                .and_then(|node| node.identity);
+            if identity.is_none() {
+                return Err("a hard-linked file without an identity");
+            }
+            for (position, &name) in file.names.iter().enumerate() {
+                let Some(node) = self.nodes.get(name as usize) else {
+                    return Err("a hard link names a node that does not exist");
+                };
+                let (word, bit) = (name as usize / 64, 1u64 << (name % 64));
+                let repeated = named[word] & bit != 0;
+                named[word] |= bit;
+                let empty = node.logical_size == 0 && node.allocated_size == 0;
+                if repeated
+                    || node.kind == FileKind::Directory
+                    || node.identity != identity
+                    || (position > 0 && !empty)
+                {
+                    return Err("a hard link names a node that is not a name of the file");
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -272,6 +386,7 @@ mod tests {
             root_id: 0,
             root_path: PathBuf::from("/scan/root"),
             children_index: vec![vec![1], vec![2], vec![]],
+            hard_links: HardLinks::default(),
         };
 
         assert_eq!(tree.children(0), &[1]);

@@ -231,6 +231,7 @@ pub fn save_scan_after_cleanup(
 `scan` 是這次清除所依據的掃描結果，`report` 是 `CleanupRun.report`。`scan_after_cleanup` 只做計算；`save_scan_after_cleanup` 是 client 呼叫的那一個：算出結果後存成該根目錄的存檔（`run_cleanup` 在開始時刪掉的那一份），存檔失敗寫在回傳的 `Scan.cache_error`，與掃描的存檔失敗相同，結果照樣回傳。
 
 - 結果是 `Deleted` 或 `Trashed` 的項目連同整個子樹離開檔案樹，它的 `logical_size` 與 `allocated_size` 從每一層祖先扣掉，一路到 root。
+- Hard link 照 scanner 的規則更新，結果與重新走訪磁碟相同：被移除子樹裡的名稱從 `FileTree::hard_links` 拿掉；承載容量的那個名稱被移除而檔案還有其他名稱留在樹裡時，留下來的名稱中 id 最小的那個接手容量，它的節點與每一層祖先都加回這些 bytes。Link 數扣掉被永久刪除的名稱數；被移到垃圾桶的名稱仍然是一個 link，不扣。只剩一個 link 的檔案離開這張表，成為一般檔案。
 - `Skipped`、`NotExecuted`、`WouldDelete`、`WouldTrash` 的項目不動。
 - 回傳的樹與 scanner 產生的形狀相同：id 就是位置（沒有空號）、parent 排在 child 前面、同一層的順序不變、`children_index` 與 `parent_id` 一致，所以 `storage::scan_cache::save` 接受它，其他程式也把它當成一般的掃描結果。被移除的節點不留在 arena 裡。
 - `scanned_at`、`complete`、`from_saved` 照原本的值：沒被移除的部分仍然是那次掃描看到的樣子，資料不會顯得比實際新。`errors` 裡路徑在被移除子樹內的項目拿掉，其餘保留。
@@ -239,7 +240,6 @@ pub fn save_scan_after_cleanup(
 
 已知的不準確，下一次走訪磁碟的掃描會修正：
 
-- Scanner 對有多個 hard link 的檔案只算一次，算在它先看到的那個名稱。那個名稱所在的子樹被移除時，這些 bytes 會從總量扣掉，即使同一個檔案的另一個名稱還在樹的別處（那裡顯示 0 bytes）。
 - 移到垃圾桶的項目也離開檔案樹。垃圾桶本身在掃描範圍內時（例如掃描 home），走訪磁碟會在垃圾桶裡看到它們，更新後的掃描結果沒有。
 - 少了子項目的目錄，修改時間與目錄本身佔用的 blocks 維持掃描當時的值。
 
@@ -264,7 +264,7 @@ pub fn save_scan_after_cleanup(
 - 移到垃圾桶時：一句說明清空垃圾桶前空間不會釋放
 - 觀測到的可用空間變化（清除前後各取一次磁碟的 available bytes）
 
-容量數字來自掃描時的 allocated size，是估計值（hard link、APFS clone、snapshot 的影響見 [architecture.md](architecture.md)）。可用空間的變化會受其他程式與 snapshot 影響，輸出裡明講它只是觀測值，不是保證。
+容量數字是掃描時算出的預估可釋放容量（allocated size 扣掉在項目之外還有 hard link 的檔案），是估計值（hard link 的算法、APFS clone 與 snapshot 的影響見 [architecture.md](architecture.md)）。可用空間的變化會受其他程式與 snapshot 影響，輸出裡明講它只是觀測值，不是保證。
 
 ## 清除紀錄
 

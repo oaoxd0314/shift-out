@@ -465,9 +465,69 @@ fn is_forbidden_target(target: &Path, children_of: bool, home: &Path) -> bool {
     })
 }
 
+/// For each of `nodes`, the bytes that removing it with everything below it frees, as far as
+/// the scan can tell: its allocated size without the files that keep a hard link elsewhere.
+///
+/// A file with several hard links is freed only when its last name goes. It counts for a
+/// node when every one of its links is a name inside that node; when one of them is
+/// somewhere else in the tree, or outside the scanned root (the file system's link count is
+/// higher than the names the scan saw), it counts 0, wherever the tree shows its bytes. Each
+/// node is judged on its own: two nodes that hold all links of a file between them both
+/// count 0 for it. No node of `nodes` may be inside another one.
+pub fn reclaimable_estimates(tree: &FileTree, nodes: &[NodeId]) -> Vec<u64> {
+    let mut bytes: Vec<u64> = nodes
+        .iter()
+        .map(|&id| tree.node(id).allocated_size)
+        .collect();
+    if tree.hard_links.is_empty() || nodes.is_empty() {
+        return bytes;
+    }
+    // For every node looked at so far: the position in `nodes` of the one it is inside.
+    const UNKNOWN: u32 = u32::MAX;
+    const OUTSIDE: u32 = u32::MAX - 1;
+    let mut within = vec![UNKNOWN; tree.nodes.len()];
+    for (position, &id) in nodes.iter().enumerate() {
+        within[id as usize] = position as u32;
+    }
+    let mut trail = Vec::new();
+    let mut holder_of = |id: NodeId| {
+        trail.clear();
+        let mut current = id;
+        let holder = loop {
+            if within[current as usize] != UNKNOWN {
+                break within[current as usize];
+            }
+            trail.push(current);
+            match tree.node(current).parent_id {
+                Some(parent) => current = parent,
+                None => break OUTSIDE,
+            }
+        };
+        for &passed in &trail {
+            within[passed as usize] = holder;
+        }
+        holder
+    };
+    for file in tree.hard_links.iter() {
+        // The first name carries the file's bytes; they are in that node's total only.
+        let carrier = file.names[0];
+        let holder = holder_of(carrier);
+        if holder == OUTSIDE {
+            continue;
+        }
+        let inside = file.names.iter().filter(|&&name| holder_of(name) == holder);
+        if (inside.count() as u64) < file.link_count {
+            let shared = tree.node(carrier).allocated_size;
+            bytes[holder as usize] = bytes[holder as usize].saturating_sub(shared);
+        }
+    }
+    bytes
+}
+
 /// Apply `rules` to `tree`. `~` in rule paths expands to `home`.
 /// Returns at most one candidate per node, never a candidate nested in another,
 /// sorted by estimated bytes descending. Candidates touching a user-ignored path are dropped.
+/// A candidate's `estimated_reclaimable_bytes` comes from [`reclaimable_estimates`].
 /// A rule whose target is a forbidden location (`is_forbidden_target`) yields nothing, and no
 /// rule yields a candidate at such a location.
 pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidate> {
@@ -544,7 +604,8 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 reasons,
                 side_effect: winner.side_effect.clone(),
                 regenerability: winner.regenerability,
-                estimated_reclaimable_bytes: Some(tree.node(id).allocated_size),
+                // Filled in below, once it is known which candidates stay.
+                estimated_reclaimable_bytes: None,
                 cleanup_strategy: winner.strategy,
             },
         );
@@ -598,6 +659,13 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 .iter()
                 .any(|ignored| overlaps(&written, ignored) || overlaps(&resolved, ignored))
         });
+    }
+    let kept: Vec<NodeId> = candidates.iter().map(|c| c.node_id).collect();
+    for (candidate, bytes) in candidates
+        .iter_mut()
+        .zip(reclaimable_estimates(tree, &kept))
+    {
+        candidate.estimated_reclaimable_bytes = Some(bytes);
     }
     candidates.sort_by(|a, b| {
         b.estimated_reclaimable_bytes

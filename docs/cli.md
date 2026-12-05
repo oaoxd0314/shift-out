@@ -111,6 +111,8 @@ shift-out junk [OPTIONS] [PATH]
 | `--include-not-regenerable` | none | Not counted | Count items that cannot be recreated (for example logs) in the closing line about what `shift-out clean` would delete. The list itself always shows them. |
 | `--saved-scan` | none | Always scan | Use the scan saved for this directory instead of scanning again, when there is one. See [Saved scans](#saved-scans). |
 
+The estimated reclaimable size of a candidate is the allocated size of everything in it, without the files that have a hard link outside it: removing the candidate does not free those. It can be smaller than the size `scan` shows for the same folder.
+
 Each candidate is shown with its estimated reclaimable size, risk, rule name and path, followed by:
 
 - `why`: the reason it is listed.
