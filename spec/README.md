@@ -18,7 +18,7 @@
 
 ## 現在有什麼
 
-- **Core**（`shift-out-core`）：只讀 metadata 的 scanner、宣告式規則的 junk detector（43 條內建規則，加上使用者規則檔）、逐項重新驗證後才移到垃圾桶的 cleaner、SQLite 清除紀錄、掃描結果存檔（scan cache）。
+- **Core**（`shift-out-core`）：只讀 metadata 的 scanner、宣告式規則的 junk detector（48 條內建規則，加上使用者規則檔）、逐項重新驗證後才移到垃圾桶的 cleaner、SQLite 清除紀錄、掃描結果存檔（scan cache）。
 - **CLI**（`shift-out`）：`scan`、`junk`、`clean`（預設 dry run）、`rules`、`history`。
 - **Desktop**（GPUI，`Shift Out.app`）：Disk Analyzer、Junk Inspector（含 Review 與結果畫面）、History、Settings 四個畫面。
 - **發佈**：推 tag 後由 GitHub Actions 產生 arm64 的 dmg 與 CLI tarball，並更新 Homebrew tap。
