@@ -107,7 +107,7 @@ impl ShiftOut {
         });
         let stale = session.is_stale().then(|| {
             ui::notice(
-                "Items were moved to the Trash after this scan. Rescan to see the current state.",
+                "Items were removed after this scan. Rescan to see the current state.",
             )
         });
 
