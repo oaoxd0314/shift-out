@@ -7,10 +7,13 @@ use shift_out_core::model::{CleanupReport, ItemOutcome};
 use shift_out_core::platform::Platform;
 use shift_out_core::platform::macos::MacOs;
 
-use crate::format::{human, outcome_parts, regenerability_text, risk_label, strategy_text, tilde};
-use crate::quick_select::{self, ChipState, Item, SIZE_FILTERS};
-use crate::session::{self, Session, Stage};
-use crate::settings_view::rules_error_panel;
+use crate::format::{
+    INCLUDE_NOT_REGENERABLE, exclusion_text, human, outcome_parts, regenerability_text, risk_label,
+    strategy_text, tilde,
+};
+use crate::quick_select::{self, ChipState, SIZE_STEPS};
+use crate::session::{self, Session, Stage, Warnings};
+use crate::settings_view::{edit_error_text, rules_error_panel};
 use crate::ui::{self, Button};
 use crate::{ShiftOut, View};
 
@@ -22,6 +25,17 @@ const CHECK_WIDTH: f32 = 16.0;
 const SIZE_WIDTH: f32 = 80.0;
 const RISK_WIDTH: f32 = 80.0;
 const RULE_WIDTH: f32 = 230.0;
+/// Two rows of rule chips; more scroll.
+const RULE_FILTER_HEIGHT: f32 = 68.0;
+
+/// The mark of a chip that is the option in use, so the state is not shown by colour alone.
+fn active_mark() -> Div {
+    div()
+        .size(px(6.))
+        .flex_none()
+        .rounded_sm()
+        .bg(rgb(ui::TEXT))
+}
 
 fn head(label: &'static str) -> Div {
     div()
@@ -56,15 +70,38 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// Handler of the destructive button on the review screen, and of nothing else.
+    /// Handler of the destructive button on the review screen, and of nothing else. The run
+    /// itself happens on the thread pool; the session stays in its cleaning stage, which
+    /// refuses a second confirm, until the result comes back.
     fn confirm_cleanup(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = &mut self.session {
-            self.message = session
-                .confirm(&MacOs)
-                .err()
-                .or(session.history_error.clone());
-            self.usage = MacOs.disk_usage(&session.root).ok();
-        }
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let job = match session.begin_cleanup() {
+            Ok(job) => job,
+            Err(error) => {
+                self.message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.message = None;
+        let run = cx
+            .background_executor()
+            .spawn(async move { job.run(&MacOs) });
+        cx.spawn(async move |this, cx| {
+            let outcome = run.await;
+            this.update(cx, |this, cx| {
+                if let Some(session) = &mut this.session {
+                    session.finish_cleanup(outcome);
+                    this.message = session.history_error.clone();
+                    this.usage = MacOs.disk_usage(&session.root).ok();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -75,7 +112,7 @@ impl ShiftOut {
             if saved.is_ok() {
                 self.focused = None;
             }
-            self.message = saved.err();
+            self.message = saved.err().map(|error| edit_error_text(&error));
         }
         cx.notify();
     }
@@ -96,7 +133,7 @@ impl ShiftOut {
             .into_any_element();
         };
         // Fail closed: with a broken rules file there are no candidates and nothing to review.
-        if let Some(error) = &session.rules.error {
+        if let Some(error) = session.rules.blocked() {
             return div()
                 .size_full()
                 .px_6()
@@ -118,7 +155,14 @@ impl ShiftOut {
         }
         let body = match &session.stage {
             Stage::List => self.candidate_list(session, cx),
-            Stage::Review { report, .. } => self.review_screen(report, cx),
+            Stage::Review {
+                report, warnings, ..
+            } => self.review_screen(report, *warnings, None, cx),
+            Stage::Cleaning {
+                report,
+                warnings,
+                count,
+            } => self.review_screen(report, *warnings, Some(*count), cx),
             Stage::Done {
                 report,
                 available_delta,
@@ -131,7 +175,7 @@ impl ShiftOut {
             .flex()
             .flex_col()
             .gap_2()
-            .children(session.rules.warnings.iter().cloned().map(ui::notice))
+            .children(session.rules.warnings().iter().cloned().map(ui::notice))
             .child(div().flex_1().min_h(px(0.)).child(body))
             .into_any_element()
     }
@@ -144,9 +188,8 @@ impl ShiftOut {
         }
         let (count, bytes) = session.selection_total();
         let can_review = count > 0 && !session.is_stale();
-        let items = quick_select::items(session);
-        let visible = quick_select::visible(&items, self.junk_filter).len();
-        let hidden = quick_select::hidden_selected(&items, self.junk_filter);
+        let visible = quick_select::visible(session).len();
+        let hidden = quick_select::hidden_selected(session);
         let totals = session.risk_totals().map(|(risk, count, bytes)| {
             div()
                 .flex()
@@ -168,7 +211,7 @@ impl ShiftOut {
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.quick_bar(&items, count > 0, cx))
+            .child(self.quick_bar(session, count > 0, cx))
             .child(
                 div()
                     .h(px(24.))
@@ -197,7 +240,7 @@ impl ShiftOut {
                             div()
                                 .px_2()
                                 .text_color(rgb(ui::TEXT_SECONDARY))
-                                .child("No candidates match this size filter."),
+                                .child("No candidates match the size and rule filters."),
                         )
                     })
                     .child(
@@ -228,7 +271,7 @@ impl ShiftOut {
                             .gap_3()
                             .when(hidden > 0, |d| {
                                 d.child(div().text_color(rgb(ui::WARNING)).child(format!(
-                                    "{hidden} selected {} hidden by filter",
+                                    "{hidden} selected {} hidden by filters",
                                     if hidden == 1 { "item" } else { "items" }
                                 )))
                             })
@@ -245,11 +288,13 @@ impl ShiftOut {
             )
     }
 
-    /// Risk quick-select chips and Clear on the left, the size filter on the right. The risk
-    /// chips cover only the rows the size filter shows.
-    fn quick_bar(&self, items: &[Item], any_selected: bool, cx: &mut Context<Self>) -> Div {
+    /// Three rows: the risk quick-select chips with Clear; the size steps with the "cannot be
+    /// regenerated" switch; the rule chips. Together they are the session's one filter, and a
+    /// risk chip covers only the rows that filter shows.
+    fn quick_bar(&self, session: &Session, any_selected: bool, cx: &mut Context<Self>) -> Div {
         let chip_box = || {
             div()
+                .flex_none()
                 .px_2()
                 .py_1()
                 .flex()
@@ -264,13 +309,20 @@ impl ShiftOut {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
         };
-        let risks = quick_select::chips(items, self.junk_filter)
+        let label = |text: &'static str| {
+            div()
+                .flex_none()
+                .py_1()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(text)
+        };
+        let risks = quick_select::chips(session)
             .into_iter()
             .enumerate()
             .map(|(n, chip_data)| {
                 let risk = chip_data.risk;
                 if chip_data.disabled() {
-                    // Nothing of this risk at the sizes shown: kept in place, not clickable.
+                    // Nothing of this risk in the rows shown: kept in place, not clickable.
                     return chip_box()
                         .id(("risk-chip", n))
                         .text_color(rgb(ui::TEXT_DISABLED))
@@ -328,34 +380,99 @@ impl ShiftOut {
                     )))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(session) = &mut this.session {
-                            let items = quick_select::items(session);
-                            for ix in quick_select::chip_toggles(&items, risk, this.junk_filter) {
+                            for ix in quick_select::chip_toggles(session, risk) {
                                 session.toggle(ix);
                             }
                         }
                         cx.notify();
                     }))
             });
-        let filters = SIZE_FILTERS.into_iter().enumerate().map(|(n, filter)| {
-            let active = self.junk_filter == filter;
+        // An option chip: the one in use carries the mark and the tint.
+        let option = |active: bool| {
             chip()
-                .id(("size-filter", n))
                 .when(active, |d| {
-                    d.bg(ui::selected()).border_color(rgb(ui::ACCENT))
+                    d.bg(ui::selected())
+                        .border_color(rgb(ui::ACCENT))
+                        .child(active_mark())
                 })
                 .when(!active, |d| d.text_color(rgb(ui::TEXT_SECONDARY)))
-                .child(filter.label())
+        };
+        let min_size = session.filter().min_size;
+        let sizes = SIZE_STEPS.into_iter().enumerate().map(|(n, step)| {
+            option(min_size == step)
+                .id(("size-filter", n))
+                .child(quick_select::size_label(step))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.junk_filter = filter;
+                    if let Some(session) = &mut this.session {
+                        session.set_min_size(step);
+                    }
                     cx.notify();
                 }))
         });
+        let include = session.filter().include_not_regenerable;
+        let include_switch = chip()
+            .id("include-not-regenerable")
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_none()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(ui::BORDER_STRONG))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(include, |d| {
+                        d.bg(rgb(ui::ACCENT))
+                            .border_color(rgb(ui::ACCENT))
+                            .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::ON_ACCENT)))
+                    }),
+            )
+            .child(INCLUDE_NOT_REGENERABLE)
+            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(if include {
+                "· On"
+            } else {
+                "· Off"
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(session) = &mut this.session {
+                    session.set_include_not_regenerable(!include);
+                }
+                cx.notify();
+            }));
+        let all_rules = option(session.filter().rules.is_empty())
+            .id("rule-filter-all")
+            .child("All rules")
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(session) = &mut this.session {
+                    session.clear_rule_filter();
+                }
+                cx.notify();
+            }));
+        let rules = quick_select::rule_chips(session)
+            .into_iter()
+            .enumerate()
+            .map(|(n, rule)| {
+                let id = rule.id.clone();
+                option(rule.active)
+                    .id(("rule-filter", n))
+                    .child(rule.id)
+                    .child(
+                        div()
+                            .text_color(rgb(ui::TEXT_SECONDARY))
+                            .child(rule.count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(session) = &mut this.session {
+                            session.toggle_rule(&id);
+                        }
+                        cx.notify();
+                    }))
+            });
         div()
             .flex_none()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap_2()
             .child(
                 div()
@@ -363,15 +480,14 @@ impl ShiftOut {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("Select"))
+                    .child(label("Select"))
                     .children(risks)
                     .child(
                         ui::button("clear-selection", "Clear", Button::Secondary, any_selected)
                             .when(any_selected, |b| {
                                 b.on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(session) = &mut this.session {
-                                        let items = quick_select::items(session);
-                                        for ix in quick_select::clear_toggles(&items) {
+                                        for ix in quick_select::clear_toggles(session) {
                                             session.toggle(ix);
                                         }
                                     }
@@ -379,19 +495,45 @@ impl ShiftOut {
                                 }))
                             }),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(ui::TEXT_SECONDARY))
-                            .child("Select applies to the sizes shown"),
-                    ),
+                    .child(label("Select applies to the rows shown")),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("Size"))
-                    .children(filters),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(label("Size"))
+                            .children(sizes),
+                    )
+                    .child(include_switch),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(label("Rules"))
+                    .child(
+                        div()
+                            .id("rule-filter")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .max_h(px(RULE_FILTER_HEIGHT))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(all_rules)
+                            .children(rules),
+                    ),
             )
     }
 
@@ -399,13 +541,13 @@ impl ShiftOut {
         let Some(session) = &self.session else {
             return Vec::new();
         };
-        // `range` counts the rows the size filter shows; `ix` stays the candidate's index.
-        let visible = quick_select::visible(&quick_select::items(session), self.junk_filter);
+        // `range` counts the rows the filter shows; `ix` stays the candidate's index.
+        let visible = quick_select::visible(session);
         range
             .filter_map(|row| visible.get(row).copied())
             .filter_map(|ix| session.candidates.get(ix).map(|candidate| (ix, candidate)))
             .map(|(ix, candidate)| {
-                let selectable = session::blocked(candidate).is_none();
+                let selectable = session.cleanability(ix).is_ok();
                 let checked = session.is_checked(ix);
                 let checkbox = div()
                     .id(("check", ix))
@@ -536,8 +678,10 @@ impl ShiftOut {
                 strategy_text(candidate.cleanup_strategy),
             ))
             .children(
-                session::blocked(candidate)
-                    .map(|reason| detail_line("Not selectable", reason.to_string())),
+                session
+                    .cleanability(index)
+                    .err()
+                    .map(|reason| detail_line("Not selectable", exclusion_text(reason, candidate))),
             )
             .child(
                 div()
@@ -589,6 +733,13 @@ impl ShiftOut {
                     Some(reason) => format!("Reason: {reason} · Side effect: {effect}"),
                     None => format!("Side effect: {effect}"),
                 };
+                // Selected through the opt-in: said in words on the item's own row.
+                let irreplaceable = session.is_not_regenerable(&item.path).then(|| {
+                    div()
+                        .flex_none()
+                        .text_color(rgb(ui::WARNING))
+                        .child("Cannot be regenerated ·")
+                });
                 div()
                     .w_full()
                     .h(px(OUTCOME_ROW_HEIGHT))
@@ -633,37 +784,88 @@ impl ShiftOut {
                     )
                     .child(
                         div()
-                            .truncate()
+                            .flex()
+                            .gap_1()
                             .text_xs()
-                            .text_color(rgb(ui::TEXT_SECONDARY))
-                            .child(second),
+                            .children(irreplaceable)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(rgb(ui::TEXT_SECONDARY))
+                                    .child(second),
+                            ),
                     )
                     .into_any_element()
             })
             .collect()
     }
 
-    fn review_screen(&self, report: &CleanupReport, cx: &mut Context<Self>) -> Div {
+    /// The dry run waiting for the confirm, or, with `cleaning` (the number of items being
+    /// moved), the same list while the real run is in progress: nothing on it can be clicked.
+    fn review_screen(
+        &self,
+        report: &CleanupReport,
+        warnings: Warnings,
+        cleaning: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (would, bytes) = session::tally(report, |o| *o == ItemOutcome::WouldTrash);
-        let can_run = would > 0;
+        let idle = cleaning.is_none();
+        let can_run = would > 0 && idle;
         // A scan that was not taken in this launch: say how old the list is.
-        let saved_scan = self.session.as_ref().filter(|s| s.from_cache).map(|s| {
+        let saved_scan = self.session.as_ref().filter(|s| s.scan.from_saved).map(|s| {
             ui::notice(format!(
                 "These items come from a saved scan taken {} ({} UTC), not from a scan in this session. Each item is checked against the disk again before it is moved; anything that changed since is skipped.",
-                crate::format::ago(s.scanned_at, std::time::SystemTime::now()),
-                crate::format::utc(s.scanned_at),
+                crate::format::ago(s.scan.scanned_at, std::time::SystemTime::now()),
+                crate::format::utc(s.scan.scanned_at),
             ))
         });
+        let high = warnings.includes_high.then(|| {
+            ui::alert(
+                ui::DANGER,
+                "Warning: High risk items are selected",
+                "The rows marked High are not ordinary caches: cleaning them can lose data or break an app. Check each one before you continue.",
+            )
+        });
+        let irreplaceable = (warnings.not_regenerable > 0).then(|| {
+            ui::alert(
+                ui::WARNING,
+                format!(
+                    "{} of these items cannot be regenerated",
+                    warnings.not_regenerable
+                ),
+                "Nothing recreates them once the Trash is emptied. They are marked \"Cannot be regenerated\" in the list.",
+            )
+        });
+        let (title, lead) = match cleaning {
+            None => (
+                "Review cleanup",
+                "This was a dry run: nothing has been changed. These are the items and what would happen to each.".to_string(),
+            ),
+            Some(count) => (
+                "Cleaning…",
+                format!(
+                    "Moving {count} {} to the Trash. Scanning, rule changes and closing the window wait until this has finished.",
+                    if count == 1 { "item" } else { "items" }
+                ),
+            ),
+        };
+        let confirm_label = match cleaning {
+            None => format!("Move {would} items to Trash"),
+            Some(count) => format!("Cleaning {count} items…"),
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_xl().child("Review cleanup"))
-            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
-                "This was a dry run: nothing has been changed. These are the items and what would happen to each.",
-            ))
+            .child(div().text_xl().child(title))
+            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(lead))
             .children(saved_scan)
+            .children(high)
+            .children(irreplaceable)
             .child(self.outcome_list(report, cx))
             .child(
                 div()
@@ -681,23 +883,28 @@ impl ShiftOut {
                         div()
                             .flex()
                             .gap_3()
-                            .child(ui::button("review-cancel", "Cancel", Button::Secondary, true).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(session) = &mut this.session {
-                                        session.cancel_review();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                ui::button("review-cancel", "Cancel", Button::Secondary, idle)
+                                    .when(idle, |b| {
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(session) = &mut this.session {
+                                                session.cancel_review();
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
                             .child(
                                 ui::button(
                                     "review-confirm",
-                                    format!("Move {would} items to Trash"),
+                                    confirm_label,
                                     Button::Danger,
                                     can_run,
                                 )
                                 .when(can_run, |b| {
-                                    b.on_click(cx.listener(|this, _, _, cx| this.confirm_cleanup(cx)))
+                                    b.on_click(
+                                        cx.listener(|this, _, _, cx| this.confirm_cleanup(cx)),
+                                    )
                                 }),
                             ),
                     ),

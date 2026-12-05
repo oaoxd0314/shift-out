@@ -1,15 +1,14 @@
 //! shift-out desktop: scan, inspect junk, review and run a cleanup, show history.
 //! Rendering only lives in this file and the `*_view` modules; the logic is in
-//! `session`, `rules`, `explore`, `sunburst` and `categories`.
+//! `session`, `quick_select`, `explore` and `sunburst`, and every decision they make is the
+//! core's (`shift_out_core::app`).
 
 mod analyzer_view;
-mod categories;
 mod explore;
 mod format;
 mod history_view;
 mod junk_view;
 mod quick_select;
-mod rules;
 mod session;
 mod settings_view;
 mod sunburst;
@@ -23,19 +22,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, App, Application, Bounds, Context, PathPromptOptions, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use shift_out_core::detector::UserRules;
+use shift_out_core::app::{self, Category, DataPaths, Rules, ScanSource, Usage};
 use shift_out_core::model::{NodeId, ScanProgress};
 use shift_out_core::platform::macos::MacOs;
 use shift_out_core::platform::{DiskUsage, Platform};
-use shift_out_core::scanner::{self, ScanOptions};
+use shift_out_core::scanner::ScanOptions;
 use shift_out_core::storage::HistoryEntry;
 
 use explore::DirView;
 use format::human;
-use rules::Rules;
-use session::{Opened, Session};
+use session::Session;
 use ui::Button;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,9 +54,8 @@ struct Running {
 
 struct ShiftOut {
     home: PathBuf,
-    db: PathBuf,
-    /// Saved scans, one file per root, next to the history database.
-    cache_dir: PathBuf,
+    /// Where the history, the rules file and the saved scans are.
+    paths: DataPaths,
     /// Generation of the saved-scan lookup in flight, if any.
     loading: Option<u64>,
     view: View,
@@ -72,12 +69,10 @@ struct ShiftOut {
     dir_view: Option<Rc<DirView>>,
     hovered: Option<usize>,
     /// Analyzer: category breakdown of the current scan, and the legend item selected.
-    categories: Vec<categories::Usage>,
-    category: Option<categories::Category>,
+    categories: Vec<Usage>,
+    category: Option<Category>,
     /// Junk Inspector: candidate shown in the detail panel.
     focused: Option<usize>,
-    /// Junk Inspector: size filter on the candidate rows. Never changes the selection.
-    junk_filter: quick_select::SizeFilter,
     history: Vec<HistoryEntry>,
     /// The user's rules file as Settings shows it before there is a scan. A session reads
     /// the file itself and carries its own.
@@ -88,13 +83,12 @@ struct ShiftOut {
 impl ShiftOut {
     fn new() -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-        let data = home.join("Library/Application Support/shift-out");
+        let paths = DataPaths::for_home(&home);
         ShiftOut {
-            db: data.join("history.db"),
-            cache_dir: data.join("scan-cache"),
             loading: None,
             usage: MacOs.disk_usage(&home).ok(),
-            rules: Rules::load(UserRules::default_path(&home)),
+            rules: Rules::load(&paths.rules_file),
+            paths,
             root: home.clone(),
             home,
             view: View::Analyzer,
@@ -106,7 +100,6 @@ impl ShiftOut {
             categories: Vec::new(),
             category: None,
             focused: None,
-            junk_filter: quick_select::SizeFilter::All,
             history: Vec::new(),
             message: None,
         }
@@ -115,18 +108,19 @@ impl ShiftOut {
     /// Shows the saved scan of `root` if there is one. Without one, scans only when
     /// `scan_if_missing` (the user picked this root); at launch the app waits for the button.
     fn open_root(&mut self, root: PathBuf, scan_if_missing: bool, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+        if self.running.is_some() || self.cleaning() {
             return;
         }
         self.generation += 1;
         let generation = self.generation;
         self.loading = Some(generation);
-        let (home, db, cache_dir) = (self.home.clone(), self.db.clone(), self.cache_dir.clone());
-        let rules_path = self.rules.path.clone();
+        let (home, paths) = (self.home.clone(), self.paths.clone());
         let task_root = root.clone();
-        let load = cx
-            .background_executor()
-            .spawn(async move { session::open(home, task_root, db, cache_dir, rules_path) });
+        // Reading the saved scan and detecting junk in it run on the thread pool.
+        let load = cx.background_executor().spawn(async move {
+            let saved = app::load_saved_scan(&paths, &task_root)?;
+            Some(Session::new(home, task_root, paths, saved))
+        });
         cx.spawn(async move |this, cx| {
             let opened = load.await;
             this.update(cx, |this, cx| {
@@ -136,13 +130,13 @@ impl ShiftOut {
                 }
                 this.loading = None;
                 match opened {
-                    Opened::Cached(session) => {
+                    Some(session) => {
                         this.message = None;
                         this.root = session.root.clone();
-                        this.show_session(*session);
+                        this.show_session(session);
                     }
-                    Opened::NeedsScan if scan_if_missing => this.start_scan(root, cx),
-                    Opened::NeedsScan => {}
+                    None if scan_if_missing => this.start_scan(root, cx),
+                    None => {}
                 }
                 cx.notify();
             })
@@ -152,8 +146,14 @@ impl ShiftOut {
         cx.notify();
     }
 
+    /// True while the confirmed cleanup is running in the background. Nothing that replaces
+    /// the session or changes the rules may start meanwhile.
+    pub(crate) fn cleaning(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::is_cleaning)
+    }
+
     fn start_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+        if self.running.is_some() || self.cleaning() {
             return;
         }
         self.loading = None;
@@ -173,13 +173,20 @@ impl ShiftOut {
         });
 
         // The scan, saving it for the next launch and junk detection run on the thread pool.
-        let (home, db, cache_dir) = (self.home.clone(), self.db.clone(), self.cache_dir.clone());
-        let rules_path = self.rules.path.clone();
+        let (home, paths) = (self.home.clone(), self.paths.clone());
         let scan = cx.background_executor().spawn(async move {
             let mut on_progress = |p: ScanProgress| *progress.lock().unwrap() = Some(p);
-            let result = scanner::scan(&root, &ScanOptions::default(), &cancel, &mut on_progress);
-            let cancelled = cancel.load(Ordering::Relaxed);
-            session::scanned(home, root, db, cache_dir, rules_path, result, cancelled)
+            let options = ScanOptions::default();
+            // `None` when the scan was cancelled: there is nothing to show or save.
+            let scan = app::scan(
+                &paths,
+                &root,
+                ScanSource::Fresh,
+                &options,
+                &cancel,
+                &mut on_progress,
+            )?;
+            Some(Session::new(home, root, paths, scan))
         });
         cx.spawn(async move |this, cx| {
             let session = scan.await;
@@ -208,18 +215,25 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// Cancelled scans are thrown away; the previous scan, if any, stays on screen.
+    /// A cancelled scan yields nothing; what was on screen before it started (the previous
+    /// scan or the empty state) stays, with a notice.
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
         if let Some(running) = self.running.take() {
             running.cancel.store(true, Ordering::Relaxed);
-            if let Some(session) = &self.session {
-                self.root = session.root.clone();
-            }
+            self.scan_cancelled();
             cx.notify();
         }
     }
 
-    fn finish_scan(&mut self, generation: u64, session: Session, cx: &mut Context<Self>) {
+    fn scan_cancelled(&mut self) {
+        if let Some(session) = &self.session {
+            self.root = session.root.clone();
+        }
+        self.usage = MacOs.disk_usage(&self.root).ok();
+        self.message = Some("Scan cancelled.".to_string());
+    }
+
+    fn finish_scan(&mut self, generation: u64, session: Option<Session>, cx: &mut Context<Self>) {
         if self
             .running
             .as_ref()
@@ -228,15 +242,23 @@ impl ShiftOut {
             return;
         }
         self.running = None;
-        self.show_session(session);
+        match session {
+            Some(session) => self.show_session(session),
+            None => self.scan_cancelled(),
+        }
         cx.notify();
     }
 
     /// Puts a session on screen, whether it was just scanned or loaded from the saved scan.
-    fn show_session(&mut self, session: Session) {
+    fn show_session(&mut self, mut session: Session) {
+        // The size step is a view setting and outlives a rescan; the rest of the filter
+        // belongs to the candidates of one scan.
+        if let Some(previous) = &self.session {
+            session.set_min_size(previous.filter().min_size);
+        }
         self.usage = MacOs.disk_usage(&session.root).ok();
         let root_id = session.tree().root_id;
-        self.categories = categories::breakdown(session.tree(), &self.home);
+        self.categories = app::breakdown(session.tree(), &self.home);
         self.category = None;
         self.session = Some(session);
         self.focused = None;
@@ -298,7 +320,8 @@ impl ShiftOut {
     }
 
     fn reload_history(&mut self) {
-        let loaded = shift_out_core::storage::History::open(&self.db).and_then(|h| h.list());
+        let loaded =
+            shift_out_core::storage::History::open(&self.paths.history_db).and_then(|h| h.list());
         match loaded {
             Ok(entries) => self.history = entries,
             Err(err) => self.message = Some(format!("Could not read the history: {err}")),
@@ -372,10 +395,12 @@ impl ShiftOut {
             None => self.root.display().to_string(),
         };
         let scanned = self.session.as_ref().filter(|s| s.root == self.root);
+        let cleaning = self.cleaning();
         let (total, status) = match (&self.running, scanned) {
             (Some(_), _) => (None, "Scanning…"),
             (None, _) if self.loading.is_some() => (None, "Loading saved scan…"),
-            (None, Some(s)) if s.result.complete => (Some(s.covered()), "Scan completed"),
+            (None, Some(s)) if cleaning => (Some(s.covered()), "Cleaning…"),
+            (None, Some(s)) if s.scan.complete => (Some(s.covered()), "Scan completed"),
             (None, Some(s)) => (Some(s.covered()), "Scan incomplete"),
             (None, None) => (None, "Not scanned"),
         };
@@ -383,8 +408,12 @@ impl ShiftOut {
         let age = scanned
             .filter(|_| self.running.is_none() && self.loading.is_none())
             .map(|s| {
-                let ago = format::ago(s.scanned_at, SystemTime::now());
-                let saved = if s.from_cache { " (saved scan)" } else { "" };
+                let ago = format::ago(s.scan.scanned_at, SystemTime::now());
+                let saved = if s.scan.from_saved {
+                    " (saved scan)"
+                } else {
+                    ""
+                };
                 format!(" · Scanned {ago}{saved}")
             })
             .unwrap_or_default();
@@ -398,49 +427,40 @@ impl ShiftOut {
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx)))
         } else {
             let label = if scanned.is_some() { "Rescan" } else { "Scan" };
-            ui::button("scan", label, Button::Primary, true).on_click(cx.listener(
-                |this, _, _, cx| {
+            // No scan can start while a cleanup is running.
+            ui::button("scan", label, Button::Primary, !cleaning).when(!cleaning, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| {
                     let root = this.root.clone();
                     this.start_scan(root, cx);
-                },
-            ))
+                }))
+            })
         };
+        // The Disk Analyzer's category bar is the one bar for the volume, and its legend
+        // states the free space; while it is on screen this line leaves the free space out.
+        let legend_shown = self.view == View::Analyzer
+            && self.session.is_some()
+            && self.running.is_none()
+            && self.loading.is_none();
         let volume = self.usage.map(|usage| {
             let used = usage.total_bytes.saturating_sub(usage.free_bytes);
-            let fraction = if usage.total_bytes == 0 {
-                0.0
+            let text = if legend_shown {
+                format!(
+                    "Volume: {} used of {}",
+                    human(used),
+                    human(usage.total_bytes)
+                )
             } else {
-                used as f32 / usage.total_bytes as f32
+                format!(
+                    "Volume: {} used · {} free of {}",
+                    human(used),
+                    human(usage.free_bytes),
+                    human(usage.total_bytes)
+                )
             };
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .h(px(6.))
-                        .w_full()
-                        .rounded_sm()
-                        .bg(rgb(ui::TRACK))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction))
-                                .rounded_sm()
-                                .bg(rgb(ui::ACCENT)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ui::TEXT_SECONDARY))
-                        .child(format!(
-                            "Volume: {} used · {} free of {}",
-                            human(used),
-                            human(usage.free_bytes),
-                            human(usage.total_bytes)
-                        )),
-                )
+                .text_xs()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(text)
         });
         div()
             .flex_none()
@@ -564,14 +584,19 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|cx| {
+            |window, cx| {
+                let app = cx.new(|cx| {
                     let mut app = ShiftOut::new();
                     // The default root is not scanned at launch; its saved scan is shown.
                     let root = app.root.clone();
                     app.open_root(root, false, cx);
                     app
-                })
+                });
+                // Closing the window quits the app, which would cut a running cleanup short
+                // before it is recorded: the window stays until the cleanup has finished.
+                let shown = app.clone();
+                window.on_window_should_close(cx, move |_, cx| !shown.read(cx).cleaning());
+                app
             },
         )
         .unwrap();

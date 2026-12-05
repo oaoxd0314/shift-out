@@ -5,11 +5,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicBool;
 
+use shift_out_core::app::{RiskFilter, ScanSource};
 use shift_out_core::detector::UserRules;
-use shift_out_core::model::{FileIdentity, JunkCategory, ManagedAction};
+use shift_out_core::model::{
+    CleanupStrategy, FileIdentity, JunkCategory, ManagedAction, Regenerability,
+};
 use shift_out_core::platform::PlatformError;
-use shift_out_core::scanner::{self, ScanOptions};
-use shift_out_core::storage::scan_cache;
+use shift_out_core::scanner::ScanOptions;
 use tempfile::TempDir;
 
 /// Moves "trashed" items into a tempdir and remembers them. Never the real Trash.
@@ -145,18 +147,33 @@ impl Env {
         self.home_dir.path().canonicalize().unwrap()
     }
 
-    fn db(&self) -> PathBuf {
-        self.side_dir.path().join("history.db")
+    /// The app's data, in the side tempdir. Never the real Application Support.
+    fn paths(&self) -> DataPaths {
+        let side = self.side_dir.path();
+        DataPaths {
+            history_db: side.join("history.db"),
+            rules_file: side.join("rules.local.toml"),
+            scan_cache_dir: side.join("scan-cache"),
+        }
     }
 
-    fn session(&self) -> Session {
-        let home = self.home();
-        let result = scanner::scan(
-            &home,
+    /// Scans the fake home through the core, which also saves the scan in the side tempdir.
+    fn scan(&self) -> Scan {
+        app::scan(
+            &self.paths(),
+            &self.home(),
+            ScanSource::Fresh,
             &ScanOptions::default(),
             &AtomicBool::new(false),
             &mut |_| {},
-        );
+        )
+        .expect("the scan is not cancelled")
+    }
+
+    /// A session over a fresh scan with the hand-built candidates.
+    fn session(&self) -> Session {
+        let home = self.home();
+        let result = self.scan();
         let candidates = CANDIDATES
             .iter()
             // Paths that are gone (after a cleanup) are simply not candidates any more.
@@ -178,25 +195,31 @@ impl Env {
                 })
             })
             .collect();
-        let rules = Rules::load(self.rules_path());
-        Session::with_candidates(home.clone(), home, self.db(), result, candidates, rules)
+        let rules = Rules::load(&self.rules_path());
+        Session::with_candidates(home.clone(), home, self.paths(), result, candidates, rules)
     }
 
     /// The user's rules file of this env. Outside the fake home, and never the real one.
     fn rules_path(&self) -> PathBuf {
-        self.side_dir.path().join("rules.local.toml")
+        self.paths().rules_file
     }
 
     /// A session detected with the real rules and this env's rules file, as the app builds it.
     fn detected(&self) -> Session {
         let home = self.home();
-        Session::new(
-            home.clone(),
-            home,
-            self.db(),
-            scan_home(self),
-            self.rules_path(),
-        )
+        Session::new(home.clone(), home, self.paths(), self.scan())
+    }
+
+    /// The session the app shows at launch: the saved scan, detected with the rules file as
+    /// it is now. `None` when nothing is saved.
+    fn reopened(&self) -> Option<Session> {
+        let home = self.home();
+        let saved = app::load_saved_scan(&self.paths(), &home)?;
+        Some(Session::new(home.clone(), home, self.paths(), saved))
+    }
+
+    fn is_saved(&self) -> bool {
+        app::load_saved_scan(&self.paths(), &self.home()).is_some()
     }
 
     /// Every entry under the fake home with its file contents.
@@ -224,7 +247,10 @@ impl Env {
     }
 
     fn history(&self) -> Vec<shift_out_core::storage::HistoryEntry> {
-        History::open(&self.db()).unwrap().list().unwrap()
+        History::open(&self.paths().history_db)
+            .unwrap()
+            .list()
+            .unwrap()
     }
 }
 
@@ -252,11 +278,28 @@ fn checked_paths(session: &Session) -> Vec<String> {
     paths
 }
 
+fn checked(session: &Session) -> Vec<usize> {
+    (0..session.candidates.len())
+        .filter(|&index| session.is_checked(index))
+        .collect()
+}
+
+/// The confirm as the app runs it, on this thread: the job, then its result.
+fn confirm(session: &mut Session, platform: &dyn Platform) -> Result<(), String> {
+    let job = session.begin_cleanup()?;
+    session.finish_cleanup(job.run(platform));
+    Ok(())
+}
+
 #[test]
-fn default_selection_is_low_trashable_and_regenerable_only() {
+fn default_checked_set_is_the_core_default_selection() {
     let env = Env::new();
     let session = env.session();
 
+    assert_eq!(
+        checked(&session),
+        app::select(&session.candidates, &Filter::default_for_clean()).selected
+    );
     assert_eq!(
         checked_paths(&session),
         [
@@ -264,25 +307,40 @@ fn default_selection_is_low_trashable_and_regenerable_only() {
             "Library/Caches/com.example.b"
         ]
     );
-    for (i, candidate) in session.candidates.iter().enumerate() {
-        if session.is_checked(i) {
-            assert_eq!(candidate.risk, Low);
-            assert_eq!(candidate.cleanup_strategy, MoveToTrash);
-            assert_ne!(candidate.regenerability, NotRegenerable);
-        }
-    }
+    // The filter starts as the listing: every row shown, the opt-in off.
+    assert_eq!(*session.filter(), Filter::listing());
 }
 
 #[test]
-fn not_regenerable_is_unchecked_by_default_but_stays_checkable() {
+fn not_regenerable_needs_the_switch_and_is_unchecked_when_it_goes_off() {
     let env = Env::new();
     let mut session = env.session();
     let keep = index_of(&session, "Library/Keep");
+    let a = index_of(&session, "Library/Caches/com.example.a");
 
+    // Off: not checkable by hand, and the reason is the one the switch lifts.
+    assert_eq!(session.cleanability(keep), Err(Exclusion::NotRegenerable));
+    assert!(session.is_not_regenerable(&session.candidates[keep].path));
+    session.toggle(keep);
     assert!(!session.is_checked(keep));
-    assert_eq!(blocked(&session.candidates[keep]), None);
+
+    // On: checkable. Turning the switch on checks nothing by itself.
+    session.set_include_not_regenerable(true);
+    assert!(session.filter().include_not_regenerable);
+    assert_eq!(session.cleanability(keep), Ok(()));
+    assert!(!session.is_checked(keep));
     session.toggle(keep);
     assert!(session.is_checked(keep));
+    let (count, _) = session.selection_total();
+    assert_eq!(count, 3);
+
+    // Off again: it is unchecked, and nothing else is touched.
+    session.set_include_not_regenerable(false);
+    assert!(!session.is_checked(keep));
+    assert!(session.is_checked(a));
+    assert_eq!(session.selection_total().0, 2);
+    session.toggle(keep);
+    assert!(!session.is_checked(keep));
 }
 
 #[test]
@@ -292,7 +350,7 @@ fn medium_trashable_is_selectable_but_unchecked() {
     let derived = index_of(&session, "Library/Developer/Xcode/DerivedData");
 
     assert!(!session.is_checked(derived));
-    assert_eq!(blocked(&session.candidates[derived]), None);
+    assert_eq!(session.cleanability(derived), Ok(()));
     session.toggle(derived);
     assert!(session.is_checked(derived));
     session.toggle(derived);
@@ -300,32 +358,97 @@ fn medium_trashable_is_selectable_but_unchecked() {
 }
 
 #[test]
-fn managed_inspect_only_high_and_protected_can_never_be_selected() {
+fn high_trashable_is_checkable_and_flagged_in_the_review() {
+    let env = Env::new();
+    let mut session = env.session();
+    let high = index_of(&session, "code/proj/node_modules");
+
+    assert!(!session.is_checked(high), "never checked by default");
+    assert_eq!(session.cleanability(high), Ok(()));
+
+    // Without it the review carries no warning.
+    session.review(&env.platform).unwrap();
+    let Stage::Review { warnings, .. } = &session.stage else {
+        panic!("not in review")
+    };
+    assert_eq!(*warnings, Warnings::default());
+    session.cancel_review();
+
+    session.toggle(high);
+    assert!(session.is_checked(high));
+    session.review(&env.platform).unwrap();
+    let Stage::Review { plan, warnings, .. } = &session.stage else {
+        panic!("not in review")
+    };
+    assert!(warnings.includes_high);
+    assert_eq!(warnings.not_regenerable, 0);
+    assert!(
+        plan.items
+            .iter()
+            .any(|item| item.path == session.home.join("code/proj/node_modules"))
+    );
+}
+
+#[test]
+fn review_counts_the_items_that_cannot_be_regenerated() {
+    let env = Env::new();
+    let mut session = env.session();
+    session.set_include_not_regenerable(true);
+    session.toggle(index_of(&session, "Library/Keep"));
+
+    session.review(&env.platform).unwrap();
+    let Stage::Review {
+        report, warnings, ..
+    } = &session.stage
+    else {
+        panic!("not in review")
+    };
+    assert_eq!(
+        *warnings,
+        Warnings {
+            includes_high: false,
+            not_regenerable: 1
+        }
+    );
+    // Each such row can be marked; the others are not.
+    let marked: Vec<&Path> = report
+        .results
+        .iter()
+        .map(|(item, _)| item.path.as_path())
+        .filter(|path| session.is_not_regenerable(path))
+        .collect();
+    assert_eq!(marked, [session.home.join("Library/Keep")]);
+}
+
+#[test]
+fn managed_inspect_only_and_protected_can_never_be_selected() {
     let env = Env::new();
     let mut session = env.session();
     let before = session.selection_total();
 
-    for rel in [
-        ".npm/_cacache",                                 // managed
-        "Library/Application Support/MobileSync/Backup", // inspect only
-        "code/proj/node_modules",                        // high, even if trashable
-        "Documents",                                     // protected, even if trashable
-    ] {
-        let index = index_of(&session, rel);
-        assert!(
-            blocked(&session.candidates[index]).is_some(),
-            "{rel} has a stated reason"
-        );
-        assert!(!session.is_checked(index), "{rel} unchecked by default");
-        session.toggle(index);
-        assert!(
-            !session.is_checked(index),
-            "{rel} still unchecked after toggle"
-        );
+    for include in [false, true] {
+        session.set_include_not_regenerable(include);
+        for (rel, reason) in [
+            (".npm/_cacache", Exclusion::NotMovedToTrash), // managed
+            (
+                "Library/Application Support/MobileSync/Backup", // inspect only
+                Exclusion::NotMovedToTrash,
+            ),
+            ("Documents", Exclusion::Protected), // protected, even if trashable
+        ] {
+            let index = index_of(&session, rel);
+            assert_eq!(session.cleanability(index), Err(reason), "{rel}");
+            assert!(!session.is_checked(index), "{rel} unchecked by default");
+            session.toggle(index);
+            assert!(
+                !session.is_checked(index),
+                "{rel} still unchecked after toggle"
+            );
+        }
+        assert_eq!(session.selection_total(), before);
     }
-    assert_eq!(session.selection_total(), before);
 
-    // Even with the flag forced on, a blocked candidate does not reach the plan.
+    // Even with the flag forced on, such a candidate does not reach the plan.
     let forced = index_of(&session, "Documents");
     session.checked[forced] = true;
     assert_eq!(session.selection_total(), before);
@@ -338,6 +461,54 @@ fn managed_inspect_only_high_and_protected_can_never_be_selected() {
             .iter()
             .all(|item| item.path != session.home.join("Documents"))
     );
+}
+
+#[test]
+fn forced_not_regenerable_flag_does_not_reach_the_plan_with_the_switch_off() {
+    let env = Env::new();
+    let mut session = env.session();
+    let keep = index_of(&session, "Library/Keep");
+    let before = session.selection_total();
+
+    session.checked[keep] = true;
+    assert_eq!(session.selection_total(), before);
+    session.review(&env.platform).unwrap();
+    let Stage::Review { plan, warnings, .. } = &session.stage else {
+        panic!("not in review")
+    };
+    assert_eq!(plan.items.len(), 2);
+    assert_eq!(warnings.not_regenerable, 0);
+}
+
+#[test]
+fn filter_edits_change_only_the_filter() {
+    let env = Env::new();
+    let mut session = env.session();
+    let before = checked(&session);
+    let a = session.candidates[index_of(&session, "Library/Caches/com.example.a")]
+        .rule_id
+        .clone();
+    let b = session.candidates[index_of(&session, "Library/Logs/x")]
+        .rule_id
+        .clone();
+
+    session.set_min_size(500);
+    session.toggle_rule(&a);
+    session.toggle_rule(&b);
+    assert_eq!(
+        *session.filter(),
+        Filter {
+            risks: RiskFilter::Any,
+            min_size: 500,
+            rules: vec![a.clone(), b.clone()],
+            include_not_regenerable: false,
+        }
+    );
+    session.toggle_rule(&a);
+    assert_eq!(session.filter().rules, [b]);
+    session.clear_rule_filter();
+    assert!(session.filter().rules.is_empty());
+    assert_eq!(checked(&session), before);
 }
 
 #[test]
@@ -431,7 +602,7 @@ fn confirm_without_review_is_refused_and_changes_nothing() {
     let mut session = env.session();
     let before = env.listing();
 
-    assert!(session.confirm(&env.platform).is_err());
+    assert!(confirm(&mut session, &env.platform).is_err());
 
     assert_eq!(env.listing(), before);
     assert!(env.platform.trashed.borrow().is_empty());
@@ -447,7 +618,7 @@ fn confirmed_run_trashes_exactly_the_selected_items() {
 
     session.review(&env.platform).unwrap();
     assert!(env.platform.trashed.borrow().is_empty());
-    session.confirm(&env.platform).unwrap();
+    confirm(&mut session, &env.platform).unwrap();
 
     let home = env.home();
     let mut trashed = env.platform.trashed.borrow().clone();
@@ -509,7 +680,7 @@ fn item_replaced_between_review_and_confirm_is_skipped() {
     fs::remove_dir_all(&a).unwrap();
     fs::create_dir(&a).unwrap();
     fs::write(a.join("new-and-precious"), b"data").unwrap();
-    session.confirm(&env.platform).unwrap();
+    confirm(&mut session, &env.platform).unwrap();
 
     assert!(a.join("new-and-precious").exists());
     assert_eq!(
@@ -525,7 +696,7 @@ fn session_is_stale_after_a_real_run_and_refuses_cleanup_until_rescan() {
     let env = Env::new();
     let mut session = env.session();
     session.review(&env.platform).unwrap();
-    session.confirm(&env.platform).unwrap();
+    confirm(&mut session, &env.platform).unwrap();
     assert!(session.is_stale());
     let after_first = env.listing();
     let trashed_first = env.platform.trashed.borrow().len();
@@ -533,7 +704,7 @@ fn session_is_stale_after_a_real_run_and_refuses_cleanup_until_rescan() {
 
     // Nothing in the stale session can start another cleanup.
     assert!(session.review(&env.platform).is_err());
-    assert!(session.confirm(&env.platform).is_err());
+    assert!(confirm(&mut session, &env.platform).is_err());
     session.cancel_review();
     let logs = index_of(&session, "Library/Logs/x");
     session.toggle(logs);
@@ -545,6 +716,7 @@ fn session_is_stale_after_a_real_run_and_refuses_cleanup_until_rescan() {
     // A rescan is a new session: fresh, and cleanup works again.
     let mut rescanned = env.session();
     assert!(!rescanned.is_stale());
+    assert!(!rescanned.is_cleaning());
     assert_eq!(rescanned.stage, Stage::List);
     let logs = index_of(&rescanned, "Library/Logs/x");
     rescanned.toggle(logs);
@@ -552,33 +724,109 @@ fn session_is_stale_after_a_real_run_and_refuses_cleanup_until_rescan() {
 }
 
 #[test]
+fn cleanup_goes_from_review_through_cleaning_to_the_result() {
+    let env = Env::new();
+    let mut session = env.detected();
+    let before = env.listing();
+    let rules_file = fs::read(env.rules_path()).ok();
+
+    session.review(&env.platform).unwrap();
+    assert!(matches!(session.stage, Stage::Review { .. }));
+    assert!(!session.is_cleaning());
+    let reviewed = session.report().unwrap().clone();
+    let would = tally(&reviewed, |o| *o == ItemOutcome::WouldTrash).0;
+    assert!(would > 0);
+
+    // The confirm hands out the job and nothing has run yet.
+    let job = session.begin_cleanup().unwrap();
+    assert!(session.is_cleaning());
+    assert!(session.is_stale(), "stale from the moment the job exists");
+    let Stage::Cleaning { report, count, .. } = &session.stage else {
+        panic!("not cleaning")
+    };
+    assert_eq!((report, *count), (&reviewed, would));
+    assert_eq!(env.listing(), before);
+    assert!(env.platform.trashed.borrow().is_empty());
+
+    // While it runs: no second confirm, no review, no cancel, no selection change.
+    let second = session.begin_cleanup();
+    assert_eq!(second.unwrap_err(), "A cleanup is already running.");
+    assert!(session.review(&env.platform).is_err());
+    session.cancel_review();
+    session.toggle(0);
+    session.set_include_not_regenerable(true);
+    assert!(session.is_cleaning());
+    assert!(!session.filter().include_not_regenerable);
+
+    // While it runs: no rule edit of any kind, and the file is not touched.
+    let ignore = RuleEdit::Ignore {
+        path: "~/Library/Caches/com.example.a".into(),
+    };
+    assert_eq!(session.edit_rules(&ignore), Err(EditError::CleanupRunning));
+    assert_eq!(session.never_clean(0), Err(EditError::CleanupRunning));
+    assert_eq!(session.reload_rules(), Err(EditError::CleanupRunning));
+    assert_eq!(fs::read(env.rules_path()).ok(), rules_file);
+    assert!(session.rules.ignores().is_empty());
+    assert!(session.is_cleaning());
+    assert!(env.platform.trashed.borrow().is_empty());
+
+    // The job runs (in the app: on the thread pool) and its result ends the stage.
+    let outcome = job.run(&env.platform);
+    assert_eq!(env.platform.trashed.borrow().len(), would);
+    assert!(session.is_cleaning(), "until the result is handed back");
+    session.finish_cleanup(outcome);
+    let Stage::Done { report, .. } = &session.stage else {
+        panic!("not done")
+    };
+    assert!(!report.dry_run);
+    assert_eq!(report.plan_id, reviewed.plan_id);
+    assert_eq!(tally(report, |o| *o == ItemOutcome::Trashed).0, would);
+    assert!(!session.is_cleaning());
+    assert!(session.is_stale());
+    assert_eq!(session.history_error, None);
+
+    // The run is over and cannot be started again from this session.
+    let trashed = env.platform.trashed.borrow().len();
+    assert!(session.begin_cleanup().is_err());
+    assert_eq!(env.platform.trashed.borrow().len(), trashed);
+    // Rule edits work again; the stale candidates are left as they are.
+    assert_eq!(session.edit_rules(&ignore), Ok(()));
+    assert_eq!(session.rules.ignores(), ["~/Library/Caches/com.example.a"]);
+}
+
+#[test]
+fn a_cleanup_result_is_ignored_outside_the_cleaning_stage() {
+    let env = Env::new();
+    let mut first = env.session();
+    first.review(&env.platform).unwrap();
+    let outcome = first.begin_cleanup().unwrap().run(&env.platform);
+
+    // Another session (a later scan) never takes a result it did not ask for.
+    let mut other = env.session();
+    other.finish_cleanup(outcome);
+    assert_eq!(other.stage, Stage::List);
+    assert!(!other.is_stale());
+}
+
+#[test]
 fn built_in_detection_runs_and_never_offers_project_folders() {
     let env = Env::new();
     let home = env.home();
-    let result = scanner::scan(
-        &home,
-        &ScanOptions::default(),
-        &AtomicBool::new(false),
-        &mut |_| {},
-    );
-    let session = Session::new(
-        home.clone(),
-        home.clone(),
-        env.db(),
-        result,
-        env.rules_path(),
-    );
+    let session = env.detected();
 
     // Properties only; which rules exist is the core's business.
     for (i, candidate) in session.candidates.iter().enumerate() {
         assert!(!candidate.path.starts_with(home.join("code")));
         assert!(!candidate.path.starts_with(home.join("Documents")));
         if session.is_checked(i) {
-            assert_eq!(blocked(candidate), None);
+            assert_eq!(session.cleanability(i), Ok(()));
             assert_eq!(candidate.risk, Low);
-            assert_ne!(candidate.regenerability, NotRegenerable);
         }
     }
+    assert_eq!(
+        checked(&session),
+        app::select(&session.candidates, &Filter::default_for_clean()).selected
+    );
 }
 
 #[test]
@@ -597,213 +845,75 @@ fn not_covered_is_volume_used_minus_scanned() {
 }
 
 // --- saved scans ---
-
-fn cache_dir(env: &Env) -> PathBuf {
-    env.side_dir.path().join("scan-cache")
-}
-
-fn scan_home(env: &Env) -> ScanResult {
-    scanner::scan(
-        &env.home(),
-        &ScanOptions::default(),
-        &AtomicBool::new(false),
-        &mut |_| {},
-    )
-}
-
-/// A session whose scan is saved in the env's cache directory, with the hand-built candidates.
-fn saved_session(env: &Env) -> Session {
-    let mut session = env.session();
-    let cached = CachedScan {
-        tree: session.result.tree.clone(),
-        errors: session.result.errors.clone(),
-        complete: session.result.complete,
-        scanned_at: session.scanned_at,
-    };
-    scan_cache::save(&cache_dir(env), &cached).unwrap();
-    session.cache_dir = Some(cache_dir(env));
-    session
-}
-
-fn is_saved(env: &Env) -> bool {
-    scan_cache::load(&cache_dir(env), &env.home())
-        .unwrap()
-        .is_some()
-}
+// Saving, serving and forgetting a scan are the core's (`app::scan`, tested there); these
+// cover what the session does with one.
 
 #[test]
-fn finished_scan_is_saved_and_opened_later_without_scanning() {
+fn saved_scan_opens_as_a_session_with_the_same_candidates() {
     let env = Env::new();
-    let home = env.home();
-    assert!(matches!(
-        open(
-            home.clone(),
-            home.clone(),
-            env.db(),
-            cache_dir(&env),
-            env.rules_path(),
-        ),
-        Opened::NeedsScan
-    ));
+    assert!(env.reopened().is_none(), "nothing is saved before a scan");
 
-    let fresh = scanned(
-        home.clone(),
-        home.clone(),
-        env.db(),
-        cache_dir(&env),
-        env.rules_path(),
-        scan_home(&env),
-        false,
-    );
-    assert!(!fresh.from_cache);
+    let fresh = env.detected();
+    assert!(!fresh.scan.from_saved);
     assert_eq!(fresh.cache_error, None);
     assert!(!fresh.candidates.is_empty());
 
-    // The files change after the scan. What `open` returns is the saved scan, not a new one.
-    fs::write(home.join("Library/Caches/com.example.a/later.bin"), b"new").unwrap();
-    let Opened::Cached(cached) = open(
-        home.clone(),
-        home.clone(),
-        env.db(),
-        cache_dir(&env),
-        env.rules_path(),
-    ) else {
-        panic!("a saved scan must be presented instead of asking for a scan");
-    };
-    assert!(cached.from_cache);
-    assert_eq!(cached.scanned_at, fresh.scanned_at);
-    assert_eq!(cached.result.tree, fresh.result.tree);
-    assert_eq!(cached.result.complete, fresh.result.complete);
-    assert_eq!(cached.candidates, fresh.candidates);
-    assert_eq!(cached.stage, Stage::List);
-    assert!(!cached.is_stale());
-
-    // Another root has nothing saved.
-    let other = home.join("Library");
-    assert!(matches!(
-        open(home, other, env.db(), cache_dir(&env), env.rules_path()),
-        Opened::NeedsScan
-    ));
-}
-
-#[test]
-fn cancelled_scan_is_not_saved() {
-    let env = Env::new();
-    let home = env.home();
-    scanned(
-        home.clone(),
-        home,
-        env.db(),
-        cache_dir(&env),
-        env.rules_path(),
-        scan_home(&env),
-        true,
-    );
-    assert!(!is_saved(&env));
-}
-
-#[test]
-fn rescan_overwrites_the_saved_scan() {
-    let env = Env::new();
-    let home = env.home();
-    let scan = |env: &Env| {
-        scanned(
-            home.clone(),
-            home.clone(),
-            env.db(),
-            cache_dir(env),
-            env.rules_path(),
-            scan_home(env),
-            false,
-        )
-    };
-    scan(&env);
-    fs::write(home.join("Library/Caches/com.example.a/later.bin"), b"new").unwrap();
-    let rescanned = scan(&env);
-
-    let Opened::Cached(cached) = open(
-        home.clone(),
-        home.clone(),
-        env.db(),
-        cache_dir(&env),
-        env.rules_path(),
-    ) else {
-        panic!("the rescan must be saved");
-    };
-    assert_eq!(cached.result.tree, rescanned.result.tree);
-    assert!(
-        cached
-            .tree()
-            .find(&home.join("Library/Caches/com.example.a/later.bin"))
-            .is_some()
-    );
-    assert_eq!(fs::read_dir(cache_dir(&env)).unwrap().count(), 1);
+    // The files change after the scan. What opens is the saved scan, not a new one.
+    let later = env.home().join("Library/Caches/com.example.a/later.bin");
+    fs::write(&later, b"new").unwrap();
+    let saved = env.reopened().expect("the scan was saved");
+    assert!(saved.scan.from_saved);
+    assert_eq!(saved.scan.scanned_at, fresh.scan.scanned_at);
+    assert_eq!(saved.scan.tree, fresh.scan.tree);
+    assert_eq!(saved.candidates, fresh.candidates);
+    assert_eq!(checked(&saved), checked(&fresh));
+    assert_eq!(saved.stage, Stage::List);
+    assert!(!saved.is_stale());
+    assert!(saved.tree().find(&later).is_none());
 }
 
 #[test]
 fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_removes_it() {
     let env = Env::new();
-    let mut session = saved_session(&env);
-    assert!(is_saved(&env));
+    let mut session = env.session();
+    assert!(env.is_saved());
 
     session.review(&env.platform).unwrap();
-    assert!(is_saved(&env));
+    assert!(env.is_saved());
     session.cancel_review();
     session.review(&env.platform).unwrap();
-    assert!(is_saved(&env));
+    assert!(env.is_saved());
 
-    session.confirm(&env.platform).unwrap();
+    // Handing out the job changes nothing yet; running it forgets the saved scan.
+    let job = session.begin_cleanup().unwrap();
+    assert!(env.is_saved());
+    session.finish_cleanup(job.run(&env.platform));
     assert!(!env.platform.trashed.borrow().is_empty());
-    assert!(!is_saved(&env));
+    assert!(!env.is_saved());
     assert_eq!(session.cache_error, None);
-    let home = env.home();
-    assert!(matches!(
-        open(
-            home.clone(),
-            home,
-            env.db(),
-            cache_dir(&env),
-            env.rules_path(),
-        ),
-        Opened::NeedsScan
-    ));
+    assert!(env.reopened().is_none());
 }
 
 #[test]
 fn cleaning_from_a_saved_scan_skips_what_changed_since() {
     let env = Env::new();
     let home = env.home();
-    scanned(
-        home.clone(),
-        home.clone(),
-        env.db(),
-        cache_dir(&env),
-        env.rules_path(),
-        scan_home(&env),
-        false,
-    );
+    env.scan();
     // After the scan was saved, one cache folder is replaced by a different one.
     let replaced = home.join("Library/Caches/com.example.a");
     fs::rename(&replaced, home.join("Library/Caches/moved-away")).unwrap();
     fs::create_dir(&replaced).unwrap();
     fs::write(replaced.join("precious"), b"not what was scanned").unwrap();
 
-    let Opened::Cached(mut session) = open(
-        home.clone(),
-        home,
-        env.db(),
-        cache_dir(&env),
-        env.rules_path(),
-    ) else {
-        panic!("expected the saved scan");
-    };
+    let mut session = env.reopened().expect("expected the saved scan");
+    session.set_include_not_regenerable(true);
     for index in 0..session.candidates.len() {
         if !session.is_checked(index) {
             session.toggle(index);
         }
     }
     session.review(&env.platform).unwrap();
-    session.confirm(&env.platform).unwrap();
+    confirm(&mut session, &env.platform).unwrap();
 
     assert!(replaced.join("precious").exists());
     assert!(
@@ -852,22 +962,27 @@ fn user_file_can_raise_a_rule_and_ignore_a_path() {
     fs::write(env.rules_path(), RAISE_A_IGNORE_B).unwrap();
     let session = env.detected();
 
-    assert_eq!(session.rules.error, None);
+    assert_eq!(session.rules.blocked(), None);
     assert_eq!(risk_at(&session, CACHE_A), High);
-    assert!(blocked(&session.candidates[index_of(&session, CACHE_A)]).is_some());
+    // High is selectable on request and never part of the default selection.
+    assert!(!session.is_checked(index_of(&session, CACHE_A)));
     assert!(!has(&session, CACHE_B));
     assert_eq!(session.candidates.len(), plain.candidates.len() - 1);
 }
 
 /// No candidates, the error is kept, and neither the dry run nor the real run starts.
 fn assert_blocked(session: &mut Session, env: &Env) {
-    let error = session.rules.error.clone().expect("rules must be blocked");
+    let error = session
+        .rules
+        .blocked()
+        .expect("rules must be blocked")
+        .to_string();
     assert!(session.candidates.is_empty());
     assert_eq!(session.selection_total(), (0, 0));
     assert_eq!(session.stage, Stage::List);
     for refused in [
         session.review(&env.platform),
-        session.confirm(&env.platform),
+        confirm(session, &env.platform),
     ] {
         assert!(refused.unwrap_err().contains(&error));
     }
@@ -887,7 +1002,11 @@ fn malformed_user_file_blocks_detection_and_cleaning() {
     assert_blocked(&mut session, &env);
     assert!(session.rules.list().is_empty());
     // Edits are refused too: the file the user wrote is left for them to fix.
-    assert!(session.edit_rules(&Edit::AddIgnore("~/y".into())).is_err());
+    let ignore = RuleEdit::Ignore { path: "~/y".into() };
+    assert!(matches!(
+        session.edit_rules(&ignore),
+        Err(EditError::Rule(RuleEditError::Blocked(_)))
+    ));
     assert_eq!(fs::read_to_string(env.rules_path()).unwrap(), text);
     assert_eq!(env.listing(), before);
 }
@@ -902,7 +1021,7 @@ fn override_on_a_protected_built_in_blocks_detection_and_cleaning() {
     .unwrap();
 
     let mut session = env.detected();
-    let error = session.rules.error.clone().unwrap_or_default();
+    let error = session.rules.blocked().unwrap_or_default().to_string();
     assert!(error.contains("vm-swap-sleepimage"), "{error}");
     assert_blocked(&mut session, &env);
 }
@@ -915,20 +1034,20 @@ fn file_broken_during_a_review_stops_the_confirm() {
     let before = env.listing();
 
     fs::write(env.rules_path(), "not toml at all [").unwrap();
-    session.reload_rules();
+    session.reload_rules().unwrap();
 
-    assert!(session.rules.error.is_some());
+    assert!(session.rules.blocked().is_some());
     assert!(session.candidates.is_empty());
     assert_eq!(session.stage, Stage::List);
-    assert!(session.confirm(&env.platform).is_err());
+    assert!(confirm(&mut session, &env.platform).is_err());
     assert!(session.review(&env.platform).is_err());
     assert!(env.platform.trashed.borrow().is_empty());
     assert_eq!(env.listing(), before);
 
     // Fixed by hand and reloaded: detection works again, with nothing checked.
     fs::write(env.rules_path(), "").unwrap();
-    session.reload_rules();
-    assert_eq!(session.rules.error, None);
+    session.reload_rules().unwrap();
+    assert_eq!(session.rules.blocked(), None);
     assert!(has(&session, CACHE_A));
     assert!(checked_paths(&session).is_empty());
 }
@@ -944,9 +1063,9 @@ fn override_for_an_unknown_rule_warns_and_still_detects() {
     .unwrap();
 
     let mut session = env.detected();
-    assert_eq!(session.rules.error, None);
-    assert_eq!(session.rules.warnings.len(), 1);
-    assert!(session.rules.warnings[0].contains("no-such-rule"));
+    assert_eq!(session.rules.blocked(), None);
+    assert_eq!(session.rules.warnings().len(), 1);
+    assert!(session.rules.warnings()[0].contains("no-such-rule"));
     assert_eq!(session.candidates, plain.candidates);
     assert!(session.review(&env.platform).is_ok());
 }
@@ -956,28 +1075,32 @@ fn edit_saves_the_file_and_detects_again_without_scanning() {
     let env = Env::new();
     let mut session = env.detected();
     assert!(!checked_paths(&session).is_empty());
-    let tree = session.result.tree.clone();
+    let tree = session.scan.tree.clone();
     // Created after the scan: only a new scan could see it.
     let later = "Library/Caches/com.example.later";
     fs::create_dir(session.home.join(later)).unwrap();
     fs::write(session.home.join(later).join("blob"), b"new").unwrap();
 
-    let choose = |choice| Edit::Risk {
-        rule_id: "app-caches".into(),
-        choice,
-    };
-    session.edit_rules(&choose(Some(High))).unwrap();
+    let rule = || "app-caches".to_string();
+    session
+        .edit_rules(&RuleEdit::SetRisk {
+            rule: rule(),
+            risk: High,
+        })
+        .unwrap();
 
     assert_eq!(risk_at(&session, CACHE_A), High);
     assert_eq!(risk_at(&session, CACHE_B), High);
     assert!(!has(&session, later));
-    assert_eq!(session.result.tree, tree);
+    assert_eq!(session.scan.tree, tree);
     assert!(checked_paths(&session).is_empty());
     let saved = UserRules::load(&env.rules_path()).unwrap();
     assert_eq!(saved.overrides(), [("app-caches".to_string(), High)]);
 
     // Back to Default: the override is gone from the file and the risk is the rule's own.
-    session.edit_rules(&choose(None)).unwrap();
+    session
+        .edit_rules(&RuleEdit::ClearRisk { rule: rule() })
+        .unwrap();
     assert_eq!(risk_at(&session, CACHE_A), Low);
     assert!(UserRules::load(&env.rules_path()).unwrap().is_empty());
     // The selection is cleared by an edit, not put back to the defaults of a fresh scan.
@@ -991,11 +1114,13 @@ fn edit_during_a_review_drops_the_review() {
     session.review(&env.platform).unwrap();
 
     session
-        .edit_rules(&Edit::AddIgnore("~/Library/Caches/com.example.a".into()))
+        .edit_rules(&RuleEdit::Ignore {
+            path: "~/Library/Caches/com.example.a".into(),
+        })
         .unwrap();
 
     assert_eq!(session.stage, Stage::List);
-    assert!(session.confirm(&env.platform).is_err());
+    assert!(confirm(&mut session, &env.platform).is_err());
     assert!(env.platform.trashed.borrow().is_empty());
 }
 
@@ -1018,7 +1143,9 @@ fn never_clean_this_ignores_the_candidate_in_home_relative_form() {
 
     // Removing the entry in Settings brings the candidate back.
     session
-        .edit_rules(&Edit::RemoveIgnore("~/Library/Caches/com.example.a".into()))
+        .edit_rules(&RuleEdit::Unignore {
+            path: "~/Library/Caches/com.example.a".into(),
+        })
         .unwrap();
     assert!(has(&session, CACHE_A));
 }
@@ -1040,53 +1167,74 @@ fn failed_save_leaves_the_session_and_the_file_unchanged() {
     let dir = env.side_dir.path();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
     let ignored = session.never_clean(index_of(&session, CACHE_A));
-    let raised = session.edit_rules(&Edit::Risk {
-        rule_id: "app-caches".into(),
-        choice: Some(High),
+    let raised = session.edit_rules(&RuleEdit::SetRisk {
+        rule: "app-caches".into(),
+        risk: High,
     });
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(ignored.unwrap_err().contains("Could not save"));
-    assert!(raised.unwrap_err().contains("Could not save"));
+    for refused in [ignored, raised] {
+        assert!(
+            matches!(refused, Err(EditError::Rule(RuleEditError::Save(_)))),
+            "{refused:?}"
+        );
+    }
     assert_eq!(session.candidates, candidates);
     assert_eq!(checked_paths(&session), checked);
     assert_eq!(session.rules.list(), rules);
     assert_eq!(session.rules.ignores(), ["~/Library/Logs"]);
     assert!(session.rules.overrides().is_empty());
-    assert_eq!(session.rules.error, None);
+    assert_eq!(session.rules.blocked(), None);
     assert_eq!(fs::read_to_string(env.rules_path()).unwrap(), text);
+}
+
+#[test]
+fn rule_filter_is_released_when_its_rule_has_no_candidates_left() {
+    let env = Env::new();
+    let mut session = env.detected();
+    let index = index_of(&session, CACHE_A);
+    let rule = session.candidates[index].rule_id.clone();
+    let others: Vec<usize> = (0..session.candidates.len())
+        .filter(|&i| session.candidates[i].rule_id == rule && i != index)
+        .collect();
+    session.toggle_rule(&rule);
+    session.set_min_size(1);
+    session.set_include_not_regenerable(true);
+
+    // Still has candidates after one is ignored: the chip stays in the filter.
+    session.never_clean(index).unwrap();
+    assert_eq!(
+        session.filter().rules.len(),
+        usize::from(!others.is_empty())
+    );
+    for _ in 0..others.len() {
+        let next = session
+            .candidates
+            .iter()
+            .position(|candidate| candidate.rule_id == rule)
+            .expect("one candidate of the rule goes with each ignore");
+        session.never_clean(next).unwrap();
+    }
+    assert!(session.candidates.iter().all(|c| c.rule_id != rule));
+    // The rule is gone from the list, and so is its chip: the filter is not left on a rule
+    // nobody can switch off. The rest of the filter is kept.
+    assert!(session.filter().rules.is_empty());
+    assert_eq!(session.filter().min_size, 1);
+    assert!(session.filter().include_not_regenerable);
 }
 
 #[test]
 fn user_file_is_applied_to_a_scan_opened_from_the_cache() {
     let env = Env::new();
-    let home = env.home();
-    let scan = || {
-        scanned(
-            home.clone(),
-            home.clone(),
-            env.db(),
-            cache_dir(&env),
-            env.rules_path(),
-            scan_home(&env),
-            false,
-        )
-    };
-    let reopen = || {
-        let dirs = (env.db(), cache_dir(&env), env.rules_path());
-        match open(home.clone(), home.clone(), dirs.0, dirs.1, dirs.2) {
-            Opened::Cached(session) => *session,
-            Opened::NeedsScan => panic!("expected the saved scan"),
-        }
-    };
-    let fresh = scan();
+    let reopen = || env.reopened().expect("expected the saved scan");
+    let fresh = env.detected();
     assert_eq!(risk_at(&fresh, CACHE_A), Low);
     assert!(has(&fresh, CACHE_B));
 
     // Written after the scan was saved; the saved scan holds the tree, not the candidates.
     fs::write(env.rules_path(), RAISE_A_IGNORE_B).unwrap();
     let cached = reopen();
-    assert!(cached.from_cache);
+    assert!(cached.scan.from_saved);
     assert_eq!(risk_at(&cached, CACHE_A), High);
     assert!(!has(&cached, CACHE_B));
 
@@ -1094,5 +1242,5 @@ fn user_file_is_applied_to_a_scan_opened_from_the_cache() {
     fs::write(env.rules_path(), "[[override]]\nrule = 1\n").unwrap();
     assert_blocked(&mut reopen(), &env);
     // And a fresh scan is blocked the same way.
-    assert_blocked(&mut scan(), &env);
+    assert_blocked(&mut env.detected(), &env);
 }

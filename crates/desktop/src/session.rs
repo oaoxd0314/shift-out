@@ -1,20 +1,23 @@
-//! One scan and everything done with it: junk selection, the dry-run review, the confirmed
-//! cleanup and the stale state afterwards. No UI types; the platform is always a parameter.
+//! One scan on screen and everything done with it: the filter, the checkboxes, the dry-run
+//! review, the confirmed cleanup and the stale state afterwards. No UI types; the platform is
+//! always a parameter.
+//!
+//! Every decision is the core's (`shift_out_core::app`): what may be checked, what a filter
+//! selects, how the rules file is loaded and edited, when a saved scan is forgotten. This
+//! module only keeps the state the screen needs between two clicks.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
+use shift_out_core::app::{
+    self, DataPaths, EditOutcome, Exclusion, Filter, IgnorePathError, RuleEdit, RuleEditError,
+    Rules, Scan,
+};
 use shift_out_core::cleaner;
 use shift_out_core::model::{
-    CleanupPlan, CleanupReport, CleanupStrategy, FileTree, ItemOutcome, JunkCandidate,
-    Regenerability, RiskLevel,
+    CleanupPlan, CleanupReport, FileTree, ItemOutcome, JunkCandidate, RiskLevel,
 };
 use shift_out_core::platform::{DiskUsage, Platform};
-use shift_out_core::scanner::ScanResult;
 use shift_out_core::storage::History;
-use shift_out_core::storage::scan_cache::{self, CachedScan};
-
-use crate::rules::{self, Edit, Rules};
 
 pub const RISKS: [RiskLevel; 4] = [
     RiskLevel::Low,
@@ -22,6 +25,15 @@ pub const RISKS: [RiskLevel; 4] = [
     RiskLevel::High,
     RiskLevel::Protected,
 ];
+
+/// What the Review screen has to warn about before the confirm button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Warnings {
+    /// `Selection::includes_high` of the reviewed selection.
+    pub includes_high: bool,
+    /// How many reviewed items cannot be regenerated.
+    pub not_regenerable: usize,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
@@ -31,6 +43,15 @@ pub enum Stage {
     Review {
         plan: CleanupPlan,
         report: CleanupReport,
+        warnings: Warnings,
+    },
+    /// The real run of the reviewed plan is in progress on another thread. `report` is still
+    /// the dry run, kept so the screen can go on listing the items.
+    Cleaning {
+        report: CleanupReport,
+        warnings: Warnings,
+        /// Items the dry run said would be moved.
+        count: usize,
     },
     /// The real run happened.
     Done {
@@ -40,26 +61,32 @@ pub enum Stage {
     },
 }
 
+/// Why a change to the rules file was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    /// A cleanup is running; the rules do not change under it.
+    CleanupRunning,
+    Rule(RuleEditError),
+    Path(IgnorePathError),
+}
+
 pub struct Session {
     /// Expands `~` in the junk rules.
     pub home: PathBuf,
     /// Scan root; also the only place a cleanup may touch.
     pub root: PathBuf,
-    db: PathBuf,
-    pub result: ScanResult,
+    paths: DataPaths,
+    pub scan: Scan,
     /// Sorted by size, largest first.
     pub candidates: Vec<JunkCandidate>,
     checked: Vec<bool>,
+    /// The Junk Inspector's filter: size step, rule chips and the "cannot be regenerated"
+    /// opt-in. Its risk part stays `Any`; a risk chip supplies the level when it is clicked.
+    filter: Filter,
     pub stage: Stage,
     stale: bool,
     /// Set when a report could not be written to the history database.
     pub history_error: Option<String>,
-    /// When the scan ran; earlier than this launch if it was loaded from the scan cache.
-    pub scanned_at: SystemTime,
-    /// True when the scan was loaded from the scan cache instead of run in this launch.
-    pub from_cache: bool,
-    /// Where this root's scan is persisted, if anywhere.
-    cache_dir: Option<PathBuf>,
     /// Set when the saved scan could not be written or deleted.
     pub cache_error: Option<String>,
     /// The rules `candidates` were detected with. While they are blocked there are no
@@ -67,187 +94,158 @@ pub struct Session {
     pub rules: Rules,
 }
 
-/// What `open` found for a root that nobody explicitly asked to rescan.
-pub enum Opened {
-    /// A saved scan: show it, do not scan.
-    Cached(Box<Session>),
-    /// Nothing usable is saved; only a scan can produce a session.
-    NeedsScan,
-}
-
-/// Looks for a saved scan of `root`. Junk candidates are detected again from the saved tree
-/// with the rules file as it is now, never stored. Reads a large file: call it off the main
-/// thread.
-pub fn open(
-    home: PathBuf,
-    root: PathBuf,
-    db: PathBuf,
-    cache_dir: PathBuf,
-    rules_path: PathBuf,
-) -> Opened {
-    let Ok(Some(cached)) = scan_cache::load(&cache_dir, &root) else {
-        return Opened::NeedsScan;
-    };
-    let result = ScanResult {
-        tree: cached.tree,
-        errors: cached.errors,
-        complete: cached.complete,
-    };
-    let mut session = Session::new(home, root, db, result, rules_path);
-    session.scanned_at = cached.scanned_at;
-    session.from_cache = true;
-    session.cache_dir = Some(cache_dir);
-    Opened::Cached(Box::new(session))
-}
-
-/// The end of a scan, still off the main thread: saves it, replacing the saved scan of the
-/// same root, and builds the session. A cancelled scan is not saved.
-pub fn scanned(
-    home: PathBuf,
-    root: PathBuf,
-    db: PathBuf,
-    cache_dir: PathBuf,
-    rules_path: PathBuf,
-    result: ScanResult,
-    cancelled: bool,
-) -> Session {
-    let cached = CachedScan {
-        tree: result.tree,
-        errors: result.errors,
-        complete: result.complete,
-        scanned_at: SystemTime::now(),
-    };
-    let cache_error = match cancelled {
-        true => None,
-        false => scan_cache::save(&cache_dir, &cached)
-            .err()
-            .map(|err| format!("Could not save this scan for the next launch: {err}")),
-    };
-    let result = ScanResult {
-        tree: cached.tree,
-        errors: cached.errors,
-        complete: cached.complete,
-    };
-    let mut session = Session::new(home, root, db, result, rules_path);
-    session.scanned_at = cached.scanned_at;
-    session.cache_dir = Some(cache_dir);
-    session.cache_error = cache_error;
-    session
-}
-
 pub fn bytes_of(candidate: &JunkCandidate) -> u64 {
-    candidate.estimated_reclaimable_bytes.unwrap_or(0)
+    app::reclaimable_bytes(candidate)
 }
 
-/// Why a candidate can never be selected, or `None` if it can.
-/// Selectable = moved to the Trash by this version, and Low or Medium risk.
-pub fn blocked(candidate: &JunkCandidate) -> Option<&'static str> {
-    match (candidate.risk, candidate.cleanup_strategy) {
-        (RiskLevel::Protected, _) => Some("Protected: this tool never cleans it."),
-        (_, CleanupStrategy::InspectOnly) => {
-            Some("Inspect only: shown so you can see it, not cleaned by this tool.")
+fn sort(candidates: &mut [JunkCandidate]) {
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(bytes_of(candidate)));
+}
+
+/// The real run of one reviewed plan, to be executed off the main thread. Only
+/// `Session::begin_cleanup` makes one, and running it consumes it.
+#[derive(Debug)]
+pub struct CleanupJob {
+    plan: CleanupPlan,
+    root: PathBuf,
+    home: PathBuf,
+    paths: DataPaths,
+}
+
+/// What a finished `CleanupJob` hands back to its session.
+#[derive(Debug)]
+pub struct CleanupOutcome {
+    report: CleanupReport,
+    available_delta: Option<i128>,
+    history_error: Option<String>,
+    cache_error: Option<String>,
+}
+
+fn record(db: &Path, report: &CleanupReport) -> Option<String> {
+    let recorded = History::open(db).and_then(|history| history.record(report));
+    recorded.err().map(|err| err.to_string())
+}
+
+impl CleanupJob {
+    /// Moves the plan's items to the Trash. The report is recorded and the saved scan is
+    /// forgotten here, right after the run and before anything is handed back.
+    pub fn run(self, platform: &dyn Platform) -> CleanupOutcome {
+        let before = platform.disk_usage(&self.root).ok();
+        let report = cleaner::execute(&self.plan, platform, &self.root, &self.home, false);
+        let history_error = record(&self.paths.history_db, &report);
+        let cache_error = app::forget_saved_scan_after(&report, &self.paths, &self.root);
+        let after = platform.disk_usage(&self.root).ok();
+        let available_delta = before
+            .zip(after)
+            .map(|(before, after)| after.available_bytes as i128 - before.available_bytes as i128);
+        CleanupOutcome {
+            report,
+            available_delta,
+            history_error,
+            cache_error,
         }
-        (_, CleanupStrategy::ManagedOperation(_)) => {
-            Some("Managed by its own tool, which this version does not run.")
-        }
-        (_, CleanupStrategy::PermanentDelete) => {
-            Some("Permanent delete is not run by this version.")
-        }
-        (RiskLevel::High, _) => Some("High risk: this tool never selects it."),
-        (RiskLevel::Low | RiskLevel::Medium, CleanupStrategy::MoveToTrash) => None,
     }
 }
 
-/// Checked without the user doing anything: low risk, trashable, and not irreplaceable.
-fn checked_by_default(candidate: &JunkCandidate) -> bool {
-    blocked(candidate).is_none()
-        && candidate.risk == RiskLevel::Low
-        && candidate.regenerability != Regenerability::NotRegenerable
-}
-
 impl Session {
-    /// Detects junk in `result` with the built-in rules and the user's file at `rules_path`,
-    /// read now. Every session is built here, so the file is applied to every detection.
-    pub fn new(
-        home: PathBuf,
-        root: PathBuf,
-        db: PathBuf,
-        result: ScanResult,
-        rules_path: PathBuf,
-    ) -> Session {
-        let rules = Rules::load(rules_path);
-        let candidates = rules.detect(&result.tree, &home);
-        Session::with_candidates(home, root, db, result, candidates, rules)
+    /// Detects junk in `scan` with the built-in rules and the user's file, read now. Every
+    /// session is built here, so the file is applied to every detection. Reads files and
+    /// walks the tree: call it off the main thread.
+    pub fn new(home: PathBuf, root: PathBuf, paths: DataPaths, scan: Scan) -> Session {
+        let rules = Rules::load(&paths.rules_file);
+        let candidates = rules.detect(&scan.tree, &home);
+        Session::with_candidates(home, root, paths, scan, candidates, rules)
     }
 
     pub fn with_candidates(
         home: PathBuf,
         root: PathBuf,
-        db: PathBuf,
-        result: ScanResult,
+        paths: DataPaths,
+        scan: Scan,
         mut candidates: Vec<JunkCandidate>,
         rules: Rules,
     ) -> Session {
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(bytes_of(candidate)));
-        let checked = candidates.iter().map(checked_by_default).collect();
+        sort(&mut candidates);
+        let mut checked = vec![false; candidates.len()];
+        for index in app::select(&candidates, &Filter::default_for_clean()).selected {
+            checked[index] = true;
+        }
         Session {
             home,
             root,
-            db,
-            result,
+            paths,
+            cache_error: scan.cache_error.clone(),
+            scan,
             candidates,
             checked,
+            filter: Filter::listing(),
             stage: Stage::List,
             stale: false,
             history_error: None,
-            scanned_at: SystemTime::now(),
-            from_cache: false,
-            cache_dir: None,
-            cache_error: None,
             rules,
         }
     }
 
     /// Detects again in the tree already in memory, after the rules changed. The candidates
-    /// are different ones now, so nothing stays checked and a review in progress is dropped.
-    /// After a real cleanup the tree is out of date and is left alone until the rescan.
+    /// are different ones now, so nothing stays checked, a review in progress is dropped and
+    /// rule chips of rules without candidates are released. After a real cleanup the tree is
+    /// out of date and is left alone until the rescan.
     fn redetect(&mut self) {
         if self.stale {
             return;
         }
-        self.candidates = self.rules.detect(&self.result.tree, &self.home);
-        self.candidates
-            .sort_by_key(|candidate| std::cmp::Reverse(bytes_of(candidate)));
+        self.candidates = self.rules.detect(&self.scan.tree, &self.home);
+        sort(&mut self.candidates);
         self.checked = vec![false; self.candidates.len()];
+        let candidates = &self.candidates;
+        self.filter
+            .rules
+            .retain(|id| candidates.iter().any(|c| &c.rule_id == id));
         self.stage = Stage::List;
     }
 
+    fn cleaning(&self) -> bool {
+        matches!(self.stage, Stage::Cleaning { .. })
+    }
+
     /// Saves one change to the rules file, then detects again. Does not scan. If the change
-    /// cannot be saved, nothing changes.
-    pub fn edit_rules(&mut self, edit: &Edit) -> Result<(), String> {
-        self.rules.apply(edit)?;
-        self.redetect();
+    /// cannot be saved, nothing changes. Refused while a cleanup is running.
+    pub fn edit_rules(&mut self, edit: &RuleEdit) -> Result<(), EditError> {
+        if self.cleaning() {
+            return Err(EditError::CleanupRunning);
+        }
+        let outcome = self.rules.apply(edit).map_err(EditError::Rule)?;
+        if outcome != EditOutcome::Unchanged {
+            self.redetect();
+        }
         Ok(())
     }
 
     /// "Never clean this": puts the candidate's path on the ignore list.
-    pub fn never_clean(&mut self, index: usize) -> Result<(), String> {
+    pub fn never_clean(&mut self, index: usize) -> Result<(), EditError> {
         let Some(candidate) = self.candidates.get(index) else {
             return Ok(());
         };
-        let path = rules::ignore_form(&candidate.path, &self.home);
-        self.edit_rules(&Edit::AddIgnore(path))
+        // Candidate paths are absolute, so the directory to resolve against is never used.
+        let path =
+            app::ignore_form(&candidate.path, &self.home, &self.home).map_err(EditError::Path)?;
+        self.edit_rules(&RuleEdit::Ignore { path })
     }
 
     /// Reads the rules file again (it may have been edited by hand) and detects again.
-    pub fn reload_rules(&mut self) {
-        self.rules = Rules::load(self.rules.path.clone());
+    /// Refused while a cleanup is running.
+    pub fn reload_rules(&mut self) -> Result<(), EditError> {
+        if self.cleaning() {
+            return Err(EditError::CleanupRunning);
+        }
+        self.rules = Rules::load(self.rules.path());
         self.redetect();
+        Ok(())
     }
 
     /// Why nothing may be cleaned, when the rules could not be built.
     fn rules_blocked(&self) -> Result<(), String> {
-        match &self.rules.error {
+        match self.rules.blocked() {
             Some(error) => Err(format!(
                 "Cleaning is blocked until the rules file is fixed: {error}"
             )),
@@ -256,7 +254,7 @@ impl Session {
     }
 
     pub fn tree(&self) -> &FileTree {
-        &self.result.tree
+        &self.scan.tree
     }
 
     /// Allocated bytes this scan saw.
@@ -271,40 +269,103 @@ impl Session {
         used.saturating_sub(self.covered())
     }
 
-    /// True once a real cleanup ran: the scan no longer describes the disk.
+    /// True once a real cleanup started: the scan no longer describes the disk.
     pub fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    /// True while the real run is in progress.
+    pub fn is_cleaning(&self) -> bool {
+        self.cleaning()
+    }
+
+    // --- filter and checkboxes ---
+
+    pub fn filter(&self) -> &Filter {
+        &self.filter
+    }
+
+    /// The size step: rows below it are not shown and no chip acts on them.
+    pub fn set_min_size(&mut self, bytes: u64) {
+        self.filter.min_size = bytes;
+    }
+
+    /// Adds the rule to the rule filter, or takes it out again.
+    pub fn toggle_rule(&mut self, id: &str) {
+        match self.filter.rules.iter().position(|rule| rule == id) {
+            Some(at) => {
+                self.filter.rules.remove(at);
+            }
+            None => self.filter.rules.push(id.to_string()),
+        }
+    }
+
+    /// "All rules".
+    pub fn clear_rule_filter(&mut self) {
+        self.filter.rules.clear();
+    }
+
+    fn selecting(&self) -> bool {
+        self.stage == Stage::List && !self.stale
+    }
+
+    /// The "Include items that cannot be regenerated" opt-in. Turning it off unchecks what
+    /// only it made checkable. Does nothing outside the list stage or once the scan is stale.
+    pub fn set_include_not_regenerable(&mut self, on: bool) {
+        if !self.selecting() {
+            return;
+        }
+        self.filter.include_not_regenerable = on;
+        for index in 0..self.candidates.len() {
+            if self.cleanability(index).is_err() {
+                self.checked[index] = false;
+            }
+        }
+    }
+
+    /// Whether the candidate may be checked right now, and if not, why.
+    pub fn cleanability(&self, index: usize) -> Result<(), Exclusion> {
+        app::cleanability(&self.candidates[index], self.filter.include_not_regenerable)
     }
 
     pub fn is_checked(&self, index: usize) -> bool {
         self.checked.get(index).copied().unwrap_or(false)
     }
 
-    /// Flips one checkbox. Does nothing for candidates that are not selectable, outside the
+    /// Flips one checkbox. Does nothing for candidates that may not be cleaned, outside the
     /// list stage, or once the scan is stale.
     pub fn toggle(&mut self, index: usize) {
-        let selectable = self
-            .candidates
-            .get(index)
-            .is_some_and(|c| blocked(c).is_none());
-        if selectable && self.stage == Stage::List && !self.stale {
+        if index < self.candidates.len() && self.selecting() && self.cleanability(index).is_ok() {
             self.checked[index] = !self.checked[index];
         }
     }
 
-    fn selected(&self) -> Vec<JunkCandidate> {
-        self.candidates
+    /// The checked candidates as the core selects them: a checked flag alone is never enough
+    /// to reach the cleaner. Also says whether a High one is among them.
+    fn selection(&self) -> (Vec<JunkCandidate>, bool) {
+        let picked: Vec<JunkCandidate> = self
+            .candidates
             .iter()
             .zip(&self.checked)
-            // `blocked` again: a checked flag alone is never enough to reach the cleaner.
-            .filter(|(candidate, checked)| **checked && blocked(candidate).is_none())
+            .filter(|(_, checked)| **checked)
             .map(|(candidate, _)| candidate.clone())
-            .collect()
+            .collect();
+        let every = Filter {
+            include_not_regenerable: self.filter.include_not_regenerable,
+            ..Filter::listing()
+        };
+        let selection = app::select(&picked, &every);
+        let selected = selection
+            .selected
+            .iter()
+            .map(|&index| picked[index].clone())
+            .collect();
+        (selected, selection.includes_high)
     }
 
     /// (count, bytes) of the checked candidates.
     pub fn selection_total(&self) -> (usize, u64) {
-        let selected = self.selected();
+        let (selected, _) = self.selection();
         (selected.len(), selected.iter().map(bytes_of).sum())
     }
 
@@ -316,43 +377,72 @@ impl Session {
         })
     }
 
-    pub fn side_effect_of(&self, path: &Path) -> Option<&str> {
+    fn candidate_at(&self, path: &Path) -> Option<&JunkCandidate> {
         self.candidates
             .iter()
             .find(|candidate| candidate.path == path)
+    }
+
+    pub fn side_effect_of(&self, path: &Path) -> Option<&str> {
+        self.candidate_at(path)
             .map(|candidate| candidate.side_effect.as_str())
+    }
+
+    /// True for a candidate that is only cleanable through the "cannot be regenerated" opt-in.
+    pub fn is_not_regenerable(&self, path: &Path) -> bool {
+        self.candidate_at(path).is_some_and(|candidate| {
+            app::cleanability(candidate, false) == Err(Exclusion::NotRegenerable)
+        })
     }
 
     pub fn report(&self) -> Option<&CleanupReport> {
         match &self.stage {
             Stage::List => None,
-            Stage::Review { report, .. } | Stage::Done { report, .. } => Some(report),
+            Stage::Review { report, .. }
+            | Stage::Cleaning { report, .. }
+            | Stage::Done { report, .. } => Some(report),
         }
     }
 
-    fn record(&mut self, report: &CleanupReport) {
-        let recorded = History::open(&self.db).and_then(|history| history.record(report));
-        self.history_error = recorded.err().map(|err| err.to_string());
+    // --- review and cleanup ---
+
+    fn refuse_stale(&self) -> Result<(), String> {
+        if self.cleaning() {
+            return Err("A cleanup is already running.".into());
+        }
+        if self.stale {
+            return Err("This scan is out of date after the last cleanup. Rescan first.".into());
+        }
+        Ok(())
     }
 
     /// The dry run: plans the checked candidates and asks the cleaner what it would do.
     /// Changes nothing on disk.
     pub fn review(&mut self, platform: &dyn Platform) -> Result<(), String> {
         self.rules_blocked()?;
-        if self.stale {
-            return Err("This scan is out of date after the last cleanup. Rescan first.".into());
-        }
+        self.refuse_stale()?;
         if self.stage != Stage::List {
             return Err("A cleanup is already under review.".into());
         }
-        let selected = self.selected();
+        let (selected, includes_high) = self.selection();
         if selected.is_empty() {
             return Err("Nothing is selected.".into());
         }
+        let warnings = Warnings {
+            includes_high,
+            not_regenerable: selected
+                .iter()
+                .filter(|candidate| self.is_not_regenerable(&candidate.path))
+                .count(),
+        };
         let plan = cleaner::plan(self.tree(), &selected);
         let report = cleaner::execute(&plan, platform, &self.root, &self.home, true);
-        self.record(&report);
-        self.stage = Stage::Review { plan, report };
+        self.history_error = record(&self.paths.history_db, &report);
+        self.stage = Stage::Review {
+            plan,
+            report,
+            warnings,
+        };
         Ok(())
     }
 
@@ -362,36 +452,48 @@ impl Session {
         }
     }
 
-    /// The real run of the plan that is under review. Only valid from the review stage, and
-    /// only once per scan: afterwards the session is stale.
-    pub fn confirm(&mut self, platform: &dyn Platform) -> Result<(), String> {
+    /// The confirm of the plan under review: hands out its real run, once. Only valid from
+    /// the review stage. From here on the session is stale and in the cleaning stage until
+    /// `finish_cleanup`; a second call is refused.
+    pub fn begin_cleanup(&mut self) -> Result<CleanupJob, String> {
         self.rules_blocked()?;
-        if self.stale {
-            return Err("This scan is out of date after the last cleanup. Rescan first.".into());
-        }
-        let Stage::Review { plan, .. } = &self.stage else {
+        self.refuse_stale()?;
+        let Stage::Review {
+            plan,
+            report,
+            warnings,
+        } = &self.stage
+        else {
             return Err("Review the cleanup before running it.".into());
         };
-        let before = platform.disk_usage(&self.root).ok();
-        let report = cleaner::execute(plan, platform, &self.root, &self.home, false);
-        let after = platform.disk_usage(&self.root).ok();
-        // Stale and recorded before anything else: the files have already moved.
-        self.stale = true;
-        self.record(&report);
-        // The saved scan describes the disk before this cleanup: the next launch must rescan.
-        if let Some(dir) = &self.cache_dir {
-            self.cache_error = scan_cache::remove(dir, &self.root)
-                .err()
-                .map(|err| format!("Could not delete the saved scan: {err}"));
-        }
-        let available_delta = before
-            .zip(after)
-            .map(|(before, after)| after.available_bytes as i128 - before.available_bytes as i128);
-        self.stage = Stage::Done {
-            report,
-            available_delta,
+        let job = CleanupJob {
+            plan: plan.clone(),
+            root: self.root.clone(),
+            home: self.home.clone(),
+            paths: self.paths.clone(),
         };
-        Ok(())
+        let (count, _) = tally(report, |o| *o == ItemOutcome::WouldTrash);
+        // Stale before the job leaves: files may move from now on.
+        self.stale = true;
+        self.stage = Stage::Cleaning {
+            report: report.clone(),
+            warnings: *warnings,
+            count,
+        };
+        Ok(job)
+    }
+
+    /// Takes the result of the job `begin_cleanup` handed out. Ignored in any other stage.
+    pub fn finish_cleanup(&mut self, outcome: CleanupOutcome) {
+        if !self.cleaning() {
+            return;
+        }
+        self.history_error = outcome.history_error;
+        self.cache_error = outcome.cache_error;
+        self.stage = Stage::Done {
+            report: outcome.report,
+            available_delta: outcome.available_delta,
+        };
     }
 }
 
