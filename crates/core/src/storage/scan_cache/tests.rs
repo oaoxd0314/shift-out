@@ -170,6 +170,121 @@ fn scan_cache_wrong_magic_or_version_is_none() {
 }
 
 #[test]
+fn scan_cache_file_of_the_previous_version_is_none() {
+    let (dir, path, bytes) = saved();
+    // Version 1 was the same layout without the trailing checksum.
+    let mut old = bytes[..bytes.len() - CHECKSUM_BYTES as usize].to_vec();
+    old[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&path, &old).unwrap();
+    assert_eq!(loaded(&dir), None);
+}
+
+#[test]
+fn scan_cache_any_single_changed_byte_is_none() {
+    let (dir, path, bytes) = saved();
+    for at in 0..bytes.len() {
+        for flip in [0x01u8, 0x80, 0xff] {
+            let mut corrupt = bytes.clone();
+            corrupt[at] ^= flip;
+            fs::write(&path, &corrupt).unwrap();
+            assert_eq!(loaded(&dir), None, "byte {at} xor {flip:#04x}");
+        }
+    }
+    fs::write(&path, &bytes).unwrap();
+    assert!(loaded(&dir).is_some());
+}
+
+#[test]
+fn scan_cache_changed_size_with_a_consistent_structure_is_none() {
+    let (dir, path, bytes) = saved();
+    // Node 3 is ...[name length 5]"a.txt"[flags][logical = 1003 as LEB128: eb 07]...
+    let at = bytes
+        .windows(6)
+        .position(|window| window == b"\x05a.txt")
+        .unwrap()
+        + 7;
+    assert_eq!(bytes[at..at + 2], [0xeb, 0x07]);
+    let mut corrupt = bytes.clone();
+    corrupt[at] = 0xea;
+    fs::write(&path, &corrupt).unwrap();
+    assert_eq!(loaded(&dir), None);
+
+    // Without the checksum the same file decodes: only the checksum catches this.
+    let decoded = decode(&mut &corrupt[..], corrupt.len() as u64, Path::new(ROOT));
+    assert_eq!(decoded.unwrap().0.tree.nodes[3].logical_size, 1002);
+}
+
+#[test]
+fn scan_cache_prune_removes_caches_of_missing_roots_and_stray_temp_files_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+    let scan_of = |root: &Path| {
+        let mut scan = sample();
+        scan.tree.root_path = root.to_path_buf();
+        scan
+    };
+    let present = roots.path().join("present");
+    let gone = roots.path().join("gone");
+    fs::create_dir(&present).unwrap();
+    save(dir.path(), &scan_of(&present)).unwrap();
+    save(dir.path(), &scan_of(&gone)).unwrap();
+    let kept = file_path(dir.path(), &present);
+    let valid = fs::read(&kept).unwrap();
+
+    // A temp file a crashed save left behind: a prefix of a real cache.
+    let stray_tmp = dir.path().join("0123456789abcdef.scan.4242.tmp");
+    fs::write(&stray_tmp, &valid[..valid.len() / 2]).unwrap();
+    // A cache of another format version.
+    let old_version = dir.path().join("00000000000000aa.scan");
+    let mut old = valid.clone();
+    old[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&old_version, &old).unwrap();
+
+    // Things that are not ours, or that cannot be identified, whatever they are called.
+    let foreign_scan = dir.path().join("foreign.scan");
+    let foreign_tmp = dir.path().join("foreign.tmp");
+    let empty_tmp = dir.path().join("empty.tmp");
+    let unrelated = dir.path().join("history.db");
+    let magic_without_suffix = dir.path().join("notes.txt");
+    let truncated = dir.path().join("00000000000000bb.scan");
+    let subdir = dir.path().join("nested.scan");
+    fs::write(&foreign_scan, b"not a cache at all").unwrap();
+    fs::write(&foreign_tmp, b"someone else's temp file").unwrap();
+    fs::write(&empty_tmp, b"").unwrap();
+    fs::write(&unrelated, b"SQLite format 3\0").unwrap();
+    fs::write(&magic_without_suffix, &valid).unwrap();
+    fs::write(&truncated, &valid[..14]).unwrap();
+    fs::create_dir(&subdir).unwrap();
+    // A symlink named like a cache, pointing at a cache whose root is gone.
+    let outside = roots.path().join("outside.scan");
+    fs::copy(file_path(dir.path(), &gone), &outside).unwrap();
+    let link = dir.path().join("00000000000000cc.scan");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    assert_eq!(prune(dir.path()).unwrap(), 3);
+
+    assert!(!file_path(dir.path(), &gone).exists());
+    assert!(!stray_tmp.exists());
+    assert!(!old_version.exists());
+    assert_eq!(load(dir.path(), &present).unwrap(), Some(scan_of(&present)));
+    for left in [
+        &foreign_scan,
+        &foreign_tmp,
+        &empty_tmp,
+        &unrelated,
+        &magic_without_suffix,
+        &truncated,
+        &subdir,
+        &outside,
+    ] {
+        assert!(left.exists(), "{left:?} must be left alone");
+    }
+    assert!(link.symlink_metadata().is_ok());
+    assert_eq!(prune(dir.path()).unwrap(), 0);
+    assert_eq!(prune(&dir.path().join("absent")).unwrap(), 0);
+}
+
+#[test]
 fn scan_cache_truncated_at_any_length_is_none() {
     let (dir, path, bytes) = saved();
     for len in 0..bytes.len() {

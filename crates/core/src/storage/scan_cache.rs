@@ -8,10 +8,12 @@
 //! magic[8] version:u32le complete:u8 scanned_at root_path node_count
 //! node*   = parent+1 (0 = none) name flags logical allocated [mtime] [device inode]
 //! error_count error* = path kind:u8 message
-//! end[4]
+//! end[4] checksum:u64le
 //! ```
 //!
 //! Node ids are not stored: a node's id is its position. `children_index` is rebuilt on load.
+//! The checksum is FNV-1a 64 over every byte before it. It catches accidental corruption (any
+//! change confined to one byte always changes it); it is not a defence against tampering.
 //! Any change to this layout must bump `VERSION`; a file with another version is ignored.
 
 use std::ffi::OsString;
@@ -29,8 +31,9 @@ use crate::model::{FileIdentity, FileKind, FileNode, FileTree, NodeId, ScanError
 mod tests;
 
 const MAGIC: [u8; 8] = *b"SHOUTSCN";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const END: [u8; 4] = *b"END\n";
+const CHECKSUM_BYTES: u64 = 8;
 /// Longest name, path or message accepted in either direction.
 const MAX_BYTES: u64 = 1 << 20;
 const IO_BUFFER: usize = 256 * 1024;
@@ -50,16 +53,57 @@ pub struct CachedScan {
     pub scanned_at: SystemTime,
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a 64: stable across builds, unlike the std hasher.
+fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Hashes what passes through: everything written, or the first `left` bytes read.
+struct Hashed<T> {
+    inner: T,
+    hash: u64,
+    left: u64,
+}
+
+impl<T> Hashed<T> {
+    fn new(inner: T, left: u64) -> Self {
+        Hashed {
+            inner,
+            hash: FNV_OFFSET,
+            left,
+        }
+    }
+}
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hash = fnv1a(self.hash, &buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        let hashed = (read as u64).min(self.left) as usize;
+        self.hash = fnv1a(self.hash, &buf[..hashed]);
+        self.left -= hashed as u64;
+        Ok(read)
+    }
+}
+
 /// Where the cache of `root` lives inside `dir`. The name is a hash of the root path.
 pub fn file_path(dir: &Path, root: &Path) -> PathBuf {
-    // FNV-1a: stable across builds, unlike the std hasher.
-    let hash = root
-        .as_os_str()
-        .as_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+    let hash = fnv1a(FNV_OFFSET, root.as_os_str().as_bytes());
     dir.join(format!("{hash:016x}.scan"))
 }
 
@@ -79,8 +123,9 @@ pub fn save(dir: &Path, scan: &CachedScan) -> Result<(), StorageError> {
     Ok(written?)
 }
 
-/// `Ok(None)` when there is no usable cache for `root`: no file, another format version, or
-/// content that does not decode to a consistent tree of exactly that root.
+/// `Ok(None)` when there is no usable cache for `root`: no file, another format version, a
+/// checksum that does not match, or content that does not decode to a consistent tree of
+/// exactly that root.
 pub fn load(dir: &Path, root: &Path) -> Result<Option<CachedScan>, StorageError> {
     let file = match File::open(file_path(dir, root)) {
         Ok(file) => file,
@@ -88,8 +133,13 @@ pub fn load(dir: &Path, root: &Path) -> Result<Option<CachedScan>, StorageError>
         Err(err) => return Err(err.into()),
     };
     let len = file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(IO_BUFFER, file);
-    Ok(decode(&mut reader, len, root).ok())
+    let hashed = Hashed::new(file, len.saturating_sub(CHECKSUM_BYTES));
+    let mut reader = BufReader::with_capacity(IO_BUFFER, hashed);
+    // `decode` reads to the end of the file, so by then every byte has been hashed.
+    Ok(match decode(&mut reader, len, root) {
+        Ok((scan, checksum)) if checksum == reader.get_ref().hash => Some(scan),
+        _ => None,
+    })
 }
 
 /// Deletes the cache of `root`. Not an error when there is none.
@@ -98,6 +148,58 @@ pub fn remove(dir: &Path, root: &Path) -> Result<(), StorageError> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
+}
+
+/// Deletes what `dir` no longer needs and returns how many files went: caches whose recorded
+/// root no longer exists, caches of another format version, and temp files a `save` left
+/// behind. Only regular files named `*.scan` or `*.tmp` that start with the magic are
+/// considered; anything else is left alone, and so is a cache whose header cannot be read or
+/// whose root cannot be checked. Not to be run while a `save` into `dir` is in progress.
+pub fn prune(dir: &Path) -> Result<usize, StorageError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let is_tmp = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("tmp") => true,
+            Some("scan") => false,
+            _ => continue,
+        };
+        if !entry.file_type()?.is_file() || !is_stale(&path, is_tmp).unwrap_or(false) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(removed)
+}
+
+/// Whether `prune` should delete this file. An error means it could not be identified.
+fn is_stale(path: &Path, is_tmp: bool) -> io::Result<bool> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Ok(false);
+    }
+    if is_tmp {
+        return Ok(true);
+    }
+    let mut version = [0u8; 4];
+    reader.read_exact(&mut version)?;
+    if u32::from_le_bytes(version) != VERSION {
+        return Ok(true);
+    }
+    let (_, _, root) = get_header(&mut reader)?;
+    Ok(!root.try_exists()?)
 }
 
 /// The shape the scanner produces and `decode` rebuilds: ids are positions, node 0 is the
@@ -149,9 +251,14 @@ fn write_file(path: &Path, scan: &CachedScan) -> io::Result<()> {
         .open(path)?;
     // `mode` only applies when the file is created; a leftover temp file keeps its own.
     file.set_permissions(Permissions::from_mode(0o600))?;
-    let mut writer = BufWriter::with_capacity(IO_BUFFER, file);
+    let mut writer = BufWriter::with_capacity(IO_BUFFER, Hashed::new(file, 0));
     encode(&mut writer, scan)?;
-    let file = writer.into_inner().map_err(|err| err.into_error())?;
+    let Hashed {
+        inner: mut file,
+        hash,
+        ..
+    } = writer.into_inner().map_err(|err| err.into_error())?;
+    file.write_all(&hash.to_le_bytes())?;
     file.sync_all()
 }
 
@@ -331,7 +438,17 @@ fn get_count(r: &mut impl Read, file_len: u64, min_bytes: u64) -> io::Result<usi
     Ok(count as usize)
 }
 
-fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<CachedScan> {
+/// What follows the magic and version: (complete, scanned_at, root_path).
+fn get_header(r: &mut impl Read) -> io::Result<(bool, SystemTime, PathBuf)> {
+    let complete = get_bool(r)?;
+    let before = get_bool(r)?;
+    let scanned_at = get_time(r, before)?;
+    let root_path = PathBuf::from(OsString::from_vec(get_bytes(r)?));
+    Ok((complete, scanned_at, root_path))
+}
+
+/// The scan and the checksum stored after it; the caller compares that with what it read.
+fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<(CachedScan, u64)> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     let mut version = [0u8; 4];
@@ -339,10 +456,7 @@ fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<CachedSca
     if magic != MAGIC || u32::from_le_bytes(version) != VERSION {
         return Err(invalid("not a scan cache of this version"));
     }
-    let complete = get_bool(r)?;
-    let before = get_bool(r)?;
-    let scanned_at = get_time(r, before)?;
-    let root_path = PathBuf::from(OsString::from_vec(get_bytes(r)?));
+    let (complete, scanned_at, root_path) = get_header(r)?;
     if root_path != root {
         return Err(invalid("cache of another root"));
     }
@@ -420,10 +534,12 @@ fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<CachedSca
 
     let mut end = [0u8; 4];
     r.read_exact(&mut end)?;
+    let mut checksum = [0u8; CHECKSUM_BYTES as usize];
+    r.read_exact(&mut checksum)?;
     if end != END || r.read(&mut [0u8; 1])? != 0 {
         return Err(invalid("missing end marker or trailing bytes"));
     }
-    Ok(CachedScan {
+    let scan = CachedScan {
         tree: FileTree {
             nodes,
             root_id: 0,
@@ -433,5 +549,6 @@ fn decode(r: &mut impl Read, file_len: u64, root: &Path) -> io::Result<CachedSca
         errors,
         complete,
         scanned_at,
-    })
+    };
+    Ok((scan, u64::from_le_bytes(checksum)))
 }

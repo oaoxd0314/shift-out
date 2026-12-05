@@ -20,6 +20,19 @@ fn io_err(path: &Path, source: std::io::Error) -> PlatformError {
     }
 }
 
+/// The `trash` crate percent-encodes a path that is not valid UTF-8 and hands that string to
+/// NSFileManager as a literal path, which names a different file. Such a path is refused, so
+/// what gets trashed is always exactly the path that was given.
+fn require_utf8(path: &Path) -> Result<(), PlatformError> {
+    match path.to_str() {
+        Some(_) => Ok(()),
+        None => Err(PlatformError::Other(format!(
+            "{}: path is not valid UTF-8, refusing to move it to the Trash",
+            path.display()
+        ))),
+    }
+}
+
 impl Platform for MacOs {
     fn disk_usage(&self, path: &Path) -> Result<DiskUsage, PlatformError> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|e| {
@@ -54,9 +67,16 @@ impl Platform for MacOs {
     }
 
     fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError> {
+        // Checked before anything touches the disk.
+        require_utf8(path)?;
         // lstat first: a missing path becomes a plain Io error, and a dangling
         // symlink still counts as existing (the link itself gets trashed).
         std::fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
+        // `trash` resolves the parent directory before building the URL, so the resolved
+        // form has to pass too. A parent that cannot be resolved is left for it to report.
+        if let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok()) {
+            require_utf8(&parent)?;
+        }
         // NSFileManager trashes the item at the path itself (a symlink is moved,
         // not its target) and needs no Finder automation permission.
         let mut ctx = TrashContext::new();
@@ -158,6 +178,38 @@ mod tests {
             MacOs.move_to_trash(&missing),
             Err(PlatformError::Io { .. })
         ));
+    }
+
+    /// Never reaches the Trash: the guard returns before any file system call.
+    #[test]
+    fn move_to_trash_refuses_a_non_utf8_path_and_touches_nothing() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let name = |bytes: &[u8]| dir.path().join(OsString::from_vec(bytes.to_vec()));
+        // What `trash` would have asked NSFileManager for, and what `display` shows.
+        let percent_encoded = name(b"shift-out-test-caf%E9.txt");
+        let lossy = name("shift-out-test-caf\u{fffd}.txt".as_bytes());
+        fs::write(&percent_encoded, b"keep me").unwrap();
+        fs::write(&lossy, b"keep me").unwrap();
+
+        // A missing path is otherwise an Io error, so `Other` shows the guard came first.
+        let result = MacOs.move_to_trash(&name(b"shift-out-test-caf\xe9.txt"));
+        match result {
+            Err(PlatformError::Other(message)) => assert!(message.contains("not valid UTF-8")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // A non-UTF-8 directory above a UTF-8 name is refused the same way.
+        let nested = name(b"shift-out-test-\xff").join("plain.txt");
+        assert!(matches!(
+            MacOs.move_to_trash(&nested),
+            Err(PlatformError::Other(_))
+        ));
+
+        assert_eq!(fs::read(&percent_encoded).unwrap(), b"keep me");
+        assert_eq!(fs::read(&lossy).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

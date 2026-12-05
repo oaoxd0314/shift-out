@@ -14,6 +14,8 @@ use crate::model::{
 mod tests;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// The cancel flag is read once per this many entries, so a huge directory stops promptly.
+const CANCEL_INTERVAL: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
@@ -109,6 +111,26 @@ pub fn scan(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ScanProgress),
 ) -> ScanResult {
+    scan_with(
+        root,
+        opts,
+        cancel,
+        on_progress,
+        PROGRESS_INTERVAL,
+        |_, meta| meta.dev(),
+    )
+}
+
+/// `scan` with the two things a test needs to control: how often progress is reported, and
+/// which device a directory is on (only used to decide whether to enter it).
+fn scan_with(
+    root: &Path,
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ScanProgress),
+    progress_interval: Duration,
+    device_of: fn(&Path, &Metadata) -> u64,
+) -> ScanResult {
     let mut b = Builder {
         nodes: Vec::new(),
         children_index: Vec::new(),
@@ -152,7 +174,7 @@ pub fn scan(
     let mut last_progress = Instant::now();
     let mut current_dir = root.to_path_buf();
 
-    while let Some((dir_id, dir_path)) = pending.pop() {
+    'dirs: while let Some((dir_id, dir_path)) = pending.pop() {
         if cancel.load(Ordering::Relaxed) {
             complete = false;
             break;
@@ -168,7 +190,11 @@ pub fn scan(
                 continue;
             }
         };
-        for entry in entries {
+        for (seen, entry) in entries.enumerate() {
+            if seen % CANCEL_INTERVAL == CANCEL_INTERVAL - 1 && cancel.load(Ordering::Relaxed) {
+                complete = false;
+                break 'dirs;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -189,10 +215,10 @@ pub fn scan(
                 }
             };
             let id = b.push(Some(dir_id), &entry.file_name(), &meta);
-            if meta.is_dir() && (opts.cross_volumes || meta.dev() == root_dev) {
+            if meta.is_dir() && (opts.cross_volumes || device_of(&path, &meta) == root_dev) {
                 pending.push((id, path));
             }
-            if last_progress.elapsed() >= PROGRESS_INTERVAL {
+            if last_progress.elapsed() >= progress_interval {
                 last_progress = Instant::now();
                 on_progress(ScanProgress {
                     scanned_entries: b.nodes.len() as u64,

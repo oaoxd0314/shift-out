@@ -71,6 +71,7 @@ pub fn execute(
 - 唯一會執行的處理方式是 `MoveToTrash`。
 - `ManagedOperation`（Docker、pnpm、npm、simulator、local snapshot、清空垃圾桶）、`InspectOnly`、`PermanentDelete` 的項目一律回報 `NotExecuted`，什麼都不做。選取規則也不會讓這些項目進入 plan。
 - 移到垃圾桶用 NSFileManager，不會跳 Finder 的權限詢問。Finder 的「放回原處」可能無法使用，UI 不承諾可以放回。
+- 路徑不是合法 UTF-8 的項目不會被移到垃圾桶。`trash` crate 會把這種路徑做 percent-encoding 後當成字面路徑交給 NSFileManager，指到的是另一個名字的檔案，所以 `MacOs::move_to_trash` 在任何檔案系統呼叫之前就拒絕它並回傳錯誤；parent 解析 symlink 後的路徑不是合法 UTF-8 時也一樣。Cleaner 把這個錯誤記成該項目的 `Failed`，其他項目照常處理。APFS 不允許建立這種檔名，這條規則是為了其他檔案系統的 volume。
 - 不要求 root，沒有 privileged helper。移不動的項目（例如權限不足）回報 `Failed`。
 - Protected 項目一律拒絕（`Skipped`）。
 - 失敗的操作不自動重試。
@@ -150,6 +151,7 @@ Home 同時以傳入的路徑與解析 symlink 後的路徑比對。
 - 沒有 identity 的項目
 - 父子目錄重疊選取
 - 一個項目失敗不影響其他項目
+- 路徑不是合法 UTF-8 的項目不被移走，名字是它 percent-encoding 結果的檔案不受影響
 - `InspectOnly`、`ManagedOperation`、`PermanentDelete` 不被執行
 - 帶有未知欄位（例如指令）的規則檔被拒絕
 - 用存檔的掃描結果清除時，掃描後被替換的項目被跳過
