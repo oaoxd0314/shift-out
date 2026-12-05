@@ -104,4 +104,4 @@
 - APFS clone 與 snapshot 的可回收容量，公開 API 能拿到多少？
 - 沒有 privileged helper 的情況下，`/Library` 與 `/private/var` 能處理到什麼程度？
 - Signing 與 notarization 怎麼做？
-- 要不要開放使用者自訂規則？
+- ~~要不要開放使用者自訂規則？~~ 已定案：開放。使用者規則檔 `rules.local.toml` 可以 override 內建規則的風險、ignore 路徑、加額外規則，優先於內建規則；見 [junk-detection.md](junk-detection.md) 的「使用者規則檔」。Core 已實作並有測試，CLI 與 Desktop 尚未接上。

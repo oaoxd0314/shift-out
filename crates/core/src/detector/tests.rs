@@ -269,7 +269,10 @@ fn detector_every_builtin_rule_matches_its_target() {
     let machine = fake_machine();
     for rule in RuleSet::builtin().unwrap().rules {
         let id = rule.id.clone();
-        let alone = RuleSet { rules: vec![rule] };
+        let alone = RuleSet {
+            rules: vec![rule],
+            ignores: Vec::new(),
+        };
         let found = run(&machine, &alone);
         assert!(!found.is_empty(), "rule {id} matched nothing");
         assert!(found.iter().all(|c| c.rule_id == id));
@@ -904,4 +907,528 @@ fn detector_managed_strategy_requires_matching_action() {
 
     let unknown = ok.replace("docker_prune", "run_shell");
     assert!(matches!(parse(&unknown), Err(RuleError::Parse { .. })));
+}
+
+// --- user rules file (rules.local.toml) ---
+
+/// `rule()` output rewritten to the user file's `[[rule]]` table name.
+fn user_rule(id: &str, target: &str, risk: &str, strategy: &str) -> String {
+    rule(id, target, risk, strategy)
+        .replace("[[rules]]", "[[rule]]")
+        .replace("[rules.", "[rule.")
+}
+
+/// Write `text` as a user rules file in a temp dir and load it.
+fn load_user(text: &str) -> Result<UserRules, RuleError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.local.toml");
+    std::fs::write(&path, text).unwrap();
+    UserRules::load(&path)
+}
+
+fn with_user(text: &str) -> Result<(RuleSet, Vec<String>), RuleError> {
+    RuleSet::builtin().unwrap().with_user(&load_user(text)?)
+}
+
+fn candidate<'a>(found: &'a [JunkCandidate], path: &str) -> &'a JunkCandidate {
+    found
+        .iter()
+        .find(|c| c.path == Path::new(path))
+        .unwrap_or_else(|| panic!("no candidate at {path}"))
+}
+
+#[test]
+fn detector_user_default_path_is_under_application_support() {
+    assert_eq!(
+        UserRules::default_path(Path::new(HOME)),
+        Path::new("/Users/tester/Library/Application Support/shift-out/rules.local.toml")
+    );
+}
+
+#[test]
+fn detector_user_missing_file_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = UserRules::load(&dir.path().join("rules.local.toml")).unwrap();
+    assert!(user.is_empty());
+    assert!(user.overrides().is_empty());
+    assert!(user.ignores().is_empty());
+
+    let builtin = RuleSet::builtin().unwrap();
+    let (set, warnings) = builtin.clone().with_user(&user).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(
+        run(&fake_machine(), &set),
+        run(&fake_machine(), &builtin),
+        "an empty user file must not change detection"
+    );
+}
+
+#[test]
+fn detector_user_malformed_file_is_an_error() {
+    assert!(matches!(
+        load_user("[[override]\nrule ="),
+        Err(RuleError::Parse { .. })
+    ));
+    assert!(matches!(
+        load_user("[[override]]\nrule = \"pnpm-cache\"\nrisk = \"extreme\"\n"),
+        Err(RuleError::Parse { .. })
+    ));
+    let twice =
+        "[[override]]\nrule = \"a\"\nrisk = \"low\"\n[[override]]\nrule = \"a\"\nrisk = \"high\"\n";
+    assert!(matches!(load_user(twice), Err(RuleError::Invalid(msg)) if msg.contains('a')));
+    for path in ["Library/Caches/x", "~", "~/Library/../Documents"] {
+        let text = format!("[[ignore]]\npath = \"{path}\"\n");
+        assert!(
+            matches!(load_user(&text), Err(RuleError::Invalid(_))),
+            "ignore path {path} was accepted"
+        );
+    }
+}
+
+#[test]
+fn detector_user_override_raises_and_lowers_risk_with_reason() {
+    let pnpm_cache = "/Users/tester/Library/Caches/pnpm";
+    let derived = "/Users/tester/Library/Developer/Xcode/DerivedData";
+    let before = run(&fake_machine(), &RuleSet::builtin().unwrap());
+    assert_eq!(candidate(&before, pnpm_cache).risk, RiskLevel::Low);
+    assert_eq!(candidate(&before, derived).risk, RiskLevel::Medium);
+
+    let (set, warnings) = with_user(
+        r#"
+[[override]]
+rule = "pnpm-cache"
+risk = "high"
+
+[[override]]
+rule = "xcode-derived-data"
+risk = "low"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty());
+    let after = run(&fake_machine(), &set);
+
+    let raised = candidate(&after, pnpm_cache);
+    assert_eq!(raised.rule_id, "pnpm-cache");
+    assert_eq!(raised.risk, RiskLevel::High);
+    assert!(
+        raised
+            .reasons
+            .contains(&"Risk set to High in rules.local.toml".to_string()),
+        "{:?}",
+        raised.reasons
+    );
+
+    let lowered = candidate(&after, derived);
+    assert_eq!(lowered.risk, RiskLevel::Low);
+    assert!(
+        lowered
+            .reasons
+            .contains(&"Risk set to Low in rules.local.toml".to_string())
+    );
+
+    // Rules without an override carry no such line.
+    let untouched = candidate(&after, "/Users/tester/Library/Caches/pip");
+    assert!(untouched.reasons.iter().all(|r| !r.contains("rules.local")));
+}
+
+#[test]
+fn detector_user_override_on_protected_builtin_is_an_error() {
+    let builtin = RuleSet::builtin().unwrap();
+    let protected: Vec<&Rule> = builtin
+        .rules
+        .iter()
+        .filter(|rule| rule.risk == RiskLevel::Protected)
+        .collect();
+    assert!(!protected.is_empty());
+    for rule in protected {
+        for risk in ["low", "protected"] {
+            let text = format!("[[override]]\nrule = \"{}\"\nrisk = \"{risk}\"\n", rule.id);
+            assert!(
+                matches!(with_user(&text), Err(RuleError::Invalid(msg)) if msg.contains(&rule.id)),
+                "override of {} to {risk} was accepted",
+                rule.id
+            );
+        }
+    }
+}
+
+#[test]
+fn detector_user_override_to_protected_works() {
+    let (set, _) =
+        with_user("[[override]]\nrule = \"pnpm-cache\"\nrisk = \"protected\"\n").unwrap();
+    let found = run(&fake_machine(), &set);
+    let c = candidate(&found, "/Users/tester/Library/Caches/pnpm");
+    assert_eq!(c.risk, RiskLevel::Protected);
+    assert!(
+        c.reasons
+            .contains(&"Risk set to Protected in rules.local.toml".to_string())
+    );
+}
+
+#[test]
+fn detector_user_unknown_rule_id_is_a_warning_and_kept_on_save() {
+    let user = load_user("[[override]]\nrule = \"gone-in-v2\"\nrisk = \"high\"\n").unwrap();
+    let builtin = RuleSet::builtin().unwrap();
+    let (set, warnings) = builtin.clone().with_user(&user).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("gone-in-v2"), "{warnings:?}");
+    assert_eq!(run(&fake_machine(), &set), run(&fake_machine(), &builtin));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.local.toml");
+    user.save(&path).unwrap();
+    assert_eq!(
+        UserRules::load(&path).unwrap().overrides(),
+        vec![("gone-in-v2".to_string(), RiskLevel::High)]
+    );
+}
+
+#[test]
+fn detector_user_extra_rule_produces_candidates() {
+    let text = user_rule(
+        "my-tool-cache",
+        r#"path = "~/.mytool/cache""#,
+        "low",
+        "move_to_trash",
+    );
+    let (set, warnings) = with_user(&text).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(set.rules.len(), RuleSet::builtin().unwrap().rules.len() + 1);
+
+    let t = tree(&[
+        ("/Users/tester/.mytool/cache/blob", 70),
+        ("/Users/tester/.mytool/config", 1),
+    ]);
+    let found = run(&t, &set);
+    assert_eq!(paths(&found), ["/Users/tester/.mytool/cache"]);
+    assert_eq!(found[0].rule_id, "my-tool-cache");
+    assert_eq!(found[0].estimated_reclaimable_bytes, Some(70));
+}
+
+#[test]
+fn detector_user_extra_rule_takes_part_in_conflict_resolution() {
+    // A High inspect-only user rule inside a built-in Low `app-caches` child:
+    // the riskier descendant survives and the ancestor is dropped.
+    let text = user_rule(
+        "keep-this",
+        r#"path = "~/Library/Caches/com.example.app/keep""#,
+        "high",
+        "inspect_only",
+    );
+    let (set, _) = with_user(&text).unwrap();
+    let t = tree(&[
+        ("/Users/tester/Library/Caches/com.example.app/keep/a", 5),
+        ("/Users/tester/Library/Caches/com.example.app/other", 7),
+    ]);
+    let found = run(&t, &set);
+    assert_eq!(
+        paths(&found),
+        ["/Users/tester/Library/Caches/com.example.app/keep"]
+    );
+    assert_eq!(found[0].risk, RiskLevel::High);
+}
+
+#[test]
+fn detector_user_extra_rule_rejects_forbidden_targets() {
+    for target in [
+        r#"path = "~/Documents/x""#,
+        r#"path = "/""#,
+        r#"path = "~""#,
+        r#"path = "~/Library/Caches/../../Documents""#,
+        r#"path = "/Library/../etc""#,
+        r#"children_of = "~""#,
+        r#"children_of = "~/Library""#,
+        r#"children_of = "~/Desktop""#,
+    ] {
+        let text = user_rule("bad-rule", target, "low", "move_to_trash");
+        let result = load_user(&text);
+        assert!(
+            matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
+            "{target} was accepted by load"
+        );
+    }
+}
+
+#[test]
+fn detector_user_extra_rule_id_collision_is_an_error() {
+    let colliding = user_rule(
+        "pnpm-cache",
+        r#"path = "~/.mytool/cache""#,
+        "low",
+        "move_to_trash",
+    );
+    assert!(
+        load_user(&colliding).is_ok(),
+        "load cannot know built-in ids"
+    );
+    assert!(
+        matches!(with_user(&colliding), Err(RuleError::Invalid(msg)) if msg.contains("pnpm-cache"))
+    );
+
+    let twice = user_rule("mine", r#"path = "~/.a""#, "low", "move_to_trash")
+        + &user_rule("mine", r#"path = "~/.b""#, "low", "move_to_trash");
+    assert!(matches!(load_user(&twice), Err(RuleError::Invalid(msg)) if msg.contains("mine")));
+}
+
+#[test]
+fn detector_user_rejects_unknown_keys_and_commands() {
+    let base = user_rule(
+        "mine",
+        r#"path = "~/.mytool/cache""#,
+        "low",
+        "move_to_trash",
+    );
+    assert!(load_user(&base).is_ok());
+    for (section, extra) in [
+        ("[rule.cleanup]", "command = \"rm -rf\""),
+        ("[rule.match]", "command = \"rm -rf\""),
+        ("[rule.assessment]", "script = \"x\""),
+        ("enabled = true", "command = \"rm -rf\""),
+    ] {
+        let text = base.replace(section, &format!("{section}\n{extra}"));
+        assert!(
+            matches!(load_user(&text), Err(RuleError::Parse { .. })),
+            "extra field after {section} was accepted"
+        );
+    }
+    for text in [
+        "command = \"rm -rf ~\"\n",
+        "[[rules]]\nid = \"x\"\n",
+        "[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\ncommand = \"x\"\n",
+        "[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\nstrategy = \"move_to_trash\"\n",
+        "[[ignore]]\npath = \"~/x\"\ncommand = \"x\"\n",
+    ] {
+        assert!(
+            matches!(load_user(text), Err(RuleError::Parse { .. })),
+            "accepted: {text}"
+        );
+    }
+}
+
+#[test]
+fn detector_user_ignore_drops_exact_descendant_and_ancestor_but_not_siblings() {
+    let t = tree(&[
+        ("/Users/tester/Library/Caches/JetBrains/IntelliJ/index", 100),
+        ("/Users/tester/Library/Caches/JetBrainsToolbox/x", 40),
+        ("/Users/tester/Library/Caches/com.example.app/data", 30),
+        ("/Users/tester/Library/Logs/JetBrains/idea.log", 20),
+        ("/Users/tester/.cargo/registry/cache/a.crate", 10),
+        ("/Users/tester/.cargo/registry/index/b", 10),
+    ]);
+    let builtin = RuleSet::builtin().unwrap();
+    assert_eq!(
+        paths(&run(&t, &builtin)),
+        [
+            "/Users/tester/Library/Caches/JetBrains",
+            "/Users/tester/Library/Caches/JetBrainsToolbox",
+            "/Users/tester/Library/Caches/com.example.app",
+            "/Users/tester/.cargo/registry",
+            "/Users/tester/Library/Logs/JetBrains",
+        ]
+    );
+    let detect_ignoring = |ignored: &str| {
+        let mut user = UserRules::default();
+        user.add_ignore(ignored).unwrap();
+        let (set, warnings) = builtin.clone().with_user(&user).unwrap();
+        assert!(warnings.is_empty());
+        run(&t, &set)
+    };
+
+    // Exact path, `~` expanded against the home given to `detect`. The sibling whose
+    // name merely shares the prefix (`JetBrainsToolbox`) stays.
+    assert_eq!(
+        paths(&detect_ignoring("~/Library/Caches/JetBrains")),
+        [
+            "/Users/tester/Library/Caches/JetBrainsToolbox",
+            "/Users/tester/Library/Caches/com.example.app",
+            "/Users/tester/.cargo/registry",
+            "/Users/tester/Library/Logs/JetBrains",
+        ]
+    );
+    // Candidates inside the ignored path (absolute form, trailing slash).
+    assert_eq!(
+        paths(&detect_ignoring("/Users/tester/Library/Caches/")),
+        [
+            "/Users/tester/.cargo/registry",
+            "/Users/tester/Library/Logs/JetBrains",
+        ]
+    );
+    // A candidate that is an ancestor of the ignored path, even when that path
+    // is not in the scanned tree.
+    for ignored in [
+        "~/.cargo/registry/cache/a.crate",
+        "~/.cargo/registry/src/not-scanned",
+    ] {
+        assert_eq!(
+            paths(&detect_ignoring(ignored)),
+            [
+                "/Users/tester/Library/Caches/JetBrains",
+                "/Users/tester/Library/Caches/JetBrainsToolbox",
+                "/Users/tester/Library/Caches/com.example.app",
+                "/Users/tester/Library/Logs/JetBrains",
+            ],
+            "ignoring {ignored}"
+        );
+    }
+}
+
+#[test]
+fn detector_user_add_ignore_validates_and_does_not_duplicate() {
+    let mut user = UserRules::default();
+    for bad in [
+        "Library/Caches/x",
+        "./x",
+        "",
+        "~",
+        "~user/x",
+        "~/Library/../Documents",
+        "/tmp/../etc",
+    ] {
+        assert!(
+            matches!(user.add_ignore(bad), Err(RuleError::Invalid(_))),
+            "{bad} was accepted"
+        );
+    }
+    assert!(user.is_empty());
+
+    user.add_ignore("~/Library/Caches/JetBrains").unwrap();
+    user.add_ignore("/Library/Logs/x").unwrap();
+    user.add_ignore("~/Library/Caches/JetBrains").unwrap();
+    assert_eq!(
+        user.ignores(),
+        ["~/Library/Caches/JetBrains", "/Library/Logs/x"]
+    );
+
+    assert!(user.remove_ignore("/Library/Logs/x"));
+    assert!(!user.remove_ignore("/Library/Logs/x"));
+    assert_eq!(user.ignores(), ["~/Library/Caches/JetBrains"]);
+}
+
+#[test]
+fn detector_user_set_risk_replaces_and_clear_risk_reports() {
+    let mut user = UserRules::default();
+    user.set_risk("pnpm-cache", RiskLevel::High);
+    user.set_risk("pip-cache", RiskLevel::Low);
+    user.set_risk("pnpm-cache", RiskLevel::Medium);
+    assert_eq!(
+        user.overrides(),
+        vec![
+            ("pnpm-cache".to_string(), RiskLevel::Medium),
+            ("pip-cache".to_string(), RiskLevel::Low),
+        ]
+    );
+    assert!(!user.is_empty());
+
+    assert!(user.clear_risk("pnpm-cache"));
+    assert!(!user.clear_risk("pnpm-cache"));
+    assert!(!user.clear_risk("never-set"));
+    assert!(user.clear_risk("pip-cache"));
+    assert!(user.is_empty());
+}
+
+#[test]
+fn detector_user_save_then_load_round_trips() {
+    let text = String::from(
+        r#"
+# a comment that save may drop
+[[override]]
+rule = "pnpm-cache"
+risk = "high"
+
+[[override]]
+rule = "gone-in-v2"
+risk = "protected"
+
+[[ignore]]
+path = "~/Library/Caches/JetBrains"
+"#,
+    ) + &user_rule(
+        "mine-children",
+        "children_of = \"~/.mytool\"\nexclude = [\"keep*\"]\nsubpath = \"cache\"",
+        "medium",
+        "move_to_trash",
+    ) + &user_rule("mine-managed", r#"path = "~/.other""#, "low", "managed").replace(
+        "strategy = \"managed\"",
+        "strategy = \"managed\"\nmanaged_action = \"docker_prune\"",
+    );
+    let mut user = load_user(&text).unwrap();
+    user.add_ignore("/Library/Logs/x").unwrap();
+    user.set_risk("pip-cache", RiskLevel::Low);
+
+    let dir = tempfile::tempdir().unwrap();
+    // The parent directory does not exist yet.
+    let path = dir.path().join("shift-out/nested/rules.local.toml");
+    user.save(&path).unwrap();
+    let loaded = UserRules::load(&path).unwrap();
+    assert_eq!(loaded, user);
+    assert_eq!(loaded.overrides().len(), 3);
+    assert_eq!(loaded.ignores().len(), 2);
+    assert_eq!(loaded.rules.len(), 2);
+
+    // Saving over an existing file replaces it and leaves no temp file behind.
+    let mut smaller = loaded.clone();
+    assert!(smaller.clear_risk("gone-in-v2"));
+    smaller.save(&path).unwrap();
+    assert_eq!(UserRules::load(&path).unwrap(), smaller);
+    let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["rules.local.toml"]);
+
+    // An empty set round-trips too.
+    let empty_path = dir.path().join("empty.toml");
+    UserRules::default().save(&empty_path).unwrap();
+    assert!(UserRules::load(&empty_path).unwrap().is_empty());
+}
+
+#[test]
+fn detector_user_list_reports_default_and_effective_risk() {
+    let builtin = RuleSet::builtin().unwrap();
+    let plain = builtin.list();
+    assert_eq!(plain.len(), builtin.rules.len());
+    assert!(
+        plain
+            .iter()
+            .all(|info| info.risk == info.default_risk && !info.user_defined)
+    );
+
+    let text = String::from("[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\n")
+        + &user_rule(
+            "mine",
+            r#"path = "~/.mytool/cache""#,
+            "medium",
+            "move_to_trash",
+        );
+    let (set, _) = with_user(&text).unwrap();
+    let list = set.list();
+    assert_eq!(list.len(), plain.len() + 1);
+
+    let pnpm = list.iter().find(|info| info.id == "pnpm-cache").unwrap();
+    assert_eq!(pnpm.default_risk, RiskLevel::Low);
+    assert_eq!(pnpm.risk, RiskLevel::High);
+    assert!(!pnpm.user_defined);
+
+    let mine = list.last().unwrap();
+    assert_eq!(
+        *mine,
+        RuleInfo {
+            id: "mine".into(),
+            name: "Rule mine".into(),
+            category: JunkCategory::Cache,
+            default_risk: RiskLevel::Medium,
+            risk: RiskLevel::Medium,
+            user_defined: true,
+        }
+    );
+    let others = list
+        .iter()
+        .filter(|info| info.id != "pnpm-cache" && info.id != "mine");
+    assert!(others.clone().count() == plain.len() - 1);
+    assert!(
+        others
+            .into_iter()
+            .all(|info| info.risk == info.default_risk)
+    );
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{
     CleanupStrategy, FileTree, JunkCandidate, JunkCategory, ManagedAction, NodeId, Regenerability,
@@ -13,6 +13,9 @@ use crate::model::{
 
 #[cfg(test)]
 mod tests;
+mod user;
+
+pub use user::UserRules;
 
 const BUILTIN: &[(&str, &str)] = &[
     (
@@ -28,6 +31,19 @@ const BUILTIN: &[(&str, &str)] = &[
 #[derive(Debug, Clone)]
 pub struct RuleSet {
     pub rules: Vec<Rule>,
+    /// Paths from the user's `[[ignore]]` entries, as written. Applied at the end of `detect`.
+    ignores: Vec<String>,
+}
+
+/// One rule as shown to the user: what it ships with and what is in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleInfo {
+    pub id: String,
+    pub name: String,
+    pub category: JunkCategory,
+    pub default_risk: RiskLevel,
+    pub risk: RiskLevel,
+    pub user_defined: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -37,7 +53,12 @@ pub struct Rule {
     pub category: JunkCategory,
     pub enabled: bool,
     pub target: Match,
+    /// Effective risk: `default_risk` unless the user's file overrides it.
     pub risk: RiskLevel,
+    /// Risk declared by the rule itself.
+    pub default_risk: RiskLevel,
+    /// True for `[[rule]]` entries of the user's file.
+    pub user_defined: bool,
     pub regenerability: Regenerability,
     pub reason: String,
     pub side_effect: String,
@@ -97,7 +118,7 @@ struct RawFile {
     rules: Vec<RawRule>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRule {
     id: RuleId,
@@ -110,7 +131,7 @@ struct RawRule {
     cleanup: RawCleanup,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMatch {
     path: Option<String>,
@@ -119,7 +140,7 @@ struct RawMatch {
     subpath: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAssessment {
     risk: RiskLevel,
@@ -128,7 +149,7 @@ struct RawAssessment {
     side_effect: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCleanup {
     strategy: RawStrategy,
@@ -136,7 +157,7 @@ struct RawCleanup {
     requires_confirmation: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RawStrategy {
     MoveToTrash,
@@ -176,6 +197,52 @@ impl RuleSet {
             parse_into(&mut rules, &path, &text)?;
         }
         check_unique(rules)
+    }
+
+    /// Applies the user's file on top of this set: extra rules, risk overrides, ignores.
+    /// Returns the new set plus human-readable warnings.
+    pub fn with_user(mut self, user: &UserRules) -> Result<(RuleSet, Vec<String>), RuleError> {
+        for raw in &user.rules {
+            let mut rule = convert(raw.clone())?;
+            rule.user_defined = true;
+            self.rules.push(rule);
+        }
+        let mut set = check_unique(self.rules)?;
+        set.ignores = self.ignores;
+        set.ignores.extend(user.ignores());
+
+        let mut warnings = Vec::new();
+        for (id, risk) in user.overrides() {
+            match set.rules.iter_mut().find(|rule| rule.id == id) {
+                None => warnings.push(format!(
+                    "{}: override for unknown rule `{id}` is ignored",
+                    user::FILE_NAME
+                )),
+                Some(rule) if !rule.user_defined && rule.default_risk == RiskLevel::Protected => {
+                    return Err(RuleError::Invalid(format!(
+                        "{id}: a built-in Protected rule cannot be overridden in {}",
+                        user::FILE_NAME
+                    )));
+                }
+                Some(rule) => rule.risk = risk,
+            }
+        }
+        Ok((set, warnings))
+    }
+
+    /// Every rule in load order, with its default and effective risk.
+    pub fn list(&self) -> Vec<RuleInfo> {
+        self.rules
+            .iter()
+            .map(|rule| RuleInfo {
+                id: rule.id.clone(),
+                name: rule.name.clone(),
+                category: rule.category,
+                default_risk: rule.default_risk,
+                risk: rule.risk,
+                user_defined: rule.user_defined,
+            })
+            .collect()
     }
 }
 
@@ -217,6 +284,8 @@ fn convert(raw: RawRule) -> Result<Rule, RuleError> {
         enabled: raw.enabled,
         target,
         risk: raw.assessment.risk,
+        default_risk: raw.assessment.risk,
+        user_defined: false,
         regenerability: raw.assessment.regenerability,
         reason: raw.assessment.reason,
         side_effect: raw.assessment.side_effect,
@@ -315,7 +384,10 @@ fn check_unique(rules: Vec<Rule>) -> Result<RuleSet, RuleError> {
             )));
         }
     }
-    Ok(RuleSet { rules })
+    Ok(RuleSet {
+        rules,
+        ignores: Vec::new(),
+    })
 }
 
 fn expand(path: &str, home: &Path) -> PathBuf {
@@ -327,7 +399,7 @@ fn expand(path: &str, home: &Path) -> PathBuf {
 
 /// Apply `rules` to `tree`. `~` in rule paths expands to `home`.
 /// Returns at most one candidate per node, never a candidate nested in another,
-/// sorted by estimated bytes descending.
+/// sorted by estimated bytes descending. Candidates touching a user-ignored path are dropped.
 pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidate> {
     // Every rule that hit each node, in rule order.
     let mut hits: BTreeMap<NodeId, Vec<&Rule>> = BTreeMap::new();
@@ -372,6 +444,14 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 winner = rule;
             }
         }
+        let mut reasons: Vec<String> = matched.iter().map(|rule| rule.reason.clone()).collect();
+        if winner.risk != winner.default_risk {
+            reasons.push(format!(
+                "Risk set to {:?} in {}",
+                winner.risk,
+                user::FILE_NAME
+            ));
+        }
         by_node.insert(
             id,
             JunkCandidate {
@@ -381,7 +461,7 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
                 rule_name: winner.name.clone(),
                 category: winner.category,
                 risk: winner.risk,
-                reasons: matched.iter().map(|rule| rule.reason.clone()).collect(),
+                reasons,
                 side_effect: winner.side_effect.clone(),
                 regenerability: winner.regenerability,
                 estimated_reclaimable_bytes: Some(tree.node(id).allocated_size),
@@ -421,6 +501,11 @@ pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidat
     }
 
     let mut candidates: Vec<JunkCandidate> = by_node.into_values().collect();
+    // User ignores: the path itself, anything inside it, and any ancestor
+    // (cleaning the ancestor would take the ignored path with it).
+    for ignored in rules.ignores.iter().map(|path| expand(path, home)) {
+        candidates.retain(|c| !c.path.starts_with(&ignored) && !ignored.starts_with(&c.path));
+    }
     candidates.sort_by(|a, b| {
         b.estimated_reclaimable_bytes
             .cmp(&a.estimated_reclaimable_bytes)
