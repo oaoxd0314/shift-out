@@ -1,12 +1,15 @@
 //! Scanning with the saved scan (scan cache) handled in one place: a finished scan is saved,
-//! a client may ask for the saved one instead of scanning, and a real cleanup removes it.
+//! a client may ask for the saved one instead of scanning, a real cleanup removes it, and
+//! after the cleanup the scan is brought up to date in memory and saved again.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use super::paths::DataPaths;
-use crate::model::{CleanupReport, FileTree, ScanError, ScanProgress};
+use crate::model::{
+    CleanupReport, FileNode, FileTree, ItemOutcome, NodeId, ScanError, ScanProgress,
+};
 use crate::scanner::{self, ScanOptions};
 use crate::storage::scan_cache::{self, CachedScan};
 
@@ -66,23 +69,180 @@ pub fn scan(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
+    Some(save(
+        paths,
+        Scan {
+            tree: result.tree,
+            errors: result.errors,
+            complete: result.complete,
+            scanned_at: SystemTime::now(),
+            from_saved: false,
+            cache_error: None,
+        },
+    ))
+}
+
+/// Saves `scan` as the saved scan of its root and hands it back, with `cache_error` set when
+/// that failed.
+fn save(paths: &DataPaths, scan: Scan) -> Scan {
     let cached = CachedScan {
-        tree: result.tree,
-        errors: result.errors,
-        complete: result.complete,
-        scanned_at: SystemTime::now(),
+        tree: scan.tree,
+        errors: scan.errors,
+        complete: scan.complete,
+        scanned_at: scan.scanned_at,
     };
     let cache_error = scan_cache::save(&paths.scan_cache_dir, &cached)
         .err()
         .map(|err| format!("Could not save this scan for the next launch: {err}"));
-    Some(Scan {
+    Scan {
         tree: cached.tree,
         errors: cached.errors,
         complete: cached.complete,
         scanned_at: cached.scanned_at,
-        from_saved: false,
+        from_saved: scan.from_saved,
         cache_error,
+    }
+}
+
+/// `scan` as it is after the real cleanup that `report` describes, worked out in memory: the
+/// disk is not read. `scan` must be the scan the cleanup was planned on.
+///
+/// Every item that was deleted or moved to the Trash leaves the tree with its whole subtree,
+/// and its sizes are subtracted from every ancestor up to the root. Items that were skipped
+/// or not executed stay as they are. The result has the shape the scanner produces (ids are
+/// positions, parents come before their children, siblings keep their order), so the rest of
+/// the system takes it like any scan. `scanned_at`, `complete` and `from_saved` carry over:
+/// everything that was not removed is still as old as the scan. Errors about paths inside a
+/// removed subtree are dropped.
+///
+/// `None` means a fresh scan is required, because the state of the disk cannot be known
+/// without looking: the report is a dry run, an item failed (it may be partly removed), or a
+/// removed item is not a node of this tree below its root with the identity the report
+/// names. Nothing is guessed in those cases, and `scan` is never changed.
+///
+/// Known inaccuracies, until the next scan that walks the disk:
+/// - The scanner counts a file with several hard links once, at the first name it saw.
+///   Removing the subtree that held that name removes those bytes from the totals even when
+///   another name of the file is still in the tree, where it shows as 0 bytes.
+/// - Items moved to the Trash leave the tree. When the Trash folder itself is inside the
+///   scanned root, a walk of the disk would find them there; the updated scan does not.
+/// - A directory that lost a child keeps the modification time and the own block count the
+///   scan saw.
+///
+/// One pass over the tree: time and extra memory are linear in its size, whatever the number
+/// of removed items.
+pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan> {
+    if report.dry_run {
+        return None;
+    }
+    let tree = &scan.tree;
+    let count = tree.nodes.len();
+    let mut flagged = vec![false; count];
+    let mut removed_paths = Vec::new();
+    for (item, outcome) in &report.results {
+        match outcome {
+            ItemOutcome::Failed(_) => return None,
+            ItemOutcome::Deleted | ItemOutcome::Trashed => {
+                let id = tree.find(&item.path)?;
+                let known = tree.node(id).identity;
+                let same = item.identity.is_none() || known.is_none() || item.identity == known;
+                if id == tree.root_id || !same {
+                    return None;
+                }
+                flagged[id as usize] = true;
+                removed_paths.push(item.path.as_path());
+            }
+            ItemOutcome::Skipped(_)
+            | ItemOutcome::NotExecuted(_)
+            | ItemOutcome::WouldDelete
+            | ItemOutcome::WouldTrash => {}
+        }
+    }
+
+    // New id of every node that stays; `GONE` for a removed item and everything below it.
+    const GONE: NodeId = NodeId::MAX;
+    let mut new_id = vec![GONE; count];
+    // The removed items that are not inside another removed item.
+    let mut tops = Vec::new();
+    let mut kept: usize = 0;
+    for (index, node) in tree.nodes.iter().enumerate() {
+        let parent_gone = match node.parent_id {
+            // A parent that does not come first is not the scanner's shape.
+            Some(parent) if parent as usize >= index => return None,
+            Some(parent) => new_id[parent as usize] == GONE,
+            None => false,
+        };
+        if parent_gone {
+            continue;
+        }
+        if flagged[index] {
+            tops.push(index);
+            continue;
+        }
+        new_id[index] = kept as NodeId;
+        kept += 1;
+    }
+
+    let mut nodes: Vec<FileNode> = Vec::with_capacity(kept);
+    let mut children_index = Vec::with_capacity(kept);
+    for (index, node) in tree.nodes.iter().enumerate() {
+        if new_id[index] == GONE {
+            continue;
+        }
+        let mut node = node.clone();
+        node.id = new_id[index];
+        node.parent_id = node.parent_id.map(|parent| new_id[parent as usize]);
+        nodes.push(node);
+        let children = tree.children_index.get(index)?;
+        children_index.push(
+            children
+                .iter()
+                .map(|&child| new_id[child as usize])
+                .filter(|&child| child != GONE)
+                .collect(),
+        );
+    }
+    for top in tops {
+        let gone = &tree.nodes[top];
+        let mut ancestor = gone.parent_id;
+        while let Some(old) = ancestor {
+            let node = &mut nodes[new_id[old as usize] as usize];
+            // Totals that do not hold their own parts are not something to guess from.
+            node.logical_size = node.logical_size.checked_sub(gone.logical_size)?;
+            node.allocated_size = node.allocated_size.checked_sub(gone.allocated_size)?;
+            ancestor = tree.nodes[old as usize].parent_id;
+        }
+    }
+
+    let errors = scan.errors.iter().filter(|error| {
+        let inside = |removed: &&Path| error.path.starts_with(removed);
+        !removed_paths.iter().any(inside)
+    });
+    Some(Scan {
+        tree: FileTree {
+            nodes,
+            root_id: new_id[tree.root_id as usize],
+            root_path: tree.root_path.clone(),
+            children_index,
+        },
+        errors: errors.cloned().collect(),
+        complete: scan.complete,
+        scanned_at: scan.scanned_at,
+        from_saved: scan.from_saved,
+        cache_error: None,
     })
+}
+
+/// What both clients call after a real cleanup: [`scan_after_cleanup`], and the result is
+/// saved as the saved scan of its root, which the cleanup run forgot when it started. A
+/// failed save is reported in `cache_error`, like the one of a scan; the updated scan is
+/// still returned. `None`, with nothing saved, when a fresh scan is required.
+pub fn save_scan_after_cleanup(
+    paths: &DataPaths,
+    scan: &Scan,
+    report: &CleanupReport,
+) -> Option<Scan> {
+    Some(save(paths, scan_after_cleanup(scan, report)?))
 }
 
 /// Call with the report of every cleanup. After a real run the saved scan of `root` describes
@@ -117,6 +277,9 @@ pub fn forget_saved_scan(paths: &DataPaths, root: &Path) -> Option<String> {
 pub fn prune_saved_scans(paths: &DataPaths) -> usize {
     scan_cache::prune(&paths.scan_cache_dir).unwrap_or(0)
 }
+
+#[cfg(test)]
+mod after_cleanup_tests;
 
 #[cfg(test)]
 mod tests {

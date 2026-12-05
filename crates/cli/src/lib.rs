@@ -1051,6 +1051,12 @@ fn cmd_clean(
     if let Some(error) = &run.saved_scan_error {
         eprintln!("warning: {error}");
     }
+    // The core takes the removed items out of the scan and saves it again, so the saved scan
+    // describes the disk after this run. When that needs a fresh scan, nothing is saved.
+    let updated = app::save_scan_after_cleanup(paths, scan, &run.report);
+    if let Some(error) = updated.and_then(|scan| scan.cache_error) {
+        eprintln!("warning: {error}");
+    }
 
     writeln!(out, "\nResult:")?;
     print_outcomes(&run.report.results, None, home, out)?;

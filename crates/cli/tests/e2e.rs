@@ -1904,26 +1904,86 @@ fn saved_scan_with_nothing_saved_scans_and_saves() {
 }
 
 #[test]
-fn real_cleanup_removes_the_saved_scan_and_a_dry_run_keeps_it() {
-    let env = Env::new();
-    env.run(&["clean"], "");
-    assert_eq!(env.saved_scans(), 1, "a dry run keeps the scan it saved");
-    let (_, out) = env.run(&["clean", "--saved-scan"], "");
-    assert!(out.contains(SAVED_NOTE), "{out}");
-    assert_eq!(env.saved_scans(), 1);
-    env.run(&["clean", "--saved-scan", "--execute"], "no\n");
-    assert_eq!(env.saved_scans(), 1, "an aborted run cleaned nothing");
+fn real_cleanup_leaves_the_saved_scan_without_the_removed_items_and_a_dry_run_keeps_it() {
+    for disposal in [&[][..], &["--trash"][..]] {
+        let env = Env::new();
+        env.run(&["clean"], "");
+        assert_eq!(env.saved_scans(), 1, "a dry run keeps the scan it saved");
+        let (_, out) = env.run(&["clean", "--saved-scan"], "");
+        assert!(out.contains(SAVED_NOTE), "{out}");
+        assert_eq!(env.saved_scans(), 1);
+        env.run(&["clean", "--saved-scan", "--execute"], "no\n");
+        assert_eq!(env.saved_scans(), 1, "an aborted run cleaned nothing");
+        let (_, before) = env.run(&["scan", "--saved-scan", "--json"], "");
 
-    // Cleaning from the saved scan works, and the saved scan is gone afterwards.
-    let expected = env.selected(&["low"]);
+        // Cleaning from the saved scan works, and the saved scan describes the disk after it.
+        let expected = env.selected(&["low"]);
+        assert!(expected.contains(&"Library/Caches/com.example.a".to_string()));
+        let args = [&["clean", "--saved-scan", "--execute", "--yes"], disposal].concat();
+        let (ok, out) = env.run(&args, "");
+        assert!(ok, "{out}");
+        assert!(out.contains(SAVED_NOTE), "{out}");
+        assert!(!out.contains("warning"), "nothing new is printed:\n{out}");
+        env.assert_only_gone(&expected);
+        assert_eq!(env.saved_scans(), 1);
+
+        // Added after the cleanup: a walk of the disk would find them, the saved scan does not
+        // hold them. So the next commands read the saved scan and do not scan.
+        env.write(&format!("{LATER_CACHE}/blob"));
+        env.write("later-top/blob");
+
+        let (ok, out) = env.run(&["junk", "--saved-scan"], "");
+        assert!(ok && out.starts_with(SAVED_NOTE), "{out}");
+        for gone in &expected {
+            assert!(!out.contains(gone.as_str()), "{gone} is still listed:\n{out}");
+        }
+        assert!(!out.contains("com.example.later"), "{out}");
+        // What was not cleaned is still a candidate.
+        assert!(out.contains("Library/Developer/Xcode/DerivedData"), "{out}");
+        let listed: Vec<String> =
+            env.junk_json(&["--saved-scan"]).into_iter().map(|cand| cand.path).collect();
+        assert!(!listed.is_empty());
+        assert!(expected.iter().all(|gone| !listed.contains(gone)), "{listed:?}");
+
+        let (ok, out) = env.run(&["scan", "--saved-scan"], "");
+        assert!(ok && out.starts_with(SAVED_NOTE), "{out}");
+        assert!(!out.contains("later-top"), "{out}");
+        let (_, after) = env.run(&["scan", "--saved-scan", "--json"], "");
+        assert!(after.contains("  \"from_saved_scan\": true,\n"), "{after}");
+        assert_ne!(after, before, "the totals went down with the removed items");
+
+        // The saved scan is what a walk of the disk reports, apart from what was added since.
+        fs::remove_dir_all(env.home().join(LATER_CACHE)).unwrap();
+        fs::remove_dir_all(env.home().join("later-top")).unwrap();
+        let (_, saved) = env.run(&["junk", "--saved-scan", "--json"], "");
+        let (_, walked) = env.run(&["junk", "--json"], "");
+        assert_eq!(saved, walked);
+
+        // Nothing left to clean from it.
+        let (ok, out) = env.run(&["clean", "--saved-scan", "--execute", "--yes"], "");
+        assert!(ok && out.contains("Nothing to clean under"), "{out}");
+        assert_eq!(env.removed_count(), expected.len());
+    }
+}
+
+#[test]
+fn failed_cleanup_leaves_no_saved_scan_and_saved_scan_falls_back_to_scanning() {
+    let mut env = Env::new();
+    env.run(&["scan"], "");
+    assert_eq!(env.saved_scans(), 1);
+    env.platform.fail = true;
+
     let (ok, out) = env.run(&["clean", "--saved-scan", "--execute", "--yes"], "");
-    assert!(ok, "{out}");
-    assert!(out.contains(SAVED_NOTE), "{out}");
-    env.assert_only_gone(&expected);
+    assert!(!ok && out.contains("FAILED"), "{out}");
+    // A failed item may be partly removed: the scan is not updated, and stays forgotten.
     assert_eq!(env.saved_scans(), 0);
 
-    let (_, out) = env.run(&["junk", "--saved-scan"], "");
-    assert!(!out.contains(SAVED_NOTE) && !out.contains("com.example.a"), "{out}");
+    env.write(&format!("{LATER_CACHE}/blob"));
+    let (ok, out) = env.run(&["junk", "--saved-scan"], "");
+    assert!(ok, "{out}");
+    assert!(!out.contains(SAVED_NOTE), "{out}");
+    assert!(out.contains("com.example.later") && out.contains("com.example.a"), "{out}");
+    assert_eq!(env.saved_scans(), 1, "the scan that walked the disk is saved");
 }
 
 #[test]

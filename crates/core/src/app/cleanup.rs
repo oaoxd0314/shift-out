@@ -1,5 +1,6 @@
 //! One cleanup run from start to end, the same for both clients: forget the saved scan,
-//! execute the plan, record it in the history, and say how much space was freed.
+//! execute the plan, record it in the history, and say how much space was freed. What the
+//! scan is after the run is `scan::save_scan_after_cleanup`.
 
 use std::path::Path;
 
@@ -130,7 +131,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::app::rules::Rules;
-    use crate::app::scan::{Scan, ScanSource, load_saved_scan, scan};
+    use crate::app::scan::{Scan, ScanSource, load_saved_scan, save_scan_after_cleanup, scan};
     use crate::app::selection::{Filter, select};
     use crate::model::{Disposal, FileIdentity};
     use crate::platform::{DiskUsage, PlatformError};
@@ -146,6 +147,8 @@ mod tests {
         deleted: RefCell<Vec<PathBuf>>,
         trashed: RefCell<Vec<PathBuf>>,
         available: Cell<u64>,
+        /// Every removal fails, as for items that are locked.
+        fail: Cell<bool>,
     }
 
     impl FakePlatform {
@@ -191,6 +194,9 @@ mod tests {
 
         fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError> {
             self.guard(path);
+            if self.fail.get() {
+                return Err(Self::io(path, std::io::Error::other("refused by the test")));
+            }
             fs::remove_dir_all(path).map_err(|err| Self::io(path, err))?;
             self.deleted.borrow_mut().push(path.to_path_buf());
             self.available.set(self.available.get() + 1000);
@@ -231,6 +237,7 @@ mod tests {
                     deleted: RefCell::new(Vec::new()),
                     trashed: RefCell::new(Vec::new()),
                     available: Cell::new(300_000_000),
+                    fail: Cell::new(false),
                 },
                 home,
                 _side: side,
@@ -330,6 +337,89 @@ mod tests {
             assert_eq!(entry.outcome, ItemOutcome::Deleted);
             assert_eq!((entry.disposal, entry.dry_run), (Disposal::Delete, false));
         }
+    }
+
+    /// The scan the plan was made on, the real run, then the scan after it: saved again, and
+    /// the same as a walk of what the run left on disk.
+    #[test]
+    fn app_scan_after_a_real_run_is_saved_and_matches_the_disk() {
+        for (disposal, outcome) in [
+            (Disposal::Delete, ItemOutcome::Deleted),
+            (Disposal::Trash, ItemOutcome::Trashed),
+        ] {
+            let env = Env::new();
+            let before = env.scan();
+            let plan = env.plan();
+            let run = env.run(&plan, RunMode::Real(disposal));
+            assert!(run.report.results.iter().all(|(_, o)| *o == outcome));
+            assert!(!env.is_saved());
+
+            let after = save_scan_after_cleanup(&env.paths, &before, &run.report).unwrap();
+
+            assert_eq!(after.cache_error, None);
+            assert_eq!(after.scanned_at, before.scanned_at);
+            for dir in [CACHE_A, CACHE_B] {
+                assert!(before.tree.find(&env.home().join(dir)).is_some());
+                assert_eq!(after.tree.find(&env.home().join(dir)), None);
+            }
+            let saved = load_saved_scan(&env.paths, env.home()).expect("saved again");
+            assert_eq!(saved.tree, after.tree);
+            // A walk of the disk sees the same tree; only the time of the folder that lost
+            // its children differs.
+            let walked = env.scan().tree;
+            assert_eq!(walked.nodes.len(), after.tree.nodes.len());
+            for (ours, theirs) in after.tree.nodes.iter().zip(&walked.nodes) {
+                assert_eq!(
+                    (
+                        ours.id,
+                        ours.parent_id,
+                        &ours.name,
+                        ours.kind,
+                        ours.identity
+                    ),
+                    (
+                        theirs.id,
+                        theirs.parent_id,
+                        &theirs.name,
+                        theirs.kind,
+                        theirs.identity
+                    )
+                );
+                assert_eq!(
+                    (ours.logical_size, ours.allocated_size),
+                    (theirs.logical_size, theirs.allocated_size)
+                );
+            }
+            assert_eq!(walked.children_index, after.tree.children_index);
+        }
+    }
+
+    /// An item the platform could not remove: its state is unknown, so nothing is saved.
+    #[test]
+    fn app_scan_after_a_run_with_a_failed_item_requires_a_fresh_scan() {
+        let env = Env::new();
+        let before = env.scan();
+        let plan = env.plan();
+        env.platform.fail.set(true);
+        let run = env.run(&plan, RunMode::Real(Disposal::Delete));
+        assert_eq!(run.summary.failed, 2);
+        assert_eq!(
+            save_scan_after_cleanup(&env.paths, &before, &run.report),
+            None
+        );
+        assert!(!env.is_saved());
+        // Nor after a dry run, which leaves the saved scan of the plan's scan alone.
+        let env = Env::new();
+        let before = env.scan();
+        let dry = env.run(&env.plan(), RunMode::DryRun(Disposal::Delete));
+        assert_eq!(
+            save_scan_after_cleanup(&env.paths, &before, &dry.report),
+            None
+        );
+        assert_eq!(
+            load_saved_scan(&env.paths, env.home()).unwrap().tree,
+            before.tree
+        );
     }
 
     #[test]
