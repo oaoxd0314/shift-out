@@ -8,8 +8,8 @@ use shift_out_core::platform::Platform;
 use shift_out_core::platform::macos::MacOs;
 
 use crate::format::{
-    INCLUDE_NOT_REGENERABLE, exclusion_text, human, outcome_parts, regenerability_text, risk_label,
-    strategy_text, tilde,
+    INCLUDE_NOT_REGENERABLE, human, not_selectable_text, outcome_parts, regenerability_text,
+    risk_label, strategy_text, tilde,
 };
 use crate::quick_select::{self, ChipState, SIZE_STEPS};
 use crate::session::{self, Session, Stage, Warnings};
@@ -678,10 +678,8 @@ impl ShiftOut {
                 strategy_text(candidate.cleanup_strategy),
             ))
             .children(
-                session
-                    .cleanability(index)
-                    .err()
-                    .map(|reason| detail_line("Not selectable", exclusion_text(reason, candidate))),
+                not_selectable_text(candidate, session.filter().include_not_regenerable)
+                    .map(|reason| detail_line("Not selectable", reason)),
             )
             .child(
                 div()

@@ -189,6 +189,13 @@ impl Rules {
         self.user.ignores()
     }
 
+    /// True when the user's file changes nothing: no risk override, no ignored path and no
+    /// rule of its own (a missing file, or an empty one). Also true while blocked, when the
+    /// file's contents are not in effect.
+    pub fn user_is_empty(&self) -> bool {
+        self.user.is_empty()
+    }
+
     /// No candidates while blocked.
     pub fn detect(&self, tree: &FileTree, home: &Path) -> Vec<JunkCandidate> {
         match &self.set {
@@ -384,6 +391,47 @@ mod tests {
         assert_eq!(env.detected(&rules), [(CACHE_A.to_string(), High)]);
         assert_eq!(rules.overrides(), [("app-caches".to_string(), High)]);
         assert_eq!(rules.ignores(), ["~/Library/Caches/com.example.b"]);
+    }
+
+    #[test]
+    fn user_is_empty_until_the_file_changes_something() {
+        let env = Env::new();
+        // No file, an empty file, a file of comments.
+        assert!(Rules::load(&env.file()).user_is_empty());
+        assert!(env.rules_with("").user_is_empty());
+        assert!(env.rules_with("# nothing yet\n").user_is_empty());
+
+        // Each of the three kinds of entry on its own makes it non-empty.
+        let custom = "[[rule]]\nid = \"my-tool\"\nname = \"My Tool\"\ncategory = \"cache\"\n\
+             enabled = true\n\n[rule.match]\npath = \"~/.mytool\"\n\n[rule.assessment]\n\
+             risk = \"low\"\nregenerability = \"regenerable\"\nreason = \"Mine\"\n\
+             side_effect = \"None\"\n\n[rule.cleanup]\nstrategy = \"move_to_trash\"\n\
+             requires_confirmation = true\n";
+        for text in [
+            "[[override]]\nrule = \"app-caches\"\nrisk = \"high\"\n",
+            "[[ignore]]\npath = \"~/Library/Caches/com.example.b\"\n",
+            custom,
+        ] {
+            let rules = env.rules_with(text);
+            assert_eq!(rules.blocked(), None, "{text}");
+            assert!(!rules.user_is_empty(), "{text}");
+        }
+
+        // An edit makes it non-empty, and undoing the edit makes it empty again.
+        let mut rules = env.rules_with("");
+        rules
+            .apply(&ignore("~/Library/Caches/com.example.a"))
+            .unwrap();
+        assert!(!rules.user_is_empty());
+        rules
+            .apply(&RuleEdit::Unignore {
+                path: "~/Library/Caches/com.example.a".into(),
+            })
+            .unwrap();
+        assert!(rules.user_is_empty());
+
+        // Blocked: the file's contents are not in effect.
+        assert!(env.rules_with(MALFORMED).user_is_empty());
     }
 
     #[test]

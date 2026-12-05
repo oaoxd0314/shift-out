@@ -33,6 +33,7 @@ App 是 ad-hoc 簽署，沒有經過 notarization，所以 macOS 會擋下第一
 
 ```sh
 shift-out scan ~/Library --top 10                                      # where the space goes
+shift-out scan --category system-data --top 5                          # what is in one storage category
 shift-out junk ~/Library --risk low,medium --min-size 500MB            # list candidates
 shift-out clean ~/Library --risk low,medium --min-size 1GB             # dry run
 shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and clean, asks for `yes`
@@ -43,7 +44,8 @@ shift-out history                                                      # past cl
 
 | 旗標 | 適用指令 | 意思 | 預設 |
 |---|---|---|---|
-| `--top <N>` | `scan` | 列出幾個最大的項目 | 20 |
+| `--top <N>` | `scan` | 列出幾個最大的項目；搭配 `--category` 時是該類別列出幾個資料夾 | 20；搭配 `--category`：10 |
+| `--category <NAME>` | `scan` | 改列出一個儲存類別裡的資料夾，不列最大的項目：`applications`、`documents`、`developer`、`system-data`、`trash`、`other` | 列最大的項目 |
 | `--json` | `junk` | 改印 JSON | 關 |
 | `--risk <LEVELS>` | `junk`、`clean` | 逗號分隔：`low`、`medium`、`high` | `junk`：全部等級；`clean`：`low` |
 | `--min-size <SIZE>` | `junk`、`clean` | bytes，或數字加 `KB`、`MB`、`GB`、`TB`（十進位，例如 `1.5GB`） | 不限 |

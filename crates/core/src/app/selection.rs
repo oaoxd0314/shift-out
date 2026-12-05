@@ -2,7 +2,7 @@
 //! both clients; see `spec/cleanup.md`.
 
 use crate::detector::RuleSet;
-use crate::model::{CleanupStrategy, JunkCandidate, Regenerability, RiskLevel};
+use crate::model::{CleanupStrategy, JunkCandidate, ManagedAction, Regenerability, RiskLevel};
 
 /// The risk levels a filter lets through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,57 @@ pub fn cleanability(
     Ok(())
 }
 
+/// True when `candidate` is cleanable only through the explicit opt-in for items that cannot
+/// be regenerated. Clients warn about every such item in a selection.
+pub fn is_not_regenerable(candidate: &JunkCandidate) -> bool {
+    cleanability(candidate, false) == Err(Exclusion::NotRegenerable)
+}
+
+/// What the user runs or does instead for an item this tool does not clean itself.
+pub fn managed_command(action: ManagedAction) -> &'static str {
+    match action {
+        ManagedAction::DockerPrune => "docker system prune",
+        ManagedAction::SimctlDeleteUnavailable => "xcrun simctl delete unavailable",
+        ManagedAction::TmutilDeleteLocalSnapshots => "tmutil deletelocalsnapshots",
+        ManagedAction::PnpmStorePrune => "pnpm store prune",
+        ManagedAction::NpmCacheClean => "npm cache clean --force",
+        ManagedAction::EmptyTrash => "emptying the Trash in Finder",
+    }
+}
+
+/// Why `candidate` cannot be selected, as one sentence both clients show unchanged; `None`
+/// when it can. More precise than [`Exclusion`]: each cleanup strategy has its own text, and
+/// a managed item names the command that cleans it.
+pub fn exclusion_reason(
+    candidate: &JunkCandidate,
+    include_not_regenerable: bool,
+) -> Option<String> {
+    let reason = cleanability(candidate, include_not_regenerable).err()?;
+    Some(match (reason, candidate.cleanup_strategy) {
+        (Exclusion::Protected, _) => "Protected: shift-out never cleans it.".to_string(),
+        (Exclusion::NotRegenerable, _) => "It cannot be regenerated: it is selected only when \
+             items that cannot be regenerated are explicitly included."
+            .to_string(),
+        (_, CleanupStrategy::ManagedOperation(ManagedAction::EmptyTrash)) => {
+            "It is freed by emptying the Trash in Finder, which shift-out does not do.".to_string()
+        }
+        (_, CleanupStrategy::ManagedOperation(action)) => format!(
+            "It is cleaned by its own tool, not by moving it to the Trash: run `{}` yourself; \
+             shift-out does not run it.",
+            managed_command(action)
+        ),
+        (_, CleanupStrategy::InspectOnly) => {
+            "Inspect only: shift-out lists it for you to look at and never cleans it.".to_string()
+        }
+        (_, CleanupStrategy::PermanentDelete) => {
+            "It would have to be deleted permanently, which shift-out does not do.".to_string()
+        }
+        // Not reached: a candidate that is moved to the Trash is excluded only for the two
+        // reasons above.
+        (_, CleanupStrategy::MoveToTrash) => "It cannot be selected.".to_string(),
+    })
+}
+
 /// Risk, size and rule only: which candidates a listing shows.
 pub fn matches(candidate: &JunkCandidate, filter: &Filter) -> bool {
     filter.risks.allows(candidate.risk)
@@ -104,22 +155,57 @@ pub struct Selection {
     pub excluded: Vec<(usize, Exclusion)>,
     /// True when a High risk candidate is selected. Clients warn before cleaning.
     pub includes_high: bool,
+    /// The selected candidates that cannot be regenerated: a subset of `selected`, there only
+    /// because of the opt-in. Clients warn about each one before cleaning.
+    pub not_regenerable: Vec<usize>,
+}
+
+impl Selection {
+    /// Files `index` under selected or excluded, by the cleanability rules alone.
+    fn consider(&mut self, index: usize, candidate: &JunkCandidate, include_not_regenerable: bool) {
+        match cleanability(candidate, include_not_regenerable) {
+            Ok(()) => {
+                self.includes_high |= candidate.risk == RiskLevel::High;
+                if is_not_regenerable(candidate) {
+                    self.not_regenerable.push(index);
+                }
+                self.selected.push(index);
+            }
+            Err(reason) => self.excluded.push((index, reason)),
+        }
+    }
 }
 
 /// The candidates `filter` selects for cleaning: those that match it and are cleanable.
 pub fn select(candidates: &[JunkCandidate], filter: &Filter) -> Selection {
     let mut selection = Selection::default();
     for (index, candidate) in candidates.iter().enumerate() {
-        if !matches(candidate, filter) {
-            continue;
+        if matches(candidate, filter) {
+            selection.consider(index, candidate, filter.include_not_regenerable);
         }
-        match cleanability(candidate, filter.include_not_regenerable) {
-            Ok(()) => {
-                selection.includes_high |= candidate.risk == RiskLevel::High;
-                selection.selected.push(index);
-            }
-            Err(reason) => selection.excluded.push((index, reason)),
-        }
+    }
+    selection
+}
+
+/// The selection of a hand-picked set: `picked` are indices into `candidates`, in any order.
+/// Being picked is never enough: the cleanability rules are applied again, so `selected` holds
+/// only cleanable candidates and the rest of `picked` is in `excluded`. Indices outside
+/// `candidates` and repeats are dropped.
+pub fn select_among(
+    candidates: &[JunkCandidate],
+    picked: &[usize],
+    include_not_regenerable: bool,
+) -> Selection {
+    let mut picked: Vec<usize> = picked
+        .iter()
+        .copied()
+        .filter(|&index| index < candidates.len())
+        .collect();
+    picked.sort_unstable();
+    picked.dedup();
+    let mut selection = Selection::default();
+    for index in picked {
+        selection.consider(index, &candidates[index], include_not_regenerable);
     }
     selection
 }
@@ -178,20 +264,37 @@ pub fn parse_size(text: &str) -> Result<u64, SizeError> {
     Ok(bytes.round() as u64)
 }
 
-/// The level that could not be read as a risk filter.
+/// The text that could not be read as a risk level.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is not a risk level to filter by; accepted levels are low, medium, high")]
-pub struct RiskError(pub String);
+pub enum RiskError {
+    /// From [`parse_risks`].
+    #[error("`{0}` is not a risk level to filter by; accepted levels are low, medium, high")]
+    NotAFilterLevel(String),
+    /// From [`parse_risk_level`].
+    #[error("`{0}` is not a risk level; accepted levels are low, medium, high, protected")]
+    NotALevel(String),
+}
+
+/// One risk level by name, Protected included: what a rule can be set to.
+pub fn parse_risk_level(text: &str) -> Result<RiskLevel, RiskError> {
+    match text.trim() {
+        "low" => Ok(RiskLevel::Low),
+        "medium" => Ok(RiskLevel::Medium),
+        "high" => Ok(RiskLevel::High),
+        "protected" => Ok(RiskLevel::Protected),
+        other => Err(RiskError::NotALevel(other.to_string())),
+    }
+}
 
 /// Comma-separated levels: `low`, `low,medium`. Protected is not accepted: nothing selects it.
 pub fn parse_risks(text: &str) -> Result<RiskFilter, RiskError> {
     let mut levels = Vec::new();
     for part in text.split(',') {
-        levels.push(match part.trim() {
-            "low" => RiskLevel::Low,
-            "medium" => RiskLevel::Medium,
-            "high" => RiskLevel::High,
-            other => return Err(RiskError(other.to_string())),
+        levels.push(match parse_risk_level(part) {
+            Ok(RiskLevel::Protected) | Err(_) => {
+                return Err(RiskError::NotAFilterLevel(part.trim().to_string()));
+            }
+            Ok(level) => level,
         });
     }
     levels.sort();
@@ -611,7 +714,204 @@ mod tests {
         }
         assert_eq!(
             parse_risks("low,protected"),
-            Err(RiskError("protected".into()))
+            Err(RiskError::NotAFilterLevel("protected".into()))
+        );
+        assert_eq!(
+            parse_risks("lo").unwrap_err().to_string(),
+            "`lo` is not a risk level to filter by; accepted levels are low, medium, high"
+        );
+    }
+
+    #[test]
+    fn risk_level_parsing_accepts_protected() {
+        for (text, level) in [
+            ("low", Low),
+            ("medium", Medium),
+            ("high", High),
+            ("protected", Protected),
+            (" high ", High),
+        ] {
+            assert_eq!(parse_risk_level(text), Ok(level), "{text}");
+        }
+        for text in ["", "Low", "low,medium", "any", "prot"] {
+            assert_eq!(
+                parse_risk_level(text),
+                Err(RiskError::NotALevel(text.into())),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            parse_risk_level("urgent").unwrap_err().to_string(),
+            "`urgent` is not a risk level; accepted levels are low, medium, high, protected"
+        );
+    }
+
+    #[test]
+    fn selection_names_the_selected_items_that_needed_the_opt_in() {
+        let candidates = [
+            candidate(Low, NotRegenerable, MoveToTrash),
+            candidate(Low, Regenerable, MoveToTrash),
+            candidate(High, NotRegenerable, MoveToTrash),
+            candidate(Low, NotRegenerable, InspectOnly),
+            candidate(Protected, NotRegenerable, MoveToTrash),
+        ];
+        // Only the first and third are cleanable through the opt-in; the last two are never
+        // cleanable, so the opt-in is not what keeps them out.
+        let flags: Vec<bool> = candidates.iter().map(is_not_regenerable).collect();
+        assert_eq!(flags, [true, false, true, false, false]);
+
+        let without = select(&candidates, &Filter::listing());
+        assert_eq!(without.selected, [1]);
+        assert_eq!(without.not_regenerable, Vec::<usize>::new());
+
+        let with = select(&candidates, &everything());
+        assert_eq!(with.selected, [0, 1, 2]);
+        assert_eq!(with.not_regenerable, [0, 2]);
+        assert!(
+            with.not_regenerable
+                .iter()
+                .all(|ix| with.selected.contains(ix))
+        );
+
+        // The filter still applies: a Low-only selection does not report the High one.
+        let low = select(
+            &candidates,
+            &Filter {
+                include_not_regenerable: true,
+                ..Filter::default_for_clean()
+            },
+        );
+        assert_eq!(low.not_regenerable, [0]);
+    }
+
+    #[test]
+    fn select_among_never_returns_what_may_not_be_cleaned() {
+        let candidates = [
+            candidate(Low, Regenerable, MoveToTrash),
+            candidate(Protected, Regenerable, MoveToTrash),
+            candidate(
+                Medium,
+                Regenerable,
+                ManagedOperation(ManagedAction::DockerPrune),
+            ),
+            candidate(Low, Regenerable, InspectOnly),
+            candidate(Low, Regenerable, PermanentDelete),
+            candidate(Low, NotRegenerable, MoveToTrash),
+            candidate(High, Regenerable, MoveToTrash),
+            candidate(Medium, Regenerable, MoveToTrash),
+        ];
+        let all: Vec<usize> = (0..candidates.len()).collect();
+
+        // Everything picked, by hand: only the cleanable ones come back.
+        for include in [false, true] {
+            let selection = select_among(&candidates, &all, include);
+            for &ix in &selection.selected {
+                assert_eq!(cleanability(&candidates[ix], include), Ok(()), "{ix}");
+            }
+            assert_eq!(
+                selection.selected.len() + selection.excluded.len(),
+                candidates.len()
+            );
+        }
+        let without = select_among(&candidates, &all, false);
+        assert_eq!(without.selected, [0, 6, 7]);
+        assert!(without.includes_high);
+        assert_eq!(without.not_regenerable, Vec::<usize>::new());
+        assert_eq!(
+            without.excluded,
+            [
+                (1, Exclusion::Protected),
+                (2, Exclusion::NotMovedToTrash),
+                (3, Exclusion::NotMovedToTrash),
+                (4, Exclusion::NotMovedToTrash),
+                (5, Exclusion::NotRegenerable),
+            ]
+        );
+        let with = select_among(&candidates, &all, true);
+        assert_eq!(with.selected, [0, 5, 6, 7]);
+        assert_eq!(with.not_regenerable, [5]);
+
+        // Only what was picked is considered; order, repeats and stale indices do not matter.
+        let some = select_among(&candidates, &[7, 0, 99, 1, 0], true);
+        assert_eq!(some.selected, [0, 7]);
+        assert_eq!(some.excluded, [(1, Exclusion::Protected)]);
+        assert!(!some.includes_high);
+        assert_eq!(select_among(&candidates, &[], true), Selection::default());
+
+        // Picking everything is the listing filter's selection.
+        assert_eq!(with, select(&candidates, &everything()));
+    }
+
+    #[test]
+    fn exclusion_reason_is_precise_per_strategy() {
+        let reason = |c: &JunkCandidate, include| exclusion_reason(c, include);
+
+        assert_eq!(
+            reason(&candidate(Low, Regenerable, MoveToTrash), false),
+            None
+        );
+        assert_eq!(
+            reason(&candidate(Protected, Regenerable, InspectOnly), true).unwrap(),
+            "Protected: shift-out never cleans it."
+        );
+
+        let logs = candidate(Low, NotRegenerable, MoveToTrash);
+        assert!(
+            reason(&logs, false)
+                .unwrap()
+                .starts_with("It cannot be regenerated")
+        );
+        assert_eq!(reason(&logs, true), None);
+
+        // The three strategies `Exclusion::NotMovedToTrash` folds each have their own text.
+        let docker = candidate(
+            Medium,
+            Regenerable,
+            ManagedOperation(ManagedAction::DockerPrune),
+        );
+        let inspect = candidate(Low, Regenerable, InspectOnly);
+        let permanent = candidate(Low, Regenerable, PermanentDelete);
+        let texts: Vec<String> = [&docker, &inspect, &permanent]
+            .map(|c| {
+                assert_eq!(cleanability(c, true), Err(Exclusion::NotMovedToTrash));
+                reason(c, true).unwrap()
+            })
+            .into();
+        assert!(
+            texts[0].contains("run `docker system prune` yourself"),
+            "{}",
+            texts[0]
+        );
+        assert!(texts[1].starts_with("Inspect only"), "{}", texts[1]);
+        assert!(texts[2].contains("deleted permanently"), "{}", texts[2]);
+        assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
+
+        // Every managed item names its own command.
+        for action in [
+            ManagedAction::DockerPrune,
+            ManagedAction::SimctlDeleteUnavailable,
+            ManagedAction::TmutilDeleteLocalSnapshots,
+            ManagedAction::PnpmStorePrune,
+            ManagedAction::NpmCacheClean,
+        ] {
+            let text = reason(
+                &candidate(Low, Regenerable, ManagedOperation(action)),
+                false,
+            );
+            let text = text.unwrap();
+            assert!(
+                text.contains(&format!("`{}`", managed_command(action))),
+                "{text}"
+            );
+        }
+        let trash = candidate(
+            Low,
+            Regenerable,
+            ManagedOperation(ManagedAction::EmptyTrash),
+        );
+        assert_eq!(
+            reason(&trash, false).unwrap(),
+            "It is freed by emptying the Trash in Finder, which shift-out does not do."
         );
     }
 }

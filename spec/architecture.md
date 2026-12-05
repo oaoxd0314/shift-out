@@ -41,16 +41,21 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 
 | Module | 負責的判斷 | 主要介面 |
 |---|---|---|
-| `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`matches`、`select`、`validate_rule_ids`、`parse_size`、`parse_risks` |
-| `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
-| `app::scan` | 掃描、掃描結果的存檔與取用、清除後刪除存檔 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan_after` |
-| `app::categories` | 類別容量的分類與統計 | `breakdown` |
+| `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、手動挑選的項目怎麼選、不能選的原因文字、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`is_not_regenerable`、`exclusion_reason`、`managed_command`、`matches`、`select`、`select_among`、`Selection`、`validate_rule_ids`、`parse_size`、`parse_risks`、`parse_risk_level` |
+| `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`user_is_empty`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
+| `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`prune_saved_scans` |
+| `app::categories` | 類別容量的分類與統計、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`Usage::entries`、`Entry`、`Rest`、`Category::parse`、`MAX_FOLDERS` |
 | `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
 
-- 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是移到垃圾桶、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳被選到的項目、符合篩選但不能清的項目與原因，以及有沒有選到 High。
+- 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是移到垃圾桶、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳 `Selection`：被選到的項目（`selected`）、符合篩選但不能清的項目與原因（`excluded`）、有沒有選到 High（`includes_high`），以及被選到的項目裡靠明確同意才選得到的那些（`not_regenerable`，`selected` 的子集）。
+- `select_among(candidates, picked, include_not_regenerable)` 用在使用者逐項挑選的情況（Desktop 的勾選框）：`picked` 是索引，每一個都重新套用 `cleanability`，所以被勾選本身不足以進入清除；回傳同一個 `Selection`。`is_not_regenerable` 回答單一項目是不是只有明確同意才能選。
+- `exclusion_reason(candidate, include_not_regenerable)` 回傳不能選的原因，一句英文，兩個 client 原樣顯示（CLI 的 `junk` 清單、Desktop 的詳細面板）；能選時是 `None`。`Exclusion::NotMovedToTrash` 底下的三種處理方式各有自己的句子：managed 項目寫出該用的指令（`managed_command`），inspect only 與 permanent delete 各一句。Client 只在句子後面補上自己的操作方式（CLI 的旗標名稱、Desktop 的開關位置）。
+- `parse_risk_level` 讀單一風險等級，接受 `low`、`medium`、`high`、`protected`（`rules set-risk` 用）；`parse_risks` 讀篩選用的清單，不接受 `protected`。
+- `Rules::user_is_empty` 回答使用者規則檔是不是什麼都沒改（沒有 override、沒有 ignore、沒有自訂規則）。
 - `Rules::load` 是 client 取得規則集的唯一途徑：檔案不存在等於空檔；讀不了、解析失敗或套用失敗（例如 override 內建的 Protected 規則）時進入 blocked 狀態，沒有規則集，`detect` 回傳空清單。警告另外回報，不擋。`Rules::apply` 的順序是修改、確認修改後的檔案載入得回來、存檔；任何一步失敗都不寫檔，blocked 狀態下一律拒絕，所以壞掉的檔案不會被蓋掉。
 - `ignore_form` 是 ignore 路徑唯一的正規化：相對路徑以目前目錄展開，去掉 `.` 與結尾的斜線，含 `..` 的路徑拒絕，home 底下的路徑寫成 `~/...`，其他寫成絕對路徑，home 本身維持絕對路徑。
-- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。每次清除後呼叫 `forget_saved_scan_after`，報告不是 dry run 時刪除該根目錄的存檔。
+- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。清除時刪除該根目錄的存檔有兩個入口：手上有報告的呼叫 `forget_saved_scan_after`（報告不是 dry run 才刪，CLI 用這個）；在背景執行清除的 client 在清除開始之前呼叫 `forget_saved_scan`（Desktop 在按下確認、交出清除工作時呼叫），這樣清除中途被中斷也不會留下過期的存檔。
+- `prune_saved_scans(paths)` 整理存檔目錄：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔，回傳刪掉的檔案數；失敗視為 0，不回報。只碰 `DataPaths::scan_cache_dir`。不能在同一個 process 正在存檔時呼叫：CLI 在會掃描的指令（`scan`、`junk`、`clean`）開始時呼叫一次；Desktop 每次啟動呼叫一次，在背景執行，而且每個讀取或寫入存檔的背景工作都先等它完成。
 - `detector::detect`、`cleaner::plan`、`cleaner::execute`、`storage::History` 不屬於 `app`，client 直接呼叫；`app` 決定的是傳進去的東西（規則集、被選到的候選項目、檔案樹的來源）。Cleanup Engine 的重新驗證與 denylist 不受 `app` 的任何選項影響。
 - `app` 的測試在 core 裡，用 tempdir 與假的 `Platform`，不碰真的 Application Support 與垃圾桶。
 
@@ -179,8 +184,8 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 | `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件 | 有 |
 | `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、清除中、結果、過期狀態。能不能勾選、預設勾選、規則的載入與修改、存檔的取用與刪除都呼叫 `shift_out_core::app` | 沒有 |
 | `quick_select` | 風險 chip、大小篩選、規則篩選的畫面狀態（chip 的數字與狀態、點一下要切換哪些列、哪些列顯示）；選到哪些項目由 `app::select`、顯示哪些列由 `app::matches` 決定 | 沒有 |
-| `explore` | Disk Analyzer 的目錄瀏覽：目前目錄的旭日圖與清單、進入子目錄 | 沒有 |
-| `sunburst` | 旭日圖的 layout（極座標、角度）與 hit testing | 沒有 |
+| `explore` | Disk Analyzer 的瀏覽：畫面上的位置（`Location`：整個掃描裡的目錄、一個類別的第一層、從類別鑽進去的目錄）、該位置的旭日圖與清單、進入子目錄、選取與取消類別、breadcrumb。類別的第一層由 `app::Usage::entries` 組成 | 沒有 |
+| `sunburst` | 旭日圖的 layout（極座標、角度）與 hit testing；`layout_roots` 接受指定的第一圈（類別的項目），照給定的順序排、不合併 | 沒有 |
 | `format` | 容量、時間、路徑的顯示格式 | 沒有 |
 
 - 沒有 gpui 型別的 module 是純 Rust，有單元測試。
@@ -194,7 +199,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 
 ### Desktop 的類別容量條
 
-分類與統計在 core 的 `app::categories`，Desktop 只負責畫。`app::categories::breakdown(tree, home)` 回傳每個類別在掃描範圍內的 allocated bytes，以及組成它的最大資料夾（最多 10 個，由大到小）。只看路徑分類，先符合的先算：
+分類與統計在 core 的 `app::categories`，Desktop 只負責畫。`app::categories::breakdown(tree, home)` 回傳每個類別在掃描範圍內的 allocated bytes，以及組成它的所有資料夾（由大到小，同大小依路徑）。只看路徑分類，先符合的先算：
 
 | 類別 | 路徑 |
 |---|---|
@@ -208,7 +213,9 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 與 macOS 的差異：macOS 把 home 底下的 dot 目錄算在 Documents，這裡算在 Developer，所以數字不會與 macOS 設定完全一致。home 正下方的 dot 檔案（不是目錄，例如 `.zshrc`）仍算 Documents。
 - 從掃描根目錄往下走，一個節點的整棵子樹類別確定後就不再往下，不會走訪每個節點。掃描根目錄可以是 home、home 裡的資料夾或 `/`。
 - 橫跨多個類別的目錄（`/`、`/Users`、home、`~/Library`）自己佔的 block 算在該目錄本身的類別（依序是 Other、Other、Documents、System Data），所以各類別加總等於掃描根目錄的 allocated size。
-- 「組成資料夾」是整棵子樹都屬於該類別的最上層目錄：Documents 是 home 的直接子目錄；Developer 是 `~/Library/Developer` 與各個 dot 目錄；System Data 是 `~/Library` 的直接子目錄（`Developer` 除外）與系統根目錄。掃描根目錄本身就整個屬於某一類時，它自己是唯一的一筆。只列目錄，不列散檔。
+- 「組成資料夾」是整棵子樹都屬於該類別的最上層目錄：Documents 是 home 的直接子目錄；Developer 是 `~/Library/Developer` 與各個 dot 目錄；System Data 是 `~/Library` 的直接子目錄（`Developer` 除外）與系統根目錄。掃描根目錄本身就整個屬於某一類時，它自己是唯一的一筆。只列目錄，不列散檔；allocated size 是 0 的目錄不列。
+- `Usage::entries(max_folders)` 把一個類別表示成一層，是「類別裡有哪些資料夾」唯一的來源（Desktop 的旭日圖第一圈與清單、CLI 的 `scan --category` 與 `scan --json` 的 `folders` 都用它）：前 `max_folders` 個資料夾各是一筆 `Entry::Folder`，帶 `NodeId`，client 可以從那裡往下鑽；其餘的合成最多一筆 `Entry::Other(Rest)`，放在最後，沒有 `NodeId`，不能往下鑽。`Rest` 記錄 `bytes`、被合併的資料夾數 `folders` 與它們的 `folder_bytes`，以及 `loose_bytes`。`loose_bytes` 是屬於該類別但不在任何組成資料夾裡的容量：橫跨多個類別的目錄正下方的散檔，以及那些目錄自己佔的 block；算法是類別總量減掉所有組成資料夾的加總。所以每一筆的 bytes 加總一定等於類別總量。沒有剩餘（沒有被合併的資料夾，`loose_bytes` 也是 0）時沒有 Other。`Rest::describe` 給出兩個 client 共用的說明文字（`4 more folders`、`4 more folders and loose files`、`loose files`）。Desktop 用 `MAX_FOLDERS`（10），CLI 用 `--top`，預設也是 10。
+- `Category::parse` 讀類別名稱（`applications`、`documents`、`developer`、`system-data`、`trash`、`other`，不分大小寫），不認得時的錯誤訊息列出所有名稱。
 - 容量條的分母是「掃描總和 + Not covered + 可用空間」，磁碟數字用 header 已經取得的那一份 `disk_usage`，不另外再取。
 - 這個功能只有檢視與導覽，沒有任何刪除或清除動作。
 

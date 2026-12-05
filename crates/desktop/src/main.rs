@@ -17,7 +17,7 @@ mod ui;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
@@ -31,7 +31,7 @@ use shift_out_core::platform::{DiskUsage, Platform};
 use shift_out_core::scanner::ScanOptions;
 use shift_out_core::storage::HistoryEntry;
 
-use explore::DirView;
+use explore::{Crumb, DirView, Location};
 use format::human;
 use session::Session;
 use ui::Button;
@@ -65,12 +65,12 @@ struct ShiftOut {
     running: Option<Running>,
     generation: u64,
     session: Option<Session>,
-    /// Analyzer: directory on screen, with its cached chart layout and rows.
+    /// Analyzer: the directory or category on screen, with its cached chart layout and rows.
+    /// Its location says which legend item is selected.
     dir_view: Option<Rc<DirView>>,
     hovered: Option<usize>,
-    /// Analyzer: category breakdown of the current scan, and the legend item selected.
+    /// Analyzer: category breakdown of the current scan.
     categories: Vec<Usage>,
-    category: Option<Category>,
     /// Junk Inspector: candidate shown in the detail panel.
     focused: Option<usize>,
     history: Vec<HistoryEntry>,
@@ -98,7 +98,6 @@ impl ShiftOut {
             dir_view: None,
             hovered: None,
             categories: Vec::new(),
-            category: None,
             focused: None,
             history: Vec::new(),
             message: None,
@@ -118,6 +117,7 @@ impl ShiftOut {
         let task_root = root.clone();
         // Reading the saved scan and detecting junk in it run on the thread pool.
         let load = cx.background_executor().spawn(async move {
+            prune_saved_scans_once(&paths);
             let saved = app::load_saved_scan(&paths, &task_root)?;
             Some(Session::new(home, task_root, paths, saved))
         });
@@ -177,6 +177,7 @@ impl ShiftOut {
         let scan = cx.background_executor().spawn(async move {
             let mut on_progress = |p: ScanProgress| *progress.lock().unwrap() = Some(p);
             let options = ScanOptions::default();
+            prune_saved_scans_once(&paths);
             // `None` when the scan was cancelled: there is nothing to show or save.
             let scan = app::scan(
                 &paths,
@@ -259,29 +260,48 @@ impl ShiftOut {
         self.usage = MacOs.disk_usage(&session.root).ok();
         let root_id = session.tree().root_id;
         self.categories = app::breakdown(session.tree(), &self.home);
-        self.category = None;
         self.session = Some(session);
         self.focused = None;
-        self.show_dir(root_id);
+        self.show(Location::Dir(root_id));
     }
 
-    /// Rebuilds the cached chart and rows; called only when the directory changes.
-    fn show_dir(&mut self, dir: NodeId) {
+    /// Rebuilds the cached chart and rows; called only when the location changes.
+    fn show(&mut self, location: Location) {
         if let Some(session) = &self.session {
-            self.dir_view = Some(Rc::new(explore::dir_view(session.tree(), dir)));
+            let view = explore::view(session.tree(), &self.categories, &self.home, location);
+            self.dir_view = Some(Rc::new(view));
             self.hovered = None;
         }
     }
 
-    fn open_dir(&mut self, target: NodeId, cx: &mut Context<Self>) {
+    /// Moves the analyzer to where `step` leads from the location on screen.
+    fn navigate(
+        &mut self,
+        step: impl FnOnce(&shift_out_core::model::FileTree, Location) -> Location,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(session), Some(view)) = (&self.session, &self.dir_view) else {
             return;
         };
-        let next = explore::enter(session.tree(), view.dir, target);
-        if next != view.dir {
-            self.show_dir(next);
+        let next = step(session.tree(), view.location);
+        if next != view.location {
+            self.show(next);
             cx.notify();
         }
+    }
+
+    /// A click on a folder, in the chart or the list. A selected category stays selected.
+    fn open_dir(&mut self, target: NodeId, cx: &mut Context<Self>) {
+        self.navigate(|tree, at| explore::enter(tree, at, target), cx);
+    }
+
+    /// A click on a legend item: that category, or the whole scan when it was selected.
+    fn select_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        self.navigate(|tree, at| explore::select_category(tree, at, category), cx);
+    }
+
+    fn open_crumb(&mut self, crumb: Crumb, cx: &mut Context<Self>) {
+        self.navigate(|tree, at| explore::open_crumb(tree, at, crumb), cx);
     }
 
     fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
@@ -568,6 +588,16 @@ impl Render for ShiftOut {
                     .child(div().flex_1().min_h(px(0.)).child(body)),
             )
     }
+}
+
+/// Housekeeping of the saved scans, once per launch. Every background task that reads or
+/// saves a scan calls this first and waits for it, so it runs off the main thread and is over
+/// before this process can be saving a scan.
+fn prune_saved_scans_once(paths: &DataPaths) {
+    static PRUNED: Once = Once::new();
+    PRUNED.call_once(|| {
+        app::prune_saved_scans(paths);
+    });
 }
 
 fn main() {

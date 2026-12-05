@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use shift_out_core::app::{
     self, DataPaths, EditOutcome, Exclusion, Filter, IgnorePathError, RuleEdit, RuleEditError,
-    Rules, Scan,
+    Rules, Scan, Selection,
 };
 use shift_out_core::cleaner;
 use shift_out_core::model::{
@@ -87,7 +87,8 @@ pub struct Session {
     stale: bool,
     /// Set when a report could not be written to the history database.
     pub history_error: Option<String>,
-    /// Set when the saved scan could not be written or deleted.
+    /// Set when the saved scan could not be written, or could not be deleted when the
+    /// cleanup was confirmed.
     pub cache_error: Option<String>,
     /// The rules `candidates` were detected with. While they are blocked there are no
     /// candidates and no cleanup.
@@ -109,7 +110,7 @@ pub struct CleanupJob {
     plan: CleanupPlan,
     root: PathBuf,
     home: PathBuf,
-    paths: DataPaths,
+    history_db: PathBuf,
 }
 
 /// What a finished `CleanupJob` hands back to its session.
@@ -118,7 +119,6 @@ pub struct CleanupOutcome {
     report: CleanupReport,
     available_delta: Option<i128>,
     history_error: Option<String>,
-    cache_error: Option<String>,
 }
 
 fn record(db: &Path, report: &CleanupReport) -> Option<String> {
@@ -127,13 +127,13 @@ fn record(db: &Path, report: &CleanupReport) -> Option<String> {
 }
 
 impl CleanupJob {
-    /// Moves the plan's items to the Trash. The report is recorded and the saved scan is
-    /// forgotten here, right after the run and before anything is handed back.
+    /// Moves the plan's items to the Trash. The report is recorded here, right after the run
+    /// and before anything is handed back. The saved scan was already forgotten when the job
+    /// was handed out.
     pub fn run(self, platform: &dyn Platform) -> CleanupOutcome {
         let before = platform.disk_usage(&self.root).ok();
         let report = cleaner::execute(&self.plan, platform, &self.root, &self.home, false);
-        let history_error = record(&self.paths.history_db, &report);
-        let cache_error = app::forget_saved_scan_after(&report, &self.paths, &self.root);
+        let history_error = record(&self.history_db, &report);
         let after = platform.disk_usage(&self.root).ok();
         let available_delta = before
             .zip(after)
@@ -142,7 +142,6 @@ impl CleanupJob {
             report,
             available_delta,
             history_error,
-            cache_error,
         }
     }
 }
@@ -341,32 +340,26 @@ impl Session {
     }
 
     /// The checked candidates as the core selects them: a checked flag alone is never enough
-    /// to reach the cleaner. Also says whether a High one is among them.
-    fn selection(&self) -> (Vec<JunkCandidate>, bool) {
-        let picked: Vec<JunkCandidate> = self
-            .candidates
-            .iter()
-            .zip(&self.checked)
-            .filter(|(_, checked)| **checked)
-            .map(|(candidate, _)| candidate.clone())
+    /// to reach the cleaner. Indices into `candidates`.
+    fn selection(&self) -> Selection {
+        let picked: Vec<usize> = (0..self.candidates.len())
+            .filter(|&index| self.checked[index])
             .collect();
-        let every = Filter {
-            include_not_regenerable: self.filter.include_not_regenerable,
-            ..Filter::listing()
-        };
-        let selection = app::select(&picked, &every);
-        let selected = selection
-            .selected
-            .iter()
-            .map(|&index| picked[index].clone())
-            .collect();
-        (selected, selection.includes_high)
+        app::select_among(
+            &self.candidates,
+            &picked,
+            self.filter.include_not_regenerable,
+        )
     }
 
     /// (count, bytes) of the checked candidates.
     pub fn selection_total(&self) -> (usize, u64) {
-        let (selected, _) = self.selection();
-        (selected.len(), selected.iter().map(bytes_of).sum())
+        let selected = self.selection().selected;
+        let bytes = selected
+            .iter()
+            .map(|&index| bytes_of(&self.candidates[index]))
+            .sum();
+        (selected.len(), bytes)
     }
 
     /// (risk, count, bytes) for every risk level.
@@ -390,9 +383,7 @@ impl Session {
 
     /// True for a candidate that is only cleanable through the "cannot be regenerated" opt-in.
     pub fn is_not_regenerable(&self, path: &Path) -> bool {
-        self.candidate_at(path).is_some_and(|candidate| {
-            app::cleanability(candidate, false) == Err(Exclusion::NotRegenerable)
-        })
+        self.candidate_at(path).is_some_and(app::is_not_regenerable)
     }
 
     pub fn report(&self) -> Option<&CleanupReport> {
@@ -424,17 +415,20 @@ impl Session {
         if self.stage != Stage::List {
             return Err("A cleanup is already under review.".into());
         }
-        let (selected, includes_high) = self.selection();
-        if selected.is_empty() {
+        let selection = self.selection();
+        if selection.selected.is_empty() {
             return Err("Nothing is selected.".into());
         }
         let warnings = Warnings {
-            includes_high,
-            not_regenerable: selected
-                .iter()
-                .filter(|candidate| self.is_not_regenerable(&candidate.path))
-                .count(),
+            includes_high: selection.includes_high,
+            not_regenerable: selection.not_regenerable.len(),
         };
+        // The planner takes the selected candidates themselves.
+        let selected: Vec<JunkCandidate> = selection
+            .selected
+            .iter()
+            .map(|&index| self.candidates[index].clone())
+            .collect();
         let plan = cleaner::plan(self.tree(), &selected);
         let report = cleaner::execute(&plan, platform, &self.root, &self.home, true);
         self.history_error = record(&self.paths.history_db, &report);
@@ -470,11 +464,13 @@ impl Session {
             plan: plan.clone(),
             root: self.root.clone(),
             home: self.home.clone(),
-            paths: self.paths.clone(),
+            history_db: self.paths.history_db.clone(),
         };
         let (count, _) = tally(report, |o| *o == ItemOutcome::WouldTrash);
-        // Stale before the job leaves: files may move from now on.
+        // Stale before the job leaves: files may move from now on. The saved scan goes now
+        // too, so a run that is cut short cannot leave one that describes the disk before it.
         self.stale = true;
+        self.cache_error = app::forget_saved_scan(&self.paths, &self.root);
         self.stage = Stage::Cleaning {
             report: report.clone(),
             warnings: *warnings,
@@ -489,7 +485,6 @@ impl Session {
             return;
         }
         self.history_error = outcome.history_error;
-        self.cache_error = outcome.cache_error;
         self.stage = Stage::Done {
             report: outcome.report,
             available_delta: outcome.available_delta,

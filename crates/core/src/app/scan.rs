@@ -96,9 +96,26 @@ pub fn forget_saved_scan_after(
     if report.dry_run {
         return None;
     }
+    forget_saved_scan(paths, root)
+}
+
+/// Removes the saved scan of `root`; nothing saved is not an error. For a client that runs
+/// the real cleanup somewhere it cannot watch: called before the run starts, a run that is
+/// cut short cannot leave a saved scan that describes the disk before it. Returns a message
+/// when the removal failed.
+pub fn forget_saved_scan(paths: &DataPaths, root: &Path) -> Option<String> {
     scan_cache::remove(&paths.scan_cache_dir, root)
         .err()
         .map(|err| format!("Could not delete the saved scan: {err}"))
+}
+
+/// Housekeeping of the saved scans: deletes those whose scanned directory no longer exists,
+/// those of another format version and temp files an interrupted save left behind. Returns
+/// how many files were deleted; a failure counts as none, because nothing depends on this.
+/// Only the configured directory is touched. Not to be called while this process may be
+/// saving a scan: call it before the first scan can start.
+pub fn prune_saved_scans(paths: &DataPaths) -> usize {
+    scan_cache::prune(&paths.scan_cache_dir).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -366,6 +383,69 @@ mod tests {
         let next = env.scan(ScanSource::PreferSaved).unwrap();
         assert!(!next.from_saved);
         assert!(next.tree.find(&env.home().join(CACHE_A)).is_none());
+    }
+
+    #[test]
+    fn saved_scan_can_be_forgotten_before_a_cleanup_starts() {
+        let env = Env::new();
+        // Nothing saved is not an error.
+        assert_eq!(forget_saved_scan(&env.paths, env.home()), None);
+
+        env.scan(ScanSource::Fresh).unwrap();
+        let library = env.home().join("Library");
+        env.scan_root(&library, ScanSource::Fresh, &AtomicBool::new(false))
+            .unwrap();
+        let file = scan_cache::file_path(&env.paths.scan_cache_dir, env.home());
+        assert!(file.is_file());
+
+        assert_eq!(forget_saved_scan(&env.paths, env.home()), None);
+        assert!(!file.exists());
+        assert!(!env.is_saved());
+        // Only the scan of that root is forgotten.
+        assert!(load_saved_scan(&env.paths, &library).is_some());
+        assert!(!env.scan(ScanSource::PreferSaved).unwrap().from_saved);
+
+        // A failed removal is reported in the same words as after a cleanup.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let error = forget_saved_scan(&env.paths, env.home()).unwrap();
+        assert!(
+            error.starts_with("Could not delete the saved scan"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pruning_removes_only_what_is_no_longer_needed() {
+        let env = Env::new();
+        // No cache directory yet: nothing to do, and it is not created.
+        assert_eq!(prune_saved_scans(&env.paths), 0);
+        assert!(!env.paths.scan_cache_dir.exists());
+
+        env.scan(ScanSource::Fresh).unwrap();
+        let gone = env.side.path().join("scanned-then-deleted");
+        fs::create_dir(&gone).unwrap();
+        fs::write(gone.join("file"), b"x").unwrap();
+        env.scan_root(&gone, ScanSource::Fresh, &AtomicBool::new(false))
+            .unwrap();
+        // Something else in the directory is none of its business.
+        let stranger = env.paths.scan_cache_dir.join("notes.txt");
+        fs::write(&stranger, b"keep").unwrap();
+        assert_eq!(prune_saved_scans(&env.paths), 0);
+
+        fs::remove_dir_all(&gone).unwrap();
+        assert_eq!(prune_saved_scans(&env.paths), 1);
+        assert!(load_saved_scan(&env.paths, &gone).is_none());
+        assert!(env.is_saved());
+        assert!(stranger.exists());
+        assert_eq!(prune_saved_scans(&env.paths), 0);
+
+        // A cache directory that cannot be listed counts as nothing pruned.
+        let broken = DataPaths {
+            scan_cache_dir: stranger,
+            ..env.paths.clone()
+        };
+        assert_eq!(prune_saved_scans(&broken), 0);
     }
 
     #[test]

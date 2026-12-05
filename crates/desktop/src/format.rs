@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use shift_out_core::app::Exclusion;
+use shift_out_core::app;
 use shift_out_core::model::{
-    CleanupStrategy, ItemOutcome, JunkCandidate, ManagedAction, Regenerability, RiskLevel,
+    CleanupStrategy, ItemOutcome, JunkCandidate, Regenerability, RiskLevel,
 };
 
 /// The label of the Junk Inspector's opt-in switch, also named where it is the way out.
@@ -96,32 +96,25 @@ pub fn strategy_text(strategy: CleanupStrategy) -> String {
         CleanupStrategy::PermanentDelete => {
             "Permanent delete (not run by this version)".to_string()
         }
-        CleanupStrategy::ManagedOperation(action) => {
-            let tool = match action {
-                ManagedAction::DockerPrune => "docker system prune",
-                ManagedAction::SimctlDeleteUnavailable => "xcrun simctl delete unavailable",
-                ManagedAction::TmutilDeleteLocalSnapshots => "tmutil deletelocalsnapshots",
-                ManagedAction::PnpmStorePrune => "pnpm store prune",
-                ManagedAction::NpmCacheClean => "npm cache clean --force",
-                ManagedAction::EmptyTrash => "emptying the Trash in Finder",
-            };
-            format!("Managed by {tool} (not run by this version)")
-        }
+        CleanupStrategy::ManagedOperation(action) => format!(
+            "Managed by {} (not run by this version)",
+            app::managed_command(action)
+        ),
     }
 }
 
-/// Why the core does not let `candidate` be selected, in the words of the detail panel.
-pub fn exclusion_text(reason: Exclusion, candidate: &JunkCandidate) -> String {
-    match reason {
-        Exclusion::Protected => "Protected: this tool never cleans it.".to_string(),
-        Exclusion::NotMovedToTrash => format!(
-            "Only items that are moved to the Trash can be cleaned. This one: {}.",
-            strategy_text(candidate.cleanup_strategy)
-        ),
-        Exclusion::NotRegenerable => format!(
-            "It cannot be regenerated. Turn on \"{INCLUDE_NOT_REGENERABLE}\" above the list to make it selectable."
-        ),
-    }
+/// Why `candidate` cannot be selected: the core's sentence, followed by where this app's
+/// switch is when the switch is the way out. `None` when it can be selected.
+pub fn not_selectable_text(
+    candidate: &JunkCandidate,
+    include_not_regenerable: bool,
+) -> Option<String> {
+    let reason = app::exclusion_reason(candidate, include_not_regenerable)?;
+    Some(if app::is_not_regenerable(candidate) {
+        format!("{reason} Turn on \"{INCLUDE_NOT_REGENERABLE}\" above the list.")
+    } else {
+        reason
+    })
 }
 
 /// Label and, where there is one, the reason.
