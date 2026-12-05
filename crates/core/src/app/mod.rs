@@ -1,0 +1,20 @@
+//! The application layer: every decision both clients share. Which candidates may be cleaned,
+//! how filters select them, how the user's rules file is loaded and edited, when a scan is
+//! saved and forgotten, how a tree splits into storage categories, and where the app's data
+//! lives. The CLI and the desktop app are two presentations of this module; neither decides
+//! any of this itself. See `spec/architecture.md`.
+
+pub mod categories;
+pub mod paths;
+pub mod rules;
+pub mod scan;
+pub mod selection;
+
+pub use categories::{Category, Folder, MAX_FOLDERS, Usage, breakdown};
+pub use paths::DataPaths;
+pub use rules::{EditOutcome, IgnorePathError, RuleEdit, RuleEditError, Rules, ignore_form};
+pub use scan::{Scan, ScanSource, forget_saved_scan_after, load_saved_scan, scan};
+pub use selection::{
+    Exclusion, Filter, RiskError, RiskFilter, Selection, SizeError, UnknownRule, cleanability,
+    matches, parse_risks, parse_size, reclaimable_bytes, select, validate_rule_ids,
+};

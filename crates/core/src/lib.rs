@@ -1,3 +1,4 @@
+pub mod app;
 pub mod cleaner;
 pub mod detector;
 pub mod model;

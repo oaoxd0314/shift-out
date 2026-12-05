@@ -161,7 +161,7 @@ flowchart TD
 ```sh
 cargo run --release -p shift-out-cli -- --help
 cargo run --release -p shift-out-desktop
-cargo test -p shift-out-core -- cleaner storage detector scanner model   # keep the filter: the `platform` tests move files into the real Trash
+cargo test -p shift-out-core -- app cleaner storage detector scanner model   # keep the filter: the `platform` tests move files into the real Trash
 cargo test -p shift-out-cli
 cargo test -p shift-out-desktop
 ```
