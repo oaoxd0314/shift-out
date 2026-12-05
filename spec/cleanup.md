@@ -5,7 +5,7 @@
 ## 流程
 
     選取候選項目 → Cleanup Plan → Dry Run → 使用者確認
-        → 重新驗證 → 執行 → 驗證結果 → 寫入清除紀錄
+        → 逐項重新驗證 → 移到垃圾桶 → 回報結果 → 寫入清除紀錄
 
 ```rust
 pub struct CleanupPlan {
@@ -35,66 +35,63 @@ pub fn execute(
 ) -> CleanupReport;
 ```
 
-每個 `CleanupItem` 記錄建立當下的 file identity、預期路徑、類型、清除策略與風險等級。Dry Run 與實際執行是同一個 `execute`，只差 `dry_run`。`allowed_root` 是這次掃描的根目錄，範圍外的東西一律不動。
+- `plan` 為每個選取的候選項目記下掃描當時的 file identity（device ID + inode）、類型、路徑、處理方式、風險與容量。同一個路徑被選兩次只留一筆；祖先與子孫同時被選時只留祖先。
+- Dry Run 與實際執行是同一個 `execute`，只差 `dry_run`，所以 dry run 顯示的結果就是同一套檢查的結果。
+- `allowed_root` 是這次掃描的根目錄，範圍外的東西一律不動。
+- 項目依序處理，一個項目的結果不影響其他項目。
 
-每個項目的結果是 `ItemOutcome`：`Trashed`、`WouldTrash`（dry run）、`Skipped(原因)`、`Failed(原因)`、`NotExecuted(原因)`。
+每個項目的結果是 `ItemOutcome`：
+
+| 結果 | 意義 |
+|---|---|
+| `Trashed` | 已移到垃圾桶 |
+| `WouldTrash` | dry run：通過所有檢查，真正執行時會移到垃圾桶 |
+| `Skipped(原因)` | 沒通過檢查，沒有動它 |
+| `Failed(原因)` | 通過檢查，但移到垃圾桶失敗 |
+| `NotExecuted(原因)` | 處理方式不是這個版本會執行的 |
 
 ## 規則
 
-- 預設移到垃圾桶。永久刪除需要額外一次確認。
-- 這一版只執行 `MoveToTrash`。`ManagedOperation`、`InspectOnly`、`PermanentDelete` 一律回報 `NotExecuted`。
-- 移到垃圾桶用 NSFileManager，不會跳 Finder 的權限詢問。代價是 Finder 的「放回原處」可能無法使用，UI 不得承諾可以放回。
-- 不要求 root，不做 privileged helper。
-- Protected 項目一律拒絕。
-- 具破壞性的操作失敗後不自動重試。
-- 清除失敗不得讓程式崩潰。
+- 唯一會執行的處理方式是 `MoveToTrash`。
+- `ManagedOperation`（Docker、pnpm、npm、simulator、local snapshot、清空垃圾桶）、`InspectOnly`、`PermanentDelete` 的項目一律回報 `NotExecuted`，什麼都不做。兩個 client 也不會把這些項目選進 plan。
+- 移到垃圾桶用 NSFileManager，不會跳 Finder 的權限詢問。Finder 的「放回原處」可能無法使用，UI 不承諾可以放回。
+- 不要求 root，沒有 privileged helper。移不動的項目（例如權限不足）回報 `Failed`。
+- Protected 項目一律拒絕（`Skipped`）。
+- 失敗的操作不自動重試。
+- 清除失敗不會讓程式中止：錯誤都變成該項目的結果。
+- 真正的清除一定要有明確的確認：CLI 是 `--execute` 加上輸入 `yes`（或 `--yes`），Desktop 是 Review 畫面的確認按鈕。
 
 ## 執行前重新驗證
 
-掃描與清除之間檔案可能已經變了，執行前逐項確認：
+掃描與清除之間檔案可能已經變了，執行前逐項確認，依這個順序：
 
-- 檔案還在。
-- File identity（device ID + inode）沒變。
-- 路徑仍在允許範圍內。
-- 沒有被換成 symlink。
-- 沒有命中 Protected 規則。
+1. 風險不是 Protected。
+2. 處理方式是 `MoveToTrash`。
+3. 路徑的字面檢查：是絕對路徑、不含 `..`、不是 `allowed_root` 本身或它的祖先、不在 denylist。
+4. 位置檢查：項目的 parent 解析 symlink 後的真實位置必須在 `allowed_root` 的真實位置底下，並對真實位置再查一次 denylist。這一步擋掉 parent 被換成指向別處的 symlink。
+5. Identity 檢查：項目還在、device ID 與 inode 和掃描時相同、類型（檔案、目錄、symlink）和掃描時相同。掃描時沒有記到 identity 的項目直接跳過。
 
-任何一項不符就跳過該項目並回報原因。
+任何一項不符就跳過該項目（`Skipped`）並回報原因。
 
-實作上的檢查順序：Protected → 策略 → 路徑字面檢查（絕對路徑、不含 `..`、不是 `allowed_root` 或其祖先、不在 denylist）→ parent 的 canonical 位置必須在 canonical 的 `allowed_root` 內，並對 canonical 位置再查一次 denylist → file identity 與類型和掃描時相同。掃描時沒有記到 identity 的項目直接跳過。
-
-Denylist 寫死在程式裡，規則與 plan 都無法覆蓋：
+Denylist 寫死在程式裡，規則、使用者規則檔與 plan 都無法覆蓋：
 
 | 範圍 | 路徑 |
 |---|---|
 | 完全相符 | `/`、`/Users`、home 本身、`~/Library` |
 | 本身與底下所有內容 | `/System`、`/usr`、`/bin`、`/sbin`、`/Applications`、`~/Documents`、`~/Desktop`、`~/Downloads`、`~/Pictures`、`~/Movies`、`~/Music` |
 
-Home 同時以傳入的路徑與 canonical 路徑比對。
+Home 同時以傳入的路徑與解析 symlink 後的路徑比對。
 
-只重新檢查路徑無法完全避免 TOCTOU。之後評估改用 descriptor-relative 操作（`openat`、`fstatat`、`unlinkat`）。
+重新驗證與移到垃圾桶都是以路徑操作，兩者之間仍有一段很短的時間差。
 
 ### 用存檔的掃描結果清除
 
-Desktop 可以用上一次啟動留下的掃描存檔（scan cache，見 [architecture.md](architecture.md)）直接清除，不強制先重掃。這件事安全與否完全靠上面的重新驗證：存檔裡的 identity 與類型就是掃描當時記下的，`execute` 逐項拿它們與磁碟現況比對，掃描之後被刪掉、被換掉或變成 symlink 的項目會被跳過，存檔多舊都一樣。存檔過期只會讓更多項目被跳過、容量數字不準，不會讓清除範圍變大。
+Desktop 可以用上一次啟動留下的掃描存檔（scan cache，見 [architecture.md](architecture.md)）直接清除，不強制先重掃。這件事安全與否完全靠上面的重新驗證：存檔裡的 identity 與類型就是掃描當時記下的，`execute` 逐項拿它們與磁碟現況比對，掃描後被刪掉、被換掉或變成 symlink 的項目會被跳過，存檔多舊都一樣。存檔過期只會讓更多項目被跳過、容量數字不準，不會讓清除範圍變大。
 
-- 掃描不是這次啟動做的時候，Review 畫面必須顯示掃描時間。
-- 真正清除（非 dry run）之後刪除該根目錄的存檔；dry run 不刪。這是在「清除後這次掃描視為過期、必須重掃才能再清」之外多加的一條，確保下次啟動不會拿清除前的資料出來顯示。
+- 掃描不是這次啟動做的時候，Review 畫面顯示掃描時間。
+- 真正清除（非 dry run）後刪除該根目錄的存檔；dry run 不刪。這確保下次啟動不會拿清除前的資料出來顯示。
 - 存檔刪除失敗只顯示訊息；留下來的舊存檔下次仍會經過同樣的重新驗證。
-
-## Managed cleanup
-
-下列項目用工具自己的清理機制，不直接刪檔：
-
-- pnpm store
-- Docker
-- 套件管理器快取
-- Simulator 資料
-- APFS local snapshot
-
-Managed action 是程式內建的 allowlist，參數固定且明確。規則檔不能提供指令。
-
-目前 managed action 只有列舉，尚未實作執行；這類項目在清除時回報 `NotExecuted`。
+- Desktop 在一次真正的清除後把這次掃描視為過期，必須重掃才能再清。
 
 ## 部分失敗
 
@@ -102,36 +99,41 @@ Managed action 是程式內建的 allowlist，參數固定且明確。規則檔�
 
 - 成功的項目保留結果。
 - 失敗的項目記錄原因。
-- 整批不得標示為成功。
+- 每個項目的結果分開回報；CLI 在有項目失敗時以非零結束。
 
-## 回報實際回收的空間
+## 回報結果
 
-移到垃圾桶不釋放空間，要清空垃圾桶才會。既然目標是減少 System Data，清除結果必須把這件事講清楚，分開顯示：
+移到垃圾桶不釋放空間，要清空垃圾桶才會。真正執行後，兩個 client 都分開顯示：
 
-- 選取的容量
-- 已移到垃圾桶的容量
-- 已永久刪除的容量
-- 預估可回收容量
-- 觀測到的可用空間變化
+- 選取的項目與容量（CLI）
+- 已移到垃圾桶的項目數與容量
+- 跳過、失敗、未執行的項目數，以及每個項目的原因
+- 觀測到的可用空間變化（清除前後各取一次磁碟的 available bytes）
+- 一句說明：清空垃圾桶前空間不會釋放
 
-可用空間的變化會受其他程式與 snapshot 影響，只當觀測值，不當保證。
+可用空間的變化會受其他程式與 snapshot 影響，輸出裡明講它只是觀測值，不是保證。
 
 ## 清除紀錄
 
-每次執行寫入 SQLite，每個項目一筆：plan id、時間、是否 dry run、路徑、策略、容量、結果、原因。Dry run 也會記錄。
+每次執行寫入 SQLite，每個項目一筆：plan id、時間、是否 dry run、路徑、處理方式、容量、結果、原因。Dry run 也會記錄。
 
-資料庫在 `~/Library/Application Support/shift-out/history.db`，CLI 與 Desktop 共用；CLI 可用 `--db` 指到別處。History 畫面與 `history` 指令讀這份資料。
+資料庫在 `~/Library/Application Support/shift-out/history.db`，CLI 與 Desktop 共用；CLI 可用 `--db` 指到別處。Desktop 的 History 畫面與 CLI 的 `history` 指令讀這份資料。
 
 ## 測試
 
-所有會刪東西的自動化測試只在 tempfile 建立的隔離目錄或專用測試 volume 內執行。必測情境：
+會刪東西的自動化測試只在 tempfile 建立的隔離目錄內執行，cleaner 的測試用假的 `Platform`，不碰真的垃圾桶。唯一的例外是 `platform` 的測試，它把 tempfile 內的測試檔移進真的垃圾桶。
 
-- Symlink 替換
-- Path traversal
-- 刪除 Protected 路徑
-- 清除範圍超出選定的根目錄
-- 過期的 Cleanup Plan
-- 惡意規則檔
-- 清除前檔案被修改或替換
+測試涵蓋的情境：
+
+- 項目在 plan 建立後被刪除、被同路徑的新檔案取代、類型改變
+- 目錄被換成指向範圍外的 symlink；parent 被換成指向範圍外的 symlink
+- 含 `..` 的路徑、相對路徑
+- 清除範圍超出掃描根目錄；掃描根目錄本身與它的祖先
+- Protected 項目
+- Denylist 的每一條，包含經過 symlink 的寫法
+- 沒有 identity 的項目
 - 父子目錄重疊選取
-- 用存檔的掃描結果清除時，掃描後被替換的項目
+- 一個項目失敗不影響其他項目
+- `InspectOnly`、`ManagedOperation`、`PermanentDelete` 不被執行
+- 帶有未知欄位（例如指令）的規則檔被拒絕
+- 用存檔的掃描結果清除時，掃描後被替換的項目被跳過

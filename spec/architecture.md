@@ -1,42 +1,39 @@
 # Architecture
 
-架構圖見 [../README.md](../README.md)，原圖在 [assets/architecture.png](assets/architecture.png)。
+![架構圖](assets/architecture.png)
 
 ## 分層
 
 | 層 | 內容 | 規則 |
 |---|---|---|
-| Presentation | GPUI Desktop、Rust CLI | 只依賴 Application Layer |
-| Application | Scan session、狀態、清除流程的協調 | 不含 UI 程式碼 |
-| Core Engine | Scanner、Shared Index、Disk Analyzer、Junk Detector、Cleanup Engine | 不依賴 GPUI，不直接呼叫 OS-specific API |
-| Platform | POSIX 與 macOS FFI | 透過 trait 提供給 Core |
-| Persistence | SQLite（設定、清除紀錄）、TOML（規則）、scan cache（掃描結果的二進位檔） | |
+| Presentation | GPUI Desktop 的各個 view、CLI 的參數解析與輸出 | 不直接碰檔案系統，只透過下面兩層 |
+| Application | 掃描、辨識、Review、清除的流程協調。Desktop 是 `session` 與 `rules` 兩個 module，CLI 是 `shift-out-cli` 的 `run` 與各指令的函式 | 不含 UI 型別；platform 一律用參數傳入 |
+| Core Engine | Scanner、檔案樹（Shared Index）、Junk Detector、Cleanup Engine | 不依賴 GPUI；刪除、磁碟用量這類 OS 操作只透過 `Platform` trait |
+| Platform | `Platform` trait 與 macOS 實作 | |
+| Persistence | SQLite（清除紀錄）、TOML（內建規則與使用者規則檔）、scan cache（掃描結果的二進位檔） | |
 
-所有東西跑在同一個 process，層與層之間用 Rust 型別、channel 與 async task 溝通，沒有 IPC。
+所有東西跑在同一個 process，層與層之間用 Rust 型別與函式呼叫溝通，沒有 IPC。
 
 Core 內的資料流：
 
-    Scanner → Shared File System Index → Disk Analyzer ─┐
-                                       → Junk Detector ─┴→ Cleanup Engine
+    Scanner → FileTree ─→ Disk Analyzer（容量統計與瀏覽，在 client 內）
+                       └→ Junk Detector → Cleanup Engine
 
-掃描一次產生索引，分析與辨識都讀同一份。需要讀檔案內容的分析（重複檔案）另外按需執行。
+掃描一次產生一棵檔案樹，容量分析與垃圾辨識都讀同一份。
 
 ## Crate 劃分
-
-先用三個 crate，邊界穩定後再拆：
 
     shift-out/
     ├── Cargo.toml
     ├── crates/
-    │   ├── core/       package `shift-out-core`；scanner、detector、cleaner、platform、storage 以 module 存在
+    │   ├── core/       package `shift-out-core`：module `scanner`、`detector`、`cleaner`、`platform`、`storage`、`model`
     │   ├── cli/        package `shift-out-cli`，binary 名稱 `shift-out`
     │   └── desktop/    package `shift-out-desktop`
-    ├── rules/          TOML 規則檔
+    ├── rules/          內建規則（TOML），編譯時嵌進 core
+    ├── packaging/      Homebrew formula 與 cask 的樣板
     └── spec/
 
-Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。
-
-Application Layer 一開始放在 `core` 內的一個 module。當 `core` 內某個 module 需要獨立測試或編譯時間變成問題時再拆 crate。
+Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 與 `desktop` 都只依賴 `shift-out-core`，彼此不依賴。
 
 ## 資料模型
 
@@ -54,7 +51,7 @@ pub struct FileNode {
     pub allocated_size: u64,
     pub modified_at: Option<SystemTime>,
     pub identity: Option<FileIdentity>,  // device_id + inode
-    pub scan_status: ScanStatus,
+    pub scan_status: ScanStatus,     // Ok / PermissionDenied / Error
 }
 
 pub struct FileTree {
@@ -65,44 +62,36 @@ pub struct FileTree {
 }
 ```
 
-目錄節點的 `logical_size` 與 `allocated_size` 是整棵子樹的加總。
-
+- 目錄節點的 `logical_size` 與 `allocated_size` 是整棵子樹的加總。
 - 檔名用 `OsString`，不強制 UTF-8。
 - 節點不存完整路徑，需要時沿 `parent_id` 重建（`path_of`）；反向用 `find(path)` 逐層比對名稱。
-- UI 透過不可變 snapshot 或共享所有權讀取檔案樹，不在每次更新時複製。
+- Scanner 產生的樹，root 是 node 0，parent 的 id 一定比 child 小。
 
 `JunkCandidate` 與 `CleanupPlan` 分別定義在 [junk-detection.md](junk-detection.md) 與 [cleanup.md](cleanup.md)。
 
-## Scan cache
-
-掃描結果存檔，讓 Desktop 不必每次啟動都重掃。實作在 `core` 的 `storage::scan_cache`（`save` / `load` / `remove`），只有 Desktop 使用，CLI 不用。
-
-- **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
-- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
-- **隱私**：檔案包含掃描範圍內的所有檔名，所以只留在本機、權限 0600。寫入是先寫同目錄的暫存檔、`fsync`、再 rename，不會留下寫到一半的檔。
-- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 1），整數用 LEB128，結尾有 end marker。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
-- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。沒有 checksum，所以數值被改掉但結構仍一致的損毀偵測不到。
-- **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
-- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）之後刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
-- **Desktop 的流程**：`session::scanned`（掃完後存檔並建立 session）與 `session::open`（有存檔就回傳 session，沒有就回報需要掃描）都在背景 thread 執行。存檔寫入或刪除失敗只顯示訊息，不影響這次的掃描結果。
-
-實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 71–97 ms、載入約 83 ms、檔案 55.9 MB（每個節點約 56 bytes）。
-
 ## Scanner
 
-- 在背景 worker 執行，不阻塞 UI thread。
-- 只讀 metadata：名稱、類型、logical size、allocated size、mtime、device ID、inode、權限狀態。不讀檔案內容。
-- 預設不跟隨 symlink，不跨越 volume。
-  - 掃描根目錄本身如果是 symlink 會被解析（它是使用者明確指定的路徑）；底下遇到的 symlink 一律不跟隨。
-  - 不跨 volume 的規則已實作（`ScanOptions.cross_volumes`，比對 device ID），但沒有測試涵蓋。
-- 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size 則包含目錄自己的 block，所以總和與 `du` 一致。
-- 目前是單執行緒走訪（`std::fs::read_dir`）。
-- 單一檔案失敗不中止掃描；權限不足的目錄明確標示，掃描結果區分完整與不完整。
-- 透過 bounded channel 批次回報進度，UI 每秒更新 5–10 次，不逐檔觸發 render。
-- 支援 cooperative cancellation。
-- 進度不顯示百分比（事前不知道總數），顯示已掃描數量、已發現容量、目前目錄、經過時間。
+```rust
+pub fn scan(
+    root: &Path,
+    opts: &ScanOptions,                       // cross_volumes: bool，預設 false
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ScanProgress),
+) -> ScanResult;                              // tree、errors、complete
+```
 
-走訪策略先用 `std::fs::read_dir` 建立正確性基準，再 benchmark `walkdir`、`jwalk`、`getattrlistbulk`。不預設平行一定比較快。
+- 只讀 metadata：名稱、類型、logical size、allocated size、mtime、device ID、inode。不讀檔案內容。
+- 單執行緒走訪：每個目錄一次 `std::fs::read_dir`，每個項目一次 `symlink_metadata`。
+- 不跟隨 symlink。掃描根目錄本身如果是 symlink 會被解析（它是呼叫端明確指定的路徑）；底下遇到的 symlink 只記錄成一個節點。
+- 預設不跨越 volume：device ID 與根目錄不同的目錄只記錄成一個節點，不往下走。`ScanOptions.cross_volumes` 設為 true 才會進去；兩個 client 都用預設值。
+- 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size（`st_blocks × 512`）包含目錄自己的 block，所以總和與 `du` 一致。
+- Hard link：link 數大於 1 的檔案以 device ID + inode 去重，只有第一次遇到的路徑計入容量，其餘路徑的容量是 0。
+- 單一項目或目錄讀取失敗不中止掃描：錯誤記在 `errors`（路徑、是權限不足還是其他錯誤、訊息），讀不到的目錄的 `scan_status` 標成 `PermissionDenied` 或 `Error`，`complete` 變成 false。掃描途中消失的項目直接略過。
+- 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。
+- Cooperative cancellation：每開始處理一個目錄前檢查一次 `cancel`，被取消的掃描回傳到目前為止的樹，`complete` 是 false。
+- 程式不檢查也不要求 Full Disk Access；沒有授權而讀不到的目錄就是上面的不完整掃描。
+
+實測（2026-12-05，release build，一台機器）：掃描 `~/Library/Caches`（220 萬筆、44.6 GiB）87 秒，allocated 總和與 `du -sk` 完全相同；`junk ~/Library` 的 peak RSS 約 486 MB。
 
 ## 容量的三種定義
 
@@ -114,11 +103,11 @@ pub struct FileTree {
 
 三者不能互相代替。影響 reclaimable 的因素：
 
-- **Hard link**：用 device ID + inode 去重，避免重複計算；還有其他 link 時，刪掉一個路徑不釋放空間。
-- **APFS clone**：不同 inode 仍可能共享區塊，不承諾精確計算。
+- **Hard link**：還有其他 link 時，刪掉一個路徑不釋放空間。
+- **APFS clone**：不同 inode 仍可能共享區塊，程式不偵測。
 - **Snapshot**：刪除的檔案可能仍被 snapshot 保留，刪除成功不等於空間增加。
 
-因此 reclaimable 允許是未知（`Option<u64>`）。磁碟已用量與掃描總和的差額標為 Unaccounted Space，不歸類為垃圾。
+因此候選項目的 `estimated_reclaimable_bytes` 型別是 `Option<u64>`，目前一律填該節點的 allocated size，當作估計值。清除後另外回報觀測到的可用空間變化（見 [cleanup.md](cleanup.md)）。磁碟已用量與掃描總和的差額顯示為「not covered by this scan」，不歸類為垃圾。
 
 ## Platform
 
@@ -131,61 +120,58 @@ pub trait Platform {
 }
 ```
 
-只實作 macOS。Full Disk Access 由使用者在系統設定授權，沒有授權時以不完整掃描回報。
+只有 macOS 實作（`platform::macos::MacOs`）：
 
-## 技術選型
-
-| 用途 | 選擇 |
+| 方法 | 實作 |
 |---|---|
-| UI | GPUI `=0.2.2` + `runtime_shaders`，不用 gpui-component |
-| 目錄走訪 | `std::fs` 起步，benchmark 後決定 |
-| 平行處理 | Rayon（尚未使用，目前單執行緒） |
-| 事件 | Bounded channel |
-| 原生整合 | libc、`trash` crate（NSFileManager） |
-| 規則 | TOML + Serde |
-| 持久化 | SQLite（rusqlite）；scan cache 是自己寫的二進位格式 |
-| 內容雜湊 | BLAKE3（只用於重複檔案偵測） |
-| 錯誤處理 | thiserror |
-| Logging | tracing（預設不記錄完整路徑；尚未加入） |
-| CLI | clap |
-| 測試與 benchmark | cargo test、tempfile；Criterion 尚未加入 |
+| `disk_usage` | `statfs`，回傳 total、free、available bytes |
+| `file_identity` | `lstat` 的 device ID 與 inode（symlink 回傳的是 link 本身） |
+| `move_to_trash` | `trash` crate 的 NSFileManager 模式；symlink 被移走的是 link 本身，不是目標 |
+| `reveal_in_file_manager` | `open -R` |
 
-## 效能目標
+Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試用假的 `Platform` 取代。
 
-工程上的初始目標，有 benchmark baseline 後再調整。
+## 清除紀錄
 
-| 指標 | 目標 |
-|---|---|
-| 掃描速度 | 與相同範圍的 `du` 相當 |
-| 記憶體 | 100 萬筆節點低於 300 MiB |
-| UI | 60 FPS |
-| 取消延遲 | 低於 500 ms |
-| 一般掃描讀取檔案內容 | 0 次 |
+`storage::History` 是一個 SQLite 檔，一張表 `cleanup_history`，每個清除項目一筆：plan id、開始時間、是否 dry run、路徑（原始 bytes）、策略、容量、結果、原因。`record` 把一份報告的所有項目放在同一個 transaction 寫入；`list` 由新到舊列出，解不出來的列會被跳過，不影響其他列。CLI 與 Desktop 共用同一個檔，開啟時設 5 秒的 busy timeout。
 
-實測（2026-12-05，release build，單執行緒）：
+## Scan cache
 
-| 項目 | 結果 |
-|---|---|
-| 掃描 `~/Library/Caches`（220 萬筆、44.6 GiB） | 87 秒；allocated 總和與 `du -sk` 完全相同 |
-| `junk ~/Library` 的記憶體 | peak RSS 約 486 MB，超過「100 萬筆低於 300 MiB」的目標 |
+掃描結果存檔，讓 Desktop 不必每次啟動都重掃。實作在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`），只有 Desktop 使用，CLI 不用。
 
-已經找到但還沒做的便宜改善：
+- **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
+- **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
+- **隱私**：檔案包含掃描範圍內的所有檔名，所以只留在本機、權限 0600。寫入是先寫同目錄的暫存檔、`fsync`、再 rename，不會留下寫到一半的檔。
+- **格式**：自己寫的二進位格式，沒有額外的 crate、不壓縮。開頭是 magic（`SHOUTSCN`）與格式版本（目前 1），整數用 LEB128，結尾有 end marker。格式有任何改動都要改版本號；版本不同的檔直接當作沒有存檔，不做遷移。
+- **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。格式沒有 checksum，所以數值被改掉但結構仍一致的損毀偵測不到。
+- **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
+- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）後刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
+- **Desktop 的流程**：`session::scanned`（掃完後存檔並建立 session）與 `session::open`（有存檔就回傳 session，沒有就回報需要掃描）都在背景 thread 執行。存檔寫入或刪除失敗只顯示訊息，不影響這次的掃描結果。
 
-- 子節點改成一段連續的 id 範圍，取代 `Vec<Vec<NodeId>>`。
-- 檔名集中放在一個共用的 byte arena，不要每個節點一個 `OsString`。
+實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 71–97 ms、載入約 83 ms、檔案 55.9 MB（每個節點約 56 bytes）。
 
-## Desktop 的大量資料處理
+## Desktop 的結構
 
-- 檔案清單虛擬化，樹狀結構延遲展開。
-- 旭日圖設最小弧度門檻，太小的區塊合併顯示；幾何結果快取。
-- 旭日圖的 layout 計算（極座標、角度、hit testing）與 GPUI rendering 分開，可以單獨測試。
+| Module | 內容 | 有沒有 gpui 型別 |
+|---|---|---|
+| `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task | 有 |
+| `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件 | 有 |
+| `session` | 一次掃描與它的整個生命週期：候選項目、勾選、Review（dry run）、確認清除、過期狀態、scan cache 的存取 | 沒有 |
+| `rules` | 使用者規則檔的載入（fail closed）與 Settings 的修改 | 沒有 |
+| `quick_select` | 風險 chip 與大小篩選的邏輯 | 沒有 |
+| `explore` | Disk Analyzer 的目錄瀏覽：目前目錄的旭日圖與清單、進入子目錄 | 沒有 |
+| `sunburst` | 旭日圖的 layout（極座標、角度）與 hit testing | 沒有 |
+| `categories` | 類別容量條的分類與統計 | 沒有 |
+| `format` | 容量、時間、路徑的顯示格式 | 沒有 |
 
-實作現況：
-
-- 旭日圖 layout（`sunburst`）、目錄瀏覽與選取（`explore`）、類別統計（`categories`）、掃描、scan cache 的存取與清除的 session 邏輯（`session`）是不含 gpui 型別的純 Rust module，有單元測試。Rendering 只在 `main` 與各 `*_view` module。
-- 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`Session::confirm`），只能從 Review 畫面的確認按鈕走到。
-- 已知限制：清除目前在 main thread 執行，執行期間視窗會凍結。掃描是在背景執行。
+- 沒有 gpui 型別的 module 是純 Rust，有單元測試。
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
+- 掃描、存檔、載入存檔與辨識在 GPUI 的 background executor 執行。Scanner 的進度寫進一個共用的 slot，UI 每 150 ms 讀一次並重畫，不逐項觸發 render。
+- Review 的 dry run 與真正的清除在 main thread 執行。
+- 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`Session::confirm`），只能從 Review 畫面的確認按鈕走到。
+- 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
+- 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不再往下走。Layout 與清單只在切換目錄時重算。
+- 視窗預設 1180 × 780，最小 980 × 740。
 
 ### Desktop 的類別容量條
 
@@ -206,3 +192,16 @@ pub trait Platform {
 - 「組成資料夾」是整棵子樹都屬於該類別的最上層目錄：Documents 是 home 的直接子目錄；Developer 是 `~/Library/Developer` 與各個 dot 目錄；System Data 是 `~/Library` 的直接子目錄（`Developer` 除外）與系統根目錄。掃描根目錄本身就整個屬於某一類時，它自己是唯一的一筆。只列目錄，不列散檔。
 - 容量條的分母是「掃描總和 + Not covered + 可用空間」，磁碟數字用 header 已經取得的那一份 `disk_usage`，不另外再取。
 - 這個功能只有檢視與導覽，沒有任何刪除或清除動作。
+
+## 使用的技術
+
+| 用途 | 選擇 |
+|---|---|
+| UI | gpui `=0.2.2` + `runtime_shaders` |
+| 目錄走訪 | `std::fs`（`read_dir`、`symlink_metadata`） |
+| 原生整合 | `libc`（`statfs`）、`trash` crate（NSFileManager） |
+| 規則 | TOML（`toml`）+ `serde` |
+| 持久化 | SQLite（`rusqlite`，bundled）；scan cache 是自己寫的二進位格式 |
+| 錯誤處理 | `thiserror` |
+| CLI | `clap` |
+| 測試 | `cargo test`、`tempfile` |
