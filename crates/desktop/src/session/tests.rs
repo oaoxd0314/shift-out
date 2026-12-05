@@ -626,14 +626,6 @@ fn selection_totals_follow_the_checkboxes() {
     assert_eq!(session.selection_total(), (3, a + b + logs));
     session.toggle(index_of(&session, "Library/Caches/com.example.a"));
     assert_eq!(session.selection_total(), (2, b + logs));
-
-    let totals = session.risk_totals();
-    assert_eq!(
-        totals.map(|(risk, count, _)| (risk, count)),
-        [(Low, 3), (Medium, 3), (High, 2), (Protected, 1)]
-    );
-    let all: u64 = session.candidates.iter().map(bytes_of).sum();
-    assert_eq!(totals.iter().map(|(_, _, bytes)| bytes).sum::<u64>(), all);
 }
 
 #[test]

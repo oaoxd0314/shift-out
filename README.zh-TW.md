@@ -109,7 +109,7 @@ Sidebar 有四個畫面：Disk Analyzer、Junk Inspector、History、Settings。
 
 1. 按 Scan Home，或按 Choose Folder… 選別的資料夾。掃描只讀取，不改任何東西。結果會存下來，下次啟動直接載入；要更新就按 Rescan。
 2. Disk Analyzer 顯示各類別的用量、旭日圖與目前資料夾的內容。點圖上的區塊或資料夾往下看。這個畫面不能刪任何東西。
-3. Junk Inspector 列出候選項目的 RECLAIMABLE、RISK、RULE、PATH。RECLAIMABLE 是移除這個項目預估能釋放的容量；資料夾裡有檔案被別處 hard link 時，它比資料夾在磁碟上的大小小。點一列可以看到兩個數字、Why 與 Side effect。勾選想清的項目，或用 Select chip（Low、Medium、High）與 Reclaimable chip（All、≥ 1 GB、≥ 100 MB）。Never clean this 會把該路徑加進 ignore 清單。
+3. Junk Inspector 列出候選項目的 RECLAIMABLE、RISK、RULE、PATH。RECLAIMABLE 是移除這個項目預估能釋放的容量；資料夾裡有檔案被別處 hard link 時，它比資料夾在磁碟上的大小小。點一列，右邊的側邊欄顯示它的完整資訊：規則、完整路徑、兩個數字、Why、Side effect、能否重新產生、清除的方式。側邊欄的 Reveal in Finder 會在 Finder 顯示該項目，Never clean this 會把該路徑加進 ignore 清單。勾選想清的項目，或點清單上方的風險 chip，例如 `Low 2 · 136.5 MB`：等級、涵蓋的項目數、能釋放的容量。chip 上的方框在都沒勾時是空的，勾了一部分時是一條橫線，全勾時填滿。Filters 開啟對話框，裡面有 Reclaimable size 的級距（All、≥ 100 MB、≥ 1 GB）、規則清單與 Include items that cannot be regenerated；每個修改立即生效，按 Done、Escape 或點對話框外面關閉。使用中的每個篩選條件是清單上方的一個標籤（`≥ 1 GB ×`）；點標籤移除它，按 Reset 移除全部。
 4. 按 Review Cleanup 看勾選項目的 dry run，再按 Remove N items…。這時會跳出對話框再問一次「Delete N items permanently?」：Delete permanently 永久刪除並立即釋放空間，Move to Trash instead 把項目留在垃圾桶直到你清空它，Cancel 或 Escape 回到 Review。整個 App 只有這兩個按鈕會移除東西。
 5. 接著是載入畫面，分成三個步驟：1 Removing、2 Updating scan、3 Finding junk，有一條進度條與目前處理的項目。移除不能取消。第二步在記憶體中把被移除的項目從掃描結果拿掉，不重新掃描磁碟；只有在某個項目失敗時，它才是 2 Rescanning 並重新掃描該資料夾，Stop rescan 會略過這次掃描。完成後回到候選清單，清單來自更新後的掃描結果，篩選條件維持不變，上方有一則通知說明結果，例如「Deleted 12 items, 3.4 GB freed」。有項目被跳過或失敗時，按 Details 看逐項結果。
 6. History 列出過去的紀錄與每次執行的 disposal（Delete 或 Trash）。Settings 編輯規則檔：把規則設成 Default、Low、Medium、High 或 Protected，用 Remove 移除 ignore 的路徑，手動改過檔案之後按 Reload。

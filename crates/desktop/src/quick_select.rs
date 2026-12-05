@@ -179,6 +179,73 @@ pub fn rule_chips(session: &Session) -> Vec<RuleChip> {
     chips
 }
 
+/// One part of the session's filter that narrows the list or widens what may be checked.
+/// The row of active filter conditions shows one removable tag for each.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    /// A size step other than "All".
+    MinSize(u64),
+    /// A rule id in the rule filter.
+    Rule(String),
+    /// The opt-in for items that cannot be regenerated.
+    NotRegenerable,
+}
+
+impl Condition {
+    /// The text of its tag.
+    pub fn label(&self) -> String {
+        match self {
+            Condition::MinSize(bytes) => size_label(*bytes),
+            Condition::Rule(id) => id.clone(),
+            Condition::NotRegenerable => "Not regenerable".to_string(),
+        }
+    }
+}
+
+/// The conditions `filter` carries: the size step, then each rule in the order it was
+/// added, then the opt-in. Empty for the filter of a new session.
+pub fn conditions(filter: &Filter) -> Vec<Condition> {
+    let mut conditions = Vec::new();
+    if filter.min_size > 0 {
+        conditions.push(Condition::MinSize(filter.min_size));
+    }
+    conditions.extend(filter.rules.iter().cloned().map(Condition::Rule));
+    if filter.include_not_regenerable {
+        conditions.push(Condition::NotRegenerable);
+    }
+    conditions
+}
+
+/// The label of the button that opens the Filters dialog: it counts the active conditions.
+pub fn filters_label(active: usize) -> String {
+    match active {
+        0 => "Filters".to_string(),
+        count => format!("Filters \u{b7} {count}"),
+    }
+}
+
+/// A click on a condition's tag: the condition is taken out of the session's filter and the
+/// rest of the filter stays. The session's own setters do it, so that turning the opt-in
+/// off unchecks what only it made checkable.
+pub fn remove(session: &mut Session, condition: &Condition) {
+    match condition {
+        Condition::MinSize(_) => session.set_min_size(0),
+        Condition::Rule(id) => {
+            if session.filter().rules.contains(id) {
+                session.toggle_rule(id);
+            }
+        }
+        Condition::NotRegenerable => session.set_include_not_regenerable(false),
+    }
+}
+
+/// "Reset": every condition is taken out.
+pub fn reset(session: &mut Session) {
+    for condition in conditions(session.filter()) {
+        remove(session, &condition);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,5 +863,120 @@ mod tests {
             .collect();
         assert_eq!(visible(&session), listed);
         assert_eq!(visible(&session), [0, 1, 5, 7, 8, 9]);
+    }
+
+    fn filter(min_size: u64, rules: &[&str], include: bool) -> Filter {
+        Filter {
+            risks: RiskFilter::Any,
+            min_size,
+            rules: rules.iter().map(|rule| rule.to_string()).collect(),
+            include_not_regenerable: include,
+        }
+    }
+
+    fn rule(id: &str) -> Condition {
+        Condition::Rule(id.to_string())
+    }
+
+    #[test]
+    fn conditions_list_what_the_filter_carries() {
+        // The filter of a new session carries nothing.
+        assert_eq!(conditions(session().filter()), []);
+        assert_eq!(conditions(&filter(0, &[], false)), []);
+
+        assert_eq!(
+            conditions(&filter(GB, &[], false)),
+            [Condition::MinSize(GB)]
+        );
+        // One condition per rule, in the order the rules were added.
+        assert_eq!(
+            conditions(&filter(0, &["logs", "cache"], false)),
+            [rule("logs"), rule("cache")]
+        );
+        assert_eq!(
+            conditions(&filter(0, &[], true)),
+            [Condition::NotRegenerable]
+        );
+        assert_eq!(
+            conditions(&filter(MB100, &["cache", "build"], true)),
+            [
+                Condition::MinSize(MB100),
+                rule("cache"),
+                rule("build"),
+                Condition::NotRegenerable,
+            ]
+        );
+    }
+
+    #[test]
+    fn condition_tags_and_the_filters_button_are_labelled() {
+        assert_eq!(Condition::MinSize(GB).label(), "\u{2265} 1 GB");
+        assert_eq!(Condition::MinSize(MB100).label(), "\u{2265} 100 MB");
+        assert_eq!(rule("npm-cache").label(), "npm-cache");
+        assert_eq!(Condition::NotRegenerable.label(), "Not regenerable");
+
+        assert_eq!(filters_label(0), "Filters");
+        assert_eq!(filters_label(1), "Filters \u{b7} 1");
+        assert_eq!(filters_label(2), "Filters \u{b7} 2");
+        // The button counts the conditions: each rule is one.
+        let all = filter(MB100, &["cache", "build"], true);
+        assert_eq!(filters_label(conditions(&all).len()), "Filters \u{b7} 4");
+        assert_eq!(
+            filters_label(conditions(&filter(0, &[], false)).len()),
+            "Filters"
+        );
+    }
+
+    #[test]
+    fn removing_a_condition_leaves_the_rest_of_the_filter() {
+        // The filter a session has after `condition` is removed from (min_size, rules, include).
+        let after = |min_size: u64, rules: &[&str], include: bool, condition: Condition| {
+            let mut session = session();
+            set_filter(&mut session, min_size, rules, include);
+            assert_eq!(*session.filter(), filter(min_size, rules, include));
+            remove(&mut session, &condition);
+            session.filter().clone()
+        };
+        let all = |condition| after(MB100, &["cache", "build"], true, condition);
+        assert_eq!(
+            all(Condition::MinSize(MB100)),
+            filter(0, &["cache", "build"], true)
+        );
+        assert_eq!(all(rule("cache")), filter(MB100, &["build"], true));
+        assert_eq!(all(rule("build")), filter(MB100, &["cache"], true));
+        assert_eq!(
+            all(Condition::NotRegenerable),
+            filter(MB100, &["cache", "build"], false)
+        );
+        // A rule that is not in the filter: nothing changes, and it is not added.
+        assert_eq!(all(rule("logs")), filter(MB100, &["cache", "build"], true));
+        // Each kind alone leaves the filter of a new session.
+        let none = filter(0, &[], false);
+        assert_eq!(after(GB, &[], false, Condition::MinSize(GB)), none);
+        assert_eq!(after(0, &["logs"], false, rule("logs")), none);
+        assert_eq!(after(0, &[], true, Condition::NotRegenerable), none);
+        assert_eq!(*session().filter(), none);
+    }
+
+    #[test]
+    fn removing_the_opt_in_unchecks_what_it_allowed_and_reset_removes_every_condition() {
+        let mut session = session();
+        set_filter(&mut session, 0, &["cache", "logs"], true);
+        // A rule that is not in the filter is not added by removing it.
+        remove(&mut session, &rule("build"));
+        assert_eq!(session.filter().rules, ["cache", "logs"]);
+
+        // Taking the opt-in out unchecks what only it made checkable; the rest stays checked.
+        click(&mut session, Low);
+        assert_eq!(checked(&session), [0, 1, 3, 6]);
+        remove(&mut session, &Condition::NotRegenerable);
+        assert_eq!(checked(&session), [0, 1, 3]);
+
+        set_filter(&mut session, GB, &["cache", "build"], true);
+        reset(&mut session);
+        assert_eq!(*session.filter(), filter(0, &[], false));
+        assert_eq!(conditions(session.filter()), []);
+        // Reset is not Clear: what is checked and may still be checked stays checked.
+        assert_eq!(checked(&session), [0, 1, 3]);
     }
 }

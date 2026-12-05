@@ -1,12 +1,13 @@
 //! shift-out desktop: scan, inspect junk, review and run a cleanup, show history.
 //! Rendering only lives in this file and the `*_view` modules; the logic is in
-//! `session`, `progress`, `quick_select`, `explore` and `sunburst`, and every decision they
-//! make is the core's (`shift_out_core::app`).
+//! `session`, `progress`, `quick_select`, `junk_layout`, `explore` and `sunburst`, and every
+//! decision they make is the core's (`shift_out_core::app`).
 
 mod analyzer_view;
 mod explore;
 mod format;
 mod history_view;
+mod junk_layout;
 mod junk_view;
 mod progress;
 mod quick_select;
@@ -15,7 +16,7 @@ mod settings_view;
 mod sunburst;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
@@ -80,8 +81,10 @@ struct ShiftOut {
     hovered_row: Option<usize>,
     /// Analyzer: category breakdown of the current scan.
     categories: Vec<Usage>,
-    /// Junk Inspector: candidate shown in the detail panel.
+    /// Junk Inspector: candidate shown in the side panel.
     focused: Option<usize>,
+    /// Junk Inspector: the Filters dialog is open. View state, not a stage of the cleanup.
+    filters_open: bool,
     history: Vec<HistoryEntry>,
     /// The user's rules file as Settings shows it before there is a scan. A session reads
     /// the file itself and carries its own.
@@ -89,7 +92,7 @@ struct ShiftOut {
     message: Option<String>,
     /// Junk Inspector: progress of the removal in flight, if any.
     removal: Option<RemovalProgress>,
-    /// Focus of the window's root, so that Escape reaches the confirm dialog.
+    /// Focus of the window's root, so that Escape reaches the dialog that is open.
     focus: FocusHandle,
 }
 
@@ -113,6 +116,7 @@ impl ShiftOut {
             hovered_row: None,
             categories: Vec::new(),
             focused: None,
+            filters_open: false,
             history: Vec::new(),
             message: None,
             removal: None,
@@ -344,12 +348,17 @@ impl ShiftOut {
     fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
             let path = session.tree().path_of(id);
-            self.message = MacOs
-                .reveal_in_file_manager(&path)
-                .err()
-                .map(|err| format!("Could not reveal in Finder: {err}"));
-            cx.notify();
+            self.reveal_path(&path, cx);
         }
+    }
+
+    /// Shows `path` in Finder. Changes nothing on disk.
+    pub(crate) fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.message = MacOs
+            .reveal_in_file_manager(path)
+            .err()
+            .map(|err| format!("Could not reveal in Finder: {err}"));
+        cx.notify();
     }
 
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -419,7 +428,7 @@ impl ShiftOut {
                 }))
         };
         div()
-            .w(px(190.))
+            .w(px(junk_layout::SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
             .bg(rgb(ui::SURFACE))
@@ -500,7 +509,10 @@ impl ShiftOut {
             && self.session.is_some()
             && self.running.is_none()
             && self.loading.is_none();
-        let volume = self.usage.map(|usage| {
+        // The Junk Inspector leaves the line out: the volume is the Disk Analyzer's subject,
+        // and the candidate list gets the room.
+        let shown = self.usage.filter(|_| self.view != View::Junk);
+        let volume = shown.map(|usage| {
             let used = usage.total_bytes.saturating_sub(usage.free_bytes);
             let text = if legend_shown {
                 format!(
@@ -523,9 +535,9 @@ impl ShiftOut {
         });
         div()
             .flex_none()
-            .px_6()
-            .pt_4()
-            .pb_3()
+            .px(px(junk_layout::CONTENT_PAD_X))
+            .pt(px(junk_layout::HEADER_PAD_TOP))
+            .pb(px(junk_layout::HEADER_PAD_BOTTOM))
             .flex()
             .flex_col()
             .gap_3()
@@ -591,6 +603,10 @@ impl ShiftOut {
 
 impl Render for ShiftOut {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The Filters dialog belongs to the candidate list: it goes when the list does.
+        if !self.can_filter() {
+            self.filters_open = false;
+        }
         let body = match (self.view, &self.running) {
             (View::History, _) => self.history_view(cx),
             (View::Settings, _) => self.settings_view(cx),
@@ -605,13 +621,18 @@ impl Render for ShiftOut {
         };
         div()
             .size_full()
-            // The confirm dialog is laid over everything in here.
+            // A dialog is laid over everything in here.
             .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                // Escape closes the confirm dialog. No key confirms it.
+                // Escape closes the dialog that is open: the confirm dialog, or else the
+                // Filters dialog. No key confirms anything.
                 if event.keystroke.key == "escape" {
-                    this.close_confirm(cx);
+                    if this.session.as_ref().is_some_and(Session::is_confirming) {
+                        this.close_confirm(cx);
+                    } else {
+                        this.close_filters(cx);
+                    }
                 }
             }))
             .flex()
@@ -624,12 +645,14 @@ impl Render for ShiftOut {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .pt(px(20.))
+                    .pt(px(junk_layout::MAIN_PAD_TOP))
                     .flex()
                     .flex_col()
                     .child(self.header(cx))
                     .child(div().flex_1().min_h(px(0.)).child(body)),
             )
+            .children(self.filters_dialog(cx))
+            // The confirm dialog is the last child: nothing is ever laid over it.
             .children(self.confirm_dialog(cx))
     }
 }
@@ -646,11 +669,12 @@ fn prune_saved_scans_once(paths: &DataPaths) {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+        let (default, min) = (junk_layout::DEFAULT_WINDOW, junk_layout::MIN_WINDOW);
+        let bounds = Bounds::centered(None, size(px(default.0), px(default.1)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(980.), px(740.))),
+                window_min_size: Some(size(px(min.0), px(min.1))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shift Out".into()),
                     appears_transparent: true,

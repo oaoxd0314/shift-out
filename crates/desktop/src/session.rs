@@ -453,14 +453,6 @@ impl Session {
         (selected.len(), bytes)
     }
 
-    /// (risk, count, bytes) for every risk level.
-    pub fn risk_totals(&self) -> [(RiskLevel, usize, u64); 4] {
-        RISKS.map(|risk| {
-            let of_risk = self.candidates.iter().filter(|c| c.risk == risk);
-            (risk, of_risk.clone().count(), of_risk.map(bytes_of).sum())
-        })
-    }
-
     fn candidate_at(&self, path: &Path) -> Option<&JunkCandidate> {
         self.candidates
             .iter()

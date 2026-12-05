@@ -1,12 +1,16 @@
-//! Junk Inspector: candidate list with reasons, the dry-run review, the confirm dialog, the
-//! loading screen of a run, and the result notice with its details.
+//! Junk Inspector: candidate list with its toolbar and side panel, the Filters dialog, the
+//! dry-run review, the confirm dialog, the loading screen of a run, and the result notice
+//! with its details.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, Div, Stateful, Window, div, prelude::*, px, rgb, uniform_list};
+use gpui::{
+    AnyElement, Context, Div, MouseDownEvent, Stateful, Window, div, prelude::*, px, rgb,
+    uniform_list,
+};
 use shift_out_core::app::CleanupRun;
 use shift_out_core::cleaner::RunMode;
 use shift_out_core::model::{CleanupReport, Disposal};
@@ -14,11 +18,15 @@ use shift_out_core::platform::Platform;
 use shift_out_core::platform::macos::MacOs;
 
 use crate::format::{
-    self, INCLUDE_NOT_REGENERABLE, human, not_selectable_text, outcome_parts, regenerability_text,
-    risk_label, strategy_text, tilde,
+    self, INCLUDE_NOT_REGENERABLE, SidePanel, human, outcome_parts, risk_label, tilde,
+};
+use crate::junk_layout::{
+    CHECK_WIDTH, COLUMN_GAP, CONTENT_PAD_X, CONTROL_HEIGHT, GAP, JUNK_PAD_BOTTOM,
+    LIST_HEADER_HEIGHT, RECLAIMABLE_WIDTH, RISK_WIDTH, ROW_HEIGHT, ROW_PAD_X, RULE_WIDTH,
+    SIDE_PANEL_GAP, SIDE_PANEL_WIDTH, SUMMARY_HEIGHT, TEXT_SIZE, fit_path, path_width,
 };
 use crate::progress::{self, Bar, Run, Step};
-use crate::quick_select::{self, ChipState, SIZE_STEPS};
+use crate::quick_select::{self, Condition, SIZE_STEPS};
 use crate::session::{self, CleanupOutcome, Session, Stage, Warnings};
 use crate::settings_view::{edit_error_text, rules_error_panel};
 use crate::ui::{self, Button};
@@ -26,17 +34,16 @@ use crate::{ShiftOut, View};
 
 /// The main action of the candidate list.
 const REVIEW: &str = "Review Cleanup";
-const ROW_HEIGHT: f32 = 30.0;
 const OUTCOME_ROW_HEIGHT: f32 = 46.0;
-/// Widths of the fixed columns of the candidate list, shared by its header and its rows.
-/// The path column takes what is left.
-const CHECK_WIDTH: f32 = 16.0;
-/// Fits the header `RECLAIMABLE`, which is wider than any value below it.
-const RECLAIMABLE_WIDTH: f32 = 100.0;
-const RISK_WIDTH: f32 = 80.0;
-const RULE_WIDTH: f32 = 230.0;
-/// Two rows of rule chips; more scroll.
-const RULE_FILTER_HEIGHT: f32 = 68.0;
+/// Width of the label column of the side panel's "label  value" lines.
+const DETAIL_LABEL_WIDTH: f32 = 96.0;
+/// Width of the Filters dialog: the seven size steps fit in one row.
+const FILTERS_DIALOG_WIDTH: f32 = 620.0;
+/// The rule list of the Filters dialog shows ten rows; more scroll.
+const RULE_LIST_HEIGHT: f32 = 280.0;
+const RULE_ROW_HEIGHT: f32 = 28.0;
+/// Widest a rule's name gets in the rule list; its id takes the rest of the row.
+const RULE_NAME_WIDTH: f32 = 320.0;
 /// Widest the loading screen of a run gets.
 const RUN_PANEL_WIDTH: f32 = 680.0;
 /// How often the window repaints while items are being removed and while the scan is being
@@ -59,18 +66,30 @@ fn head(label: &'static str) -> Div {
         .child(label)
 }
 
+/// A "label  value" line of the side panel; a long value wraps in its own column.
 fn detail_line(label: &'static str, value: String) -> Div {
     div()
         .flex()
         .gap_3()
         .child(
             div()
-                .w(px(110.))
+                .w(px(DETAIL_LABEL_WIDTH))
                 .flex_none()
                 .text_color(rgb(ui::TEXT_SECONDARY))
                 .child(label),
         )
         .child(div().flex_1().min_w(px(0.)).child(value))
+}
+
+/// A block of the side panel for text that needs the whole width: the label, in the colour
+/// token `tone`, with the text added underneath by the caller.
+fn stacked(label: &'static str, tone: u32) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(rgb(tone)).child(label))
 }
 
 impl ShiftOut {
@@ -298,11 +317,11 @@ impl ShiftOut {
         let stale = (listing && session.is_stale()).then(|| self.stale_bar(cx));
         div()
             .size_full()
-            .px_6()
-            .pb_4()
+            .px(px(CONTENT_PAD_X))
+            .pb(px(JUNK_PAD_BOTTOM))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(GAP))
             .children(session.rules.warnings().iter().cloned().map(ui::notice))
             .children(result)
             .children(stale)
@@ -556,6 +575,10 @@ impl ShiftOut {
 
     // --- list ---
 
+    /// The list screen: on the left the toolbar, the row of active filter conditions when
+    /// there are any, and the candidate list, which takes all the height that is left; on the
+    /// right the side panel about the selected row; the selection total and Review Cleanup
+    /// underneath both.
     fn candidate_list(&self, session: &Session, cx: &mut Context<Self>) -> Div {
         if session.candidates.is_empty() {
             return ui::empty_state("No junk candidates were found in this scan.");
@@ -563,36 +586,27 @@ impl ShiftOut {
         let (count, bytes) = session.selection_total();
         let can_review = count > 0 && !session.is_stale();
         let visible = quick_select::visible(session).len();
-        let hidden = quick_select::hidden_selected(session);
-        let totals = session.risk_totals().map(|(risk, count, bytes)| {
-            div()
-                .flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_color(ui::risk_color(risk))
-                        .child(risk_label(risk)),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(ui::TEXT_SECONDARY))
-                        .child(format!("{count} · {}", human(bytes))),
-                )
-        });
+        let conditions = quick_select::conditions(session.filter());
+        let active = conditions.len();
+        let summary = (active > 0).then(|| self.filter_summary(session, conditions, cx));
 
-        div()
-            .size_full()
+        let list = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(self.quick_bar(session, count > 0, cx))
+            .gap(px(GAP))
+            .child(self.toolbar(session, active, count > 0, cx))
+            .children(summary)
             .child(
                 div()
-                    .h(px(24.))
-                    .px_2()
+                    .flex_none()
+                    .h(px(LIST_HEADER_HEIGHT))
+                    .px(px(ROW_PAD_X))
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(COLUMN_GAP))
                     .child(div().w(px(CHECK_WIDTH)).flex_none())
                     .child(
                         head("RECLAIMABLE")
@@ -612,78 +626,71 @@ impl ShiftOut {
                     .when(visible == 0, |d| {
                         d.child(
                             div()
-                                .px_2()
+                                .px(px(ROW_PAD_X))
                                 .text_color(rgb(ui::TEXT_SECONDARY))
-                                .child("No candidates match the reclaimable size and rule filters."),
+                                .child(
+                                    "No candidates match the reclaimable size and rule filters.",
+                                ),
                         )
                     })
                     .child(
                         uniform_list(
                             "junk-rows",
                             visible,
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                this.junk_rows(range, cx)
+                            cx.processor(|this, range: Range<usize>, window, cx| {
+                                this.junk_rows(range, window, cx)
                             }),
                         )
                         .h_full(),
                     ),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .gap(px(SIDE_PANEL_GAP))
+                    .child(list)
+                    .child(self.side_panel(session, cx)),
             )
-            .child(self.detail_panel(session, cx))
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_4()
+                    .justify_end()
+                    .gap_3()
+                    .child(format::selection_text(count, bytes))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_color(rgb(ui::TEXT_SECONDARY))
-                                    .child("Reclaimable by risk"),
-                            )
-                            .children(totals),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_3()
-                            .when(hidden > 0, |d| {
-                                d.child(div().text_color(rgb(ui::WARNING)).child(format!(
-                                    "{hidden} selected {} hidden by filters",
-                                    if hidden == 1 { "item" } else { "items" }
-                                )))
-                            })
-                            .child(format!("{count} selected · {} reclaimable", human(bytes)))
-                            .child(
-                                ui::button("review", REVIEW, Button::Primary, can_review).when(
-                                    can_review,
-                                    |b| {
-                                        b.on_click(
-                                            cx.listener(|this, _, _, cx| this.review_cleanup(cx)),
-                                        )
-                                    },
-                                ),
-                            ),
+                        ui::button("review", REVIEW, Button::Primary, can_review)
+                            .when(can_review, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| this.review_cleanup(cx)))
+                            }),
                     ),
             )
     }
 
-    /// Three rows: the risk quick-select chips with Clear; the size steps with the "cannot be
-    /// regenerated" switch; the rule chips. Together they are the session's one filter, and a
-    /// risk chip covers only the rows that filter shows.
-    fn quick_bar(&self, session: &Session, any_selected: bool, cx: &mut Context<Self>) -> Div {
-        let chip_box = || {
+    /// The risk chips with Clear, which wrap, and the button that opens the Filters dialog.
+    /// A chip covers only the rows the session's filter shows; its check box says whether
+    /// none, some or all of them are selected.
+    fn toolbar(
+        &self,
+        session: &Session,
+        active: usize,
+        any_selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let frame = || {
             div()
                 .flex_none()
+                .h(px(CONTROL_HEIGHT))
                 .px_2()
-                .py_1()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -691,80 +698,32 @@ impl ShiftOut {
                 .border_1()
                 .border_color(rgb(ui::BORDER))
         };
-        let chip = || {
-            chip_box()
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
-        };
-        let label = |text: &'static str| {
-            div()
-                .flex_none()
-                .py_1()
-                .text_color(rgb(ui::TEXT_SECONDARY))
-                .child(text)
-        };
         let risks = quick_select::chips(session)
             .into_iter()
             .enumerate()
-            .map(|(n, chip_data)| {
-                let risk = chip_data.risk;
-                if chip_data.disabled() {
+            .map(|(n, chip)| {
+                let risk = chip.risk;
+                let (level, numbers) = format::chip_label(&chip);
+                if chip.disabled() {
                     // Nothing of this risk in the rows shown: kept in place, not clickable.
-                    return chip_box()
+                    return frame()
                         .id(("risk-chip", n))
                         .text_color(rgb(ui::TEXT_DISABLED))
-                        .child(
-                            div()
-                                .size(px(16.))
-                                .flex_none()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(rgb(ui::BORDER)),
-                        )
-                        .child(risk_label(risk))
-                        .child("0 items");
+                        .child(ui::check_box_disabled())
+                        .child(div().flex().gap_1().child(level).child(numbers));
                 }
-                // Same box as the row checkbox: empty, a bar for some, filled for all.
-                let mark = div()
-                    .size(px(16.))
-                    .flex_none()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(ui::BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .justify_center();
-                let (mark, state) = match chip_data.state {
-                    ChipState::None => (mark, "none selected"),
-                    ChipState::Some => (
-                        mark.child(div().w(px(8.)).h(px(2.)).bg(rgb(ui::TEXT))),
-                        "some selected",
-                    ),
-                    ChipState::All => (
-                        mark.bg(rgb(ui::ACCENT))
-                            .border_color(rgb(ui::ACCENT))
-                            .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::ON_ACCENT))),
-                        "all selected",
-                    ),
-                };
-                chip()
+                frame()
                     .id(("risk-chip", n))
-                    .child(mark)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
+                    .child(ui::check_box(format::chip_check(chip.state)))
                     .child(
                         div()
-                            .text_color(ui::risk_color(risk))
-                            .child(risk_label(risk)),
+                            .flex()
+                            .gap_1()
+                            .child(div().text_color(ui::risk_color(risk)).child(level))
+                            .child(numbers),
                     )
-                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(format!(
-                        "{} {} · {} reclaimable · {state}",
-                        chip_data.count,
-                        if chip_data.count == 1 {
-                            "item"
-                        } else {
-                            "items"
-                        },
-                        human(chip_data.bytes)
-                    )))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(session) = &mut this.session {
                             for ix in quick_select::chip_toggles(session, risk) {
@@ -774,160 +733,114 @@ impl ShiftOut {
                         cx.notify();
                     }))
             });
-        // An option chip: the one in use carries the mark and the tint.
-        let option = |active: bool| {
-            chip()
-                .when(active, |d| {
-                    d.bg(ui::selected())
-                        .border_color(rgb(ui::ACCENT))
-                        .child(active_mark())
-                })
-                .when(!active, |d| d.text_color(rgb(ui::TEXT_SECONDARY)))
-        };
-        let min_size = session.filter().min_size;
-        let sizes = SIZE_STEPS.into_iter().enumerate().map(|(n, step)| {
-            option(min_size == step)
-                .id(("size-filter", n))
-                .child(quick_select::size_label(step))
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let clear =
+            ui::text_button("clear-selection", "Clear", any_selected).when(any_selected, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| {
                     if let Some(session) = &mut this.session {
-                        session.set_min_size(step);
+                        for ix in quick_select::clear_toggles(session) {
+                            session.toggle(ix);
+                        }
                     }
                     cx.notify();
                 }))
-        });
-        let include = session.filter().include_not_regenerable;
-        let include_switch = chip()
-            .id("include-not-regenerable")
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_none()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(ui::BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(include, |d| {
-                        d.bg(rgb(ui::ACCENT))
-                            .border_color(rgb(ui::ACCENT))
-                            .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::ON_ACCENT)))
-                    }),
-            )
-            .child(INCLUDE_NOT_REGENERABLE)
-            .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(if include {
-                "· On"
-            } else {
-                "· Off"
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(session) = &mut this.session {
-                    session.set_include_not_regenerable(!include);
-                }
-                cx.notify();
-            }));
-        let all_rules = option(session.filter().rules.is_empty())
-            .id("rule-filter-all")
-            .child("All rules")
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(session) = &mut this.session {
-                    session.clear_rule_filter();
-                }
-                cx.notify();
-            }));
-        let rules = quick_select::rule_chips(session)
-            .into_iter()
-            .enumerate()
-            .map(|(n, rule)| {
-                let id = rule.id.clone();
-                option(rule.active)
-                    .id(("rule-filter", n))
-                    .child(rule.id)
-                    .child(
-                        div()
-                            .text_color(rgb(ui::TEXT_SECONDARY))
-                            .child(rule.count.to_string()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(session) = &mut this.session {
-                            session.toggle_rule(&id);
-                        }
-                        cx.notify();
-                    }))
             });
+        // With conditions in force the button counts them and takes the accent edge.
+        let filters = ui::button(
+            "open-filters",
+            quick_select::filters_label(active),
+            Button::Secondary,
+            true,
+        )
+        .when(active > 0, |b| b.border_color(rgb(ui::ACCENT)))
+        .on_click(cx.listener(|this, _, window, cx| this.open_filters(window, cx)));
         div()
             .flex_none()
             .flex()
-            .flex_col()
-            .gap_2()
+            .items_start()
+            .gap(px(GAP))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.))
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(label("Select"))
+                    .gap(px(GAP))
                     .children(risks)
-                    .child(
-                        ui::button("clear-selection", "Clear", Button::Secondary, any_selected)
-                            .when(any_selected, |b| {
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(session) = &mut this.session {
-                                        for ix in quick_select::clear_toggles(session) {
-                                            session.toggle(ix);
-                                        }
-                                    }
-                                    cx.notify();
-                                }))
-                            }),
-                    )
-                    .child(label("Select applies to the rows shown")),
+                    .child(clear),
             )
+            .child(filters)
+    }
+
+    /// One removable tag per condition of the filter, then how many checked candidates the
+    /// filter hides, and Reset. Shown only while the filter has a condition.
+    fn filter_summary(
+        &self,
+        session: &Session,
+        conditions: Vec<Condition>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hidden = quick_select::hidden_selected(session);
+        let tags = conditions.into_iter().enumerate().map(|(n, condition)| {
+            ui::removable_tag(("filter-tag", n), condition.label()).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(session) = &mut this.session {
+                        quick_select::remove(session, &condition);
+                    }
+                    cx.notify();
+                },
+            ))
+        });
+        div()
+            .flex_none()
+            .h(px(SUMMARY_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(GAP))
             .child(
+                // One line: more tags than fit scroll sideways.
                 div()
+                    .id("filter-tags")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(label("Reclaimable"))
-                            .children(sizes),
-                    )
-                    .child(include_switch),
+                    .gap(px(GAP))
+                    .overflow_x_scroll()
+                    .children(tags),
             )
+            .when(hidden > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(ui::WARNING))
+                        .child(format::hidden_text(hidden)),
+                )
+            })
             .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(label("Rules"))
-                    .child(
-                        div()
-                            .id("rule-filter")
-                            .flex_1()
-                            .min_w(px(0.))
-                            .max_h(px(RULE_FILTER_HEIGHT))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(all_rules)
-                            .children(rules),
-                    ),
+                ui::text_button("reset-filters", "Reset", true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(session) = &mut this.session {
+                            quick_select::reset(session);
+                        }
+                        cx.notify();
+                    },
+                )),
             )
     }
 
-    fn junk_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn junk_rows(
+        &self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let Some(session) = &self.session else {
             return Vec::new();
         };
+        // What the PATH column has room for at this window width.
+        let path_width = f64::from(path_width(f32::from(window.viewport_size().width)));
         // `range` counts the rows the filter shows; `ix` stays the candidate's index.
         let visible = quick_select::visible(session);
         range
@@ -964,19 +877,24 @@ impl ShiftOut {
                             cx.notify();
                         }))
                 } else {
-                    // Not checkable; the detail panel states why.
+                    // Not checkable; the side panel states why.
                     checkbox.border_color(rgb(ui::BORDER)).bg(rgb(ui::SURFACE))
                 };
+                let path = fit_path(
+                    &tilde(&candidate.path, &session.home),
+                    path_width,
+                    f64::from(TEXT_SIZE),
+                );
                 div()
                     .id(("junk-row", ix))
                     // A row is the root of its own layout in `uniform_list`: without this
                     // it is only as wide as its content.
                     .w_full()
                     .h(px(ROW_HEIGHT))
-                    .px_2()
+                    .px(px(ROW_PAD_X))
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(COLUMN_GAP))
                     .rounded_sm()
                     .cursor_pointer()
                     .when(self.focused == Some(ix), |d| d.bg(ui::selected()))
@@ -1009,23 +927,28 @@ impl ShiftOut {
                             .child(candidate.rule_name.clone()),
                     )
                     .child(
+                        // Cut in the middle by estimated widths; `truncate` cuts the end of
+                        // what is still too wide when drawn.
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
                             .text_color(rgb(ui::TEXT_SECONDARY))
-                            .child(tilde(&candidate.path, &session.home)),
+                            .child(path),
                     )
                     .into_any_element()
             })
             .collect()
     }
 
-    fn detail_panel(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Everything about the selected row, beside the list and as high as it; long content
+    /// scrolls. Without a selected row it holds one line, at the same width.
+    fn side_panel(&self, session: &Session, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = div()
-            .id("junk-detail")
+            .id("junk-side-panel")
+            .w(px(SIDE_PANEL_WIDTH))
             .flex_none()
-            .h(px(170.))
+            .h_full()
             .p_3()
             .rounded_md()
             .bg(rgb(ui::SURFACE))
@@ -1033,52 +956,75 @@ impl ShiftOut {
             .border_color(rgb(ui::BORDER))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_3()
             .overflow_y_scroll();
         let focused = self
             .focused
             .and_then(|ix| session.candidates.get(ix).map(|candidate| (ix, candidate)));
-        let Some((index, candidate)) = focused else {
+        let content = format::side_panel(
+            focused.map(|(_, candidate)| candidate),
+            &session.home,
+            session.filter().include_not_regenerable,
+        );
+        let (SidePanel::Candidate(detail), Some((index, candidate))) = (content, focused) else {
             return panel.child(
                 div()
                     .text_color(rgb(ui::TEXT_SECONDARY))
-                    .child("Select a row to see why it is listed and what cleaning it would do."),
+                    .child(format::SIDE_PANEL_HINT),
             );
         };
+        let detail = *detail;
+        let group = || div().flex_none().flex().flex_col().gap_1();
+        let sizes = detail.sizes.into_iter().map(|(label, value)| {
+            // The sentence about shared files is too long for the value column.
+            if label == "Shared" {
+                stacked(label, ui::TEXT_SECONDARY).child(value)
+            } else {
+                detail_line(label, value)
+            }
+        });
         // After a cleanup the list is out of date and is not detected again until the rescan.
         let can_ignore = !session.is_stale();
+        let path = candidate.path.clone();
         panel
-            .child(div().child(tilde(&candidate.path, &session.home)))
-            .children(
-                format::size_lines(candidate)
-                    .into_iter()
-                    .map(|(label, value)| detail_line(label, value)),
+            .child(
+                group().child(detail.title).child(
+                    div()
+                        .text_color(ui::risk_color(detail.risk))
+                        .child(risk_label(detail.risk)),
+                ),
+            )
+            .child(div().flex_none().child(detail.path))
+            .child(group().children(sizes))
+            .child(
+                stacked("Why", ui::TEXT_SECONDARY)
+                    .children(detail.why.into_iter().map(|reason| div().child(reason))),
+            )
+            .child(stacked("Side effect", ui::TEXT_SECONDARY).child(detail.side_effect))
+            .child(
+                group()
+                    .child(detail_line("Regenerable", detail.regenerable.into()))
+                    .child(detail_line("Cleanup", detail.cleanup)),
             )
             .children(
-                candidate
-                    .reasons
-                    .iter()
-                    .map(|reason| detail_line("Why", reason.clone())),
-            )
-            .child(detail_line("Side effect", candidate.side_effect.clone()))
-            .child(detail_line(
-                "Regenerable",
-                regenerability_text(candidate.regenerability).into(),
-            ))
-            .child(detail_line(
-                "Cleanup",
-                strategy_text(candidate.cleanup_strategy),
-            ))
-            .children(
-                not_selectable_text(candidate, session.filter().include_not_regenerable)
-                    .map(|reason| detail_line("Not selectable", reason)),
+                detail
+                    .not_selectable
+                    .map(|reason| stacked("Not selectable", ui::WARNING).child(reason)),
             )
             .child(
                 div()
+                    .flex_none()
                     .pt_1()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        ui::button("reveal-candidate", "Reveal in Finder", Button::Secondary, true)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.reveal_path(&path, cx)),
+                            ),
+                    )
                     .child(
                         ui::button("never-clean", "Never clean this", Button::Secondary, can_ignore)
                             .when(can_ignore, |b| {
@@ -1091,6 +1037,237 @@ impl ShiftOut {
                         "Adds this path to the ignore list of the rules file. Remove it again in Settings.",
                     )),
             )
+    }
+
+    // --- filters dialog ---
+
+    /// Whether the Filters dialog may be open: only over the candidate list, so not during a
+    /// scan or a cleanup run, and not over the review or its confirm dialog.
+    pub(crate) fn can_filter(&self) -> bool {
+        self.view == View::Junk
+            && self.running.is_none()
+            && self.loading.is_none()
+            && self.session.as_ref().is_some_and(|session| {
+                session.stage == Stage::List
+                    && session.rules.blocked().is_none()
+                    && !session.candidates.is_empty()
+            })
+    }
+
+    fn open_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_filter() {
+            self.filters_open = true;
+            // Escape is a key event: it goes to whatever has the focus.
+            window.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// Done, Escape and a press outside the dialog. Nothing is undone: every change in the
+    /// dialog has already been applied.
+    pub(crate) fn close_filters(&mut self, cx: &mut Context<Self>) {
+        if self.filters_open {
+            self.filters_open = false;
+            cx.notify();
+        }
+    }
+
+    /// The Filters dialog, while it is open: the size step, the rule filter and the opt-in
+    /// for items that cannot be regenerated. Together they are the session's one filter.
+    /// Every change applies at once to the list behind it; there is nothing to confirm.
+    pub(crate) fn filters_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.filters_open || !self.can_filter() {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        let filter = session.filter();
+        let label = |text: &'static str| div().text_color(rgb(ui::TEXT_SECONDARY)).child(text);
+        let section = || div().flex().flex_col().gap_2();
+
+        // One size step is in use: it carries the mark and the tint.
+        let min_size = filter.min_size;
+        let sizes = SIZE_STEPS.into_iter().enumerate().map(|(n, step)| {
+            let active = min_size == step;
+            div()
+                .id(("size-filter", n))
+                .flex_none()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(ui::BORDER))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
+                .when(active, |d| {
+                    d.bg(ui::selected())
+                        .border_color(rgb(ui::ACCENT))
+                        .child(active_mark())
+                })
+                .when(!active, |d| d.text_color(rgb(ui::TEXT_SECONDARY)))
+                .child(quick_select::size_label(step))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(session) = &mut this.session {
+                        session.set_min_size(step);
+                    }
+                    cx.notify();
+                }))
+        });
+
+        let rule_row = || {
+            div()
+                .flex_none()
+                .h(px(RULE_ROW_HEIGHT))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
+        };
+        let all_rules = rule_row()
+            .id("rule-filter-all")
+            .child(ui::check_box(filter.rules.is_empty()))
+            .child("All rules")
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(session) = &mut this.session {
+                    session.clear_rule_filter();
+                }
+                cx.notify();
+            }));
+        let rules = quick_select::rule_chips(session)
+            .into_iter()
+            .enumerate()
+            .map(|(n, rule)| {
+                let name = session
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.rule_id == rule.id)
+                    .map(|candidate| candidate.rule_name.clone())
+                    .unwrap_or_default();
+                let id = rule.id.clone();
+                rule_row()
+                    .id(("rule-filter", n))
+                    .child(ui::check_box(rule.active))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(RULE_NAME_WIDTH))
+                            .truncate()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(rgb(ui::TEXT_SECONDARY))
+                            .child(rule.id),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(ui::TEXT_SECONDARY))
+                            .child(rule.count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(session) = &mut this.session {
+                            session.toggle_rule(&id);
+                        }
+                        cx.notify();
+                    }))
+            });
+
+        // The session takes the opt-in only while the list is current.
+        let include = filter.include_not_regenerable;
+        let can_include = !session.is_stale();
+        let include_row = div()
+            .id("include-not-regenerable")
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(ui::BORDER));
+        let include_row = if can_include {
+            include_row
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
+                .child(ui::check_box(include))
+                .child(INCLUDE_NOT_REGENERABLE)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(session) = &mut this.session {
+                        session.set_include_not_regenerable(!include);
+                    }
+                    cx.notify();
+                }))
+        } else {
+            include_row
+                .text_color(rgb(ui::TEXT_DISABLED))
+                .child(ui::check_box_disabled())
+                .child(INCLUDE_NOT_REGENERABLE)
+        };
+
+        let body = vec![
+            section()
+                .child(label("Reclaimable size"))
+                .child(div().flex().flex_wrap().gap_2().children(sizes))
+                .into_any_element(),
+            section()
+                .child(label("Rules"))
+                .child(
+                    div()
+                        .id("filter-rules")
+                        .max_h(px(RULE_LIST_HEIGHT))
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(ui::BORDER))
+                        .flex()
+                        .flex_col()
+                        .child(all_rules)
+                        .children(rules),
+                )
+                .into_any_element(),
+            section()
+                .child(include_row)
+                .child(label(
+                    "While it is off these items cannot be checked, and Low, Medium and High leave them out. Turning it on checks nothing; turning it off unchecks them.",
+                ))
+                .into_any_element(),
+            div()
+                .text_xs()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(
+                    "Low, Medium and High select only among the rows these filters show. Checked rows that a filter hides stay selected.",
+                )
+                .into_any_element(),
+        ];
+        let any = !quick_select::conditions(filter).is_empty();
+        let actions = vec![
+            ui::button("filters-reset", "Reset", Button::Secondary, any).when(any, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(session) = &mut this.session {
+                        quick_select::reset(session);
+                    }
+                    cx.notify();
+                }))
+            }),
+            ui::button("filters-done", "Done", Button::Primary, true)
+                .on_click(cx.listener(|this, _, _, cx| this.close_filters(cx))),
+        ];
+        Some(ui::dismissible_modal(
+            "filters-dialog",
+            "Filters",
+            body,
+            actions,
+            FILTERS_DIALOG_WIDTH,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_filters(cx)),
+        ))
     }
 
     // --- review and result ---

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, ElementId, Hsla, Rgba, SharedString, Stateful, div,
-    prelude::*, px, relative, rgb, rgba,
+    Animation, AnimationExt, AnyElement, App, Div, ElementId, Hsla, MouseDownEvent, Rgba,
+    SharedString, Stateful, Window, div, prelude::*, px, relative, rgb, rgba,
 };
 use shift_out_core::model::{ItemOutcome, RiskLevel};
 
@@ -165,25 +165,105 @@ pub fn button(
     }
 }
 
-/// The box that shows whether something is included: filled, with a mark, when `checked`;
-/// an empty outline when not. Not a click target by itself; the element around it is.
-pub fn check_box(checked: bool) -> Div {
+/// A button that is only its label: no fill and no border, for a minor action beside the
+/// controls it belongs to. Without its click handler; disabled, it gets no pointer and no
+/// hover.
+pub fn text_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .flex_none()
+        .px_2()
+        .py(px(1.))
+        .rounded_md()
+        .child(label.into());
+    if enabled {
+        base.text_color(rgb(TEXT_SECONDARY))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+    } else {
+        base.text_color(rgb(TEXT_DISABLED))
+    }
+}
+
+/// What a [`check_box`] shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Check {
+    Off,
+    /// Some of what the box stands for is included.
+    Partial,
+    On,
+}
+
+impl From<bool> for Check {
+    fn from(checked: bool) -> Check {
+        if checked { Check::On } else { Check::Off }
+    }
+}
+
+/// Side of a [`check_box`].
+pub const CHECK_SIZE: f32 = 14.0;
+
+/// The box that shows whether something is included: filled, with a mark, when on; a bar
+/// across an outline when partly; an empty outline when off. The three differ in shape, not
+/// only in colour. Not a click target by itself; the element around it is.
+pub fn check_box(check: impl Into<Check>) -> Div {
     let frame = div()
-        .size(px(14.))
+        .size(px(CHECK_SIZE))
         .flex_none()
         .rounded_sm()
         .border_1()
         .flex()
         .items_center()
         .justify_center();
-    if checked {
-        frame
+    match check.into() {
+        Check::On => frame
             .bg(rgb(ACCENT))
             .border_color(rgb(ACCENT))
-            .child(div().size(px(6.)).rounded_sm().bg(rgb(ON_ACCENT)))
-    } else {
-        frame.border_color(rgb(BORDER_STRONG))
+            .child(div().size(px(6.)).rounded_sm().bg(rgb(ON_ACCENT))),
+        Check::Partial => frame
+            .border_color(rgb(BORDER_STRONG))
+            .child(div().w(px(8.)).h(px(2.)).bg(rgb(TEXT))),
+        Check::Off => frame.border_color(rgb(BORDER_STRONG)),
     }
+}
+
+/// The check box of something that cannot be changed right now: an empty, faint outline.
+pub fn check_box_disabled() -> Div {
+    div()
+        .size(px(CHECK_SIZE))
+        .flex_none()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(BORDER))
+}
+
+/// A small label with a `×` that takes it away: one condition out of several in force. The
+/// whole tag is the click target; the caller adds the handler.
+pub fn removable_tag(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h_full()
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(BORDER_STRONG))
+        .bg(rgb(SURFACE_RAISED))
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(rgb(SURFACE_HOVER))
+                .border_color(rgb(TEXT_SECONDARY))
+        })
+        .child(label.into())
+        .child(div().text_color(rgb(TEXT_SECONDARY)).child("\u{d7}"))
 }
 
 pub fn risk_color(risk: RiskLevel) -> Rgba {
@@ -279,6 +359,47 @@ pub fn modal(
     body: Vec<AnyElement>,
     actions: Vec<Stateful<Div>>,
 ) -> Stateful<Div> {
+    dialog(id, title, body, actions, DIALOG_WIDTH, None)
+}
+
+/// What a press on the dimming layer of a [`dismissible_modal`] runs.
+pub type Dismiss = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
+/// A [`modal`] of the given width for a dialog that decides nothing: a press on the dimming
+/// layer, anywhere outside the panel, runs `dismiss`, which closes it. Everything else is
+/// the same; nothing behind the dialog gets the press.
+pub fn dismissible_modal(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    body: Vec<AnyElement>,
+    actions: Vec<Stateful<Div>>,
+    width: f32,
+    dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    dialog(id, title, body, actions, width, Some(Box::new(dismiss)))
+}
+
+fn dialog(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    body: Vec<AnyElement>,
+    actions: Vec<Stateful<Div>>,
+    width: f32,
+    dismiss: Option<Dismiss>,
+) -> Stateful<Div> {
+    let panel = div()
+        .w(px(width))
+        .p_5()
+        .rounded_md()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER_STRONG))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_lg().child(title.into()))
+        .children(body)
+        .child(div().pt_2().flex().justify_end().gap_2().children(actions));
     div()
         .id(id)
         .absolute()
@@ -290,21 +411,10 @@ pub fn modal(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .w(px(DIALOG_WIDTH))
-                .p_5()
-                .rounded_md()
-                .bg(rgb(SURFACE))
-                .border_1()
-                .border_color(rgb(BORDER_STRONG))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().text_lg().child(title.into()))
-                .children(body)
-                .child(div().pt_2().flex().justify_end().gap_2().children(actions)),
-        )
+        .child(match dismiss {
+            Some(dismiss) => panel.on_mouse_down_out(dismiss),
+            None => panel,
+        })
 }
 
 /// The steps of a cleanup run in a row. Each carries its number and name, a box that is
