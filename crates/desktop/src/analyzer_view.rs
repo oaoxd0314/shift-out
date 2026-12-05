@@ -66,15 +66,7 @@ fn segment_path(center: Point<Pixels>, segment: &Segment) -> Option<Path<Pixels>
 }
 
 fn segment_color(segment: &Segment, hovered: bool) -> Hsla {
-    let base = if segment.other {
-        ui::OTHER
-    } else {
-        ui::SEGMENTS[segment.group % ui::SEGMENTS.len()]
-    };
-    let mut color: Hsla = rgb(base).into();
-    color.l =
-        (color.l + 0.06 * f32::from(segment.ring) + if hovered { 0.1 } else { 0.0 }).min(0.92);
-    color
+    ui::segment_color(segment.group, segment.other, segment.ring, hovered)
 }
 
 fn offset(position: Point<Pixels>, center: Point<Pixels>) -> (f64, f64) {
@@ -120,7 +112,7 @@ impl ShiftOut {
             )
         });
         let not_covered = self.usage.map(|usage| {
-            div().text_color(rgb(ui::MUTED)).child(format!(
+            div().text_color(rgb(ui::TEXT_SECONDARY)).child(format!(
                 "Not covered by this scan: {} (other folders, unreadable locations, snapshots)",
                 human(session.not_covered(&usage))
             ))
@@ -135,7 +127,7 @@ impl ShiftOut {
                     entry
                 } else {
                     entry
-                        .text_color(rgb(ui::MUTED))
+                        .text_color(rgb(ui::TEXT_SECONDARY))
                         .cursor_pointer()
                         .hover(|style| style.text_color(rgb(ui::TEXT)))
                         .on_click(cx.listener(move |this, _, _, cx| this.open_dir(id, cx)))
@@ -145,7 +137,7 @@ impl ShiftOut {
                     .items_center()
                     .gap_1()
                     .when(i > 0, |d| {
-                        d.child(div().text_color(rgb(ui::MUTED)).child("/"))
+                        d.child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("/"))
                     })
                     .child(entry)
             }),
@@ -171,7 +163,7 @@ impl ShiftOut {
                 div()
                     .h(px(20.))
                     .truncate()
-                    .text_color(rgb(ui::MUTED))
+                    .text_color(rgb(ui::TEXT_SECONDARY))
                     .child(hover_line),
             )
             .child(
@@ -208,7 +200,11 @@ impl ShiftOut {
                 .bg(rgb(color))
         };
         let dot = |color: u32| div().size(px(8.)).flex_none().rounded_full().bg(rgb(color));
-        let size = |bytes: u64| div().text_color(rgb(ui::MUTED)).child(human(bytes));
+        let size = |bytes: u64| {
+            div()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(human(bytes))
+        };
         let used = || self.categories.iter().filter(|usage| usage.bytes > 0);
 
         let bar = div()
@@ -217,11 +213,11 @@ impl ShiftOut {
             .flex()
             .rounded_sm()
             .overflow_hidden()
-            .bg(rgb(ui::PANEL_HI))
+            .bg(rgb(ui::TRACK))
             .children(
                 used().map(|usage| segment(usage.bytes, ui::CATEGORIES[usage.category as usize])),
             )
-            .child(segment(not_covered, ui::OTHER));
+            .child(segment(not_covered, ui::DATAVIZ_NEUTRAL));
 
         let legend = div()
             .flex()
@@ -239,8 +235,8 @@ impl ShiftOut {
                     .gap_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(self.category == Some(category), |d| d.bg(rgb(ui::PANEL_HI)))
-                    .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+                    .when(self.category == Some(category), |d| d.bg(ui::selected()))
+                    .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                     .child(dot(ui::CATEGORIES[category as usize]))
                     .child(category.label())
                     .child(size(usage.bytes))
@@ -258,15 +254,19 @@ impl ShiftOut {
                         .items_center()
                         .gap_2()
                         .child(dot(color))
-                        .child(div().text_color(rgb(ui::MUTED)).child(label))
+                        .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(label))
                         .child(size(bytes))
                 };
                 div()
                     .flex()
                     .when(not_covered > 0, |d| {
-                        d.child(plain(ui::OTHER, "Not covered by this scan", not_covered))
+                        d.child(plain(
+                            ui::DATAVIZ_NEUTRAL,
+                            "Not covered by this scan",
+                            not_covered,
+                        ))
                     })
-                    .child(plain(ui::PANEL_HI, "Free", usage.free_bytes))
+                    .child(plain(ui::TRACK, "Free", usage.free_bytes))
             }));
 
         div().flex().flex_col().gap_1().child(bar).child(legend)
@@ -295,7 +295,12 @@ impl ShiftOut {
                     .justify_between()
                     .gap_3()
                     .child(format!("{} · {}", category.label(), human(usage.bytes)))
-                    .child(div().text_xs().text_color(rgb(ui::MUTED)).child(hint)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ui::TEXT_SECONDARY))
+                            .child(hint),
+                    ),
             )
             .children(usage.folders.iter().enumerate().map(|(ix, folder)| {
                 let id = folder.id;
@@ -309,7 +314,7 @@ impl ShiftOut {
                     .gap_3()
                     .rounded_sm()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(ui::PANEL)))
+                    .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.category = None;
                         this.open_dir(id, cx);
@@ -399,13 +404,18 @@ impl ShiftOut {
                 div()
                     .max_w(px(120.))
                     .truncate()
-                    .text_color(rgb(ui::MUTED))
+                    .text_color(rgb(ui::TEXT_SECONDARY))
                     .child(name),
             )
     }
 
     fn dir_list(&self, view: &DirView, cx: &mut Context<Self>) -> impl IntoElement {
-        let column = |label: &'static str| div().text_xs().text_color(rgb(ui::MUTED)).child(label);
+        let column = |label: &'static str| {
+            div()
+                .text_xs()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(label)
+        };
         div()
             .flex_1()
             .min_w(px(0.))
@@ -457,7 +467,7 @@ impl ShiftOut {
                     .rounded_sm()
                     .when(row.is_dir, |d| {
                         d.cursor_pointer()
-                            .hover(|style| style.bg(rgb(ui::PANEL)))
+                            .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_dir(id, cx)))
                     })
                     .child(div().flex_1().min_w(px(0.)).truncate().child(name))
@@ -467,7 +477,7 @@ impl ShiftOut {
                             .h(px(6.))
                             .flex_none()
                             .rounded_sm()
-                            .bg(rgb(ui::PANEL_HI))
+                            .bg(rgb(ui::TRACK))
                             .child(
                                 div()
                                     .h_full()

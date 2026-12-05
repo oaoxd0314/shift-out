@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Shift Out app icon master. macOS icon grid: 824x824 plate centred on a 1024 canvas,
+       corner radius 185.4, transparent outside. Plate: Graphite #17191C with a gradient
+       of a few percent around it. Glyph: assets/icon-glyph.svg recoloured to Ivory #F5F5F0,
+       scaled 6.2x (about 58% of the plate width) and centred on its bounding box. -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B1D21"/>
+      <stop offset="1" stop-color="#131518"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185.4" fill="url(#plate)"/>
+  <g transform="translate(237.3 146.2) scale(6.2)">
+    <rect x="9" y="33" width="19" height="34" rx="4" fill="#F5F5F0" opacity=".35" transform="rotate(-15 18 50)"/>
+    <rect x="37" y="33" width="19" height="34" rx="4" fill="#F5F5F0"/>
+    <rect x="64" y="33" width="19" height="34" rx="4" fill="#F5F5F0"/>
+    <path d="M25 78 H8 M8 78 L15 71 M8 78 L15 85" stroke="#F5F5F0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>

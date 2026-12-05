@@ -21,19 +21,19 @@ pub(crate) fn rules_error_panel(error: &str) -> Div {
         .flex_none()
         .p_3()
         .rounded_md()
-        .bg(rgb(ui::PANEL))
+        .bg(rgb(ui::SURFACE))
         .border_1()
-        .border_color(rgb(ui::FAILED))
+        .border_color(rgb(ui::DANGER))
         .flex()
         .flex_col()
         .gap_1()
         .child(
             div()
-                .text_color(rgb(ui::FAILED))
+                .text_color(rgb(ui::DANGER))
                 .child("Rules file error: junk detection and cleaning are blocked"),
         )
         .child(error.to_string())
-        .child(div().text_color(rgb(ui::MUTED)).child(
+        .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
             "Fix the file by hand, then press Reload in Settings. The built-in rules are not used without it.",
         ))
 }
@@ -96,7 +96,12 @@ impl ShiftOut {
 
     pub(crate) fn settings_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let rules = self.rules();
-        let head = |label: &'static str| div().text_xs().text_color(rgb(ui::MUTED)).child(label);
+        let head = |label: &'static str| {
+            div()
+                .text_xs()
+                .text_color(rgb(ui::TEXT_SECONDARY))
+                .child(label)
+        };
         let file = div()
             .flex_none()
             .flex()
@@ -110,7 +115,7 @@ impl ShiftOut {
                     .flex_col()
                     .child(head("RULES FILE"))
                     .child(div().truncate().child(tilde(&rules.path, &self.home)))
-                    .child(div().text_color(rgb(ui::MUTED)).child(
+                    .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(
                         "To add your own [[rule]] entries, edit this file by hand, then press Reload. Changes made here rewrite the file without its comments.",
                     )),
             )
@@ -143,7 +148,7 @@ impl ShiftOut {
 
         let ignores = rules.ignores();
         let ignore_list = if ignores.is_empty() {
-            div().px_2().text_color(rgb(ui::MUTED)).child(
+            div().px_2().text_color(rgb(ui::TEXT_SECONDARY)).child(
                 "Nothing is ignored. \"Never clean this\" in the Junk Inspector adds a path here.",
             )
         } else {
@@ -211,7 +216,7 @@ impl ShiftOut {
                     .map(|(_, risk)| *risk);
                 let choice = if rule.default_risk == RiskLevel::Protected {
                     div()
-                        .text_color(rgb(ui::MUTED))
+                        .text_color(rgb(ui::TEXT_SECONDARY))
                         .child("Protected by default: cannot be changed")
                 } else {
                     let options = RISK_CHOICES.into_iter().enumerate().map(|(n, option)| {
@@ -227,16 +232,16 @@ impl ShiftOut {
                         let label = option.map_or("Default", risk_label);
                         if option == chosen {
                             // The option in use: marked with a dot, not only a colour.
-                            chip.bg(rgb(ui::PANEL_HI))
-                                .border_color(rgb(ui::MUTED))
+                            chip.bg(ui::selected())
+                                .border_color(rgb(ui::ACCENT))
                                 .child(div().size(px(6.)).rounded_sm().bg(rgb(ui::TEXT)))
                                 .child(label)
                         } else {
                             let rule_id = rule.id.clone();
                             chip.border_color(rgb(ui::BORDER))
-                                .text_color(rgb(ui::MUTED))
+                                .text_color(rgb(ui::TEXT_SECONDARY))
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+                                .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                                 .child(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let rule_id = rule_id.clone();
@@ -270,7 +275,7 @@ impl ShiftOut {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(ui::MUTED))
+                                .text_color(rgb(ui::TEXT_SECONDARY))
                                 .child(rule.id.clone()),
                         ),
                     div()
@@ -286,7 +291,7 @@ impl ShiftOut {
                         )
                         .child(
                             div()
-                                .text_color(rgb(ui::MUTED))
+                                .text_color(rgb(ui::TEXT_SECONDARY))
                                 .child(format!("· {source}")),
                         ),
                     choice,
