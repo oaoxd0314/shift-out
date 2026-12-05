@@ -50,10 +50,26 @@ pub fn execute(
 | `Failed(原因)` | 通過檢查，但移到垃圾桶失敗 |
 | `NotExecuted(原因)` | 處理方式不是這個版本會執行的 |
 
+## 選取規則
+
+哪些候選項目可以進入 plan，由 core 的 `app::selection` 決定，CLI 與 Desktop 用的是同一份（見 [architecture.md](architecture.md) 的「Application 層」）。
+
+1. **可以清的項目**：處理方式是 `MoveToTrash`，而且風險不是 Protected。其他的（`ManagedOperation`、`InspectOnly`、`PermanentDelete`、Protected）任何人用任何方式都選不到，篩選條件與手動勾選都一樣。
+2. **`not_regenerable`**（例如紀錄檔）：預設排除。呼叫端明確開啟 `include_not_regenerable` 才能選；沒有開啟時，篩選條件與手動勾選都選不到。CLI 是 `--include-not-regenerable`，Desktop 是 Junk Inspector 的「Include items that cannot be regenerated」開關。
+3. **風險是篩選條件**，不是硬性限制：Low、Medium、High 都可以清，選取結果只包含呼叫端要求的風險等級。預設只有 Low。High 一定要明確要求；選取結果裡有 High 項目時會被標記（`Selection.includes_high`），client 據此顯示警告。
+4. **篩選條件以 AND 組合**：風險等級、最小容量、規則 id（可不指定）三者同時成立。容量用候選項目的預估可回收容量，未知的容量當作 0。最小容量可以是任何 byte 數（client 可以提供預設選項），剛好相等也算，單位是十進位（1 GB = 1,000,000,000 bytes）。
+5. **不存在的規則 id** 是錯誤，錯誤訊息列出有效規則集裡的所有 id；不會變成一個空的選取結果。
+6. **使用者規則檔**：規則集是內建規則加上使用者規則檔，fail closed：檔案格式錯誤或 override 被拒絕時沒有候選項目，也不能清除。警告會顯示，但不擋。修改是先驗證再存檔：會讓檔案載入不回來的修改不會被寫入，壞掉的檔案也不會被修改蓋掉。
+7. **掃描結果存檔**：跑完（沒有被取消）的掃描會存檔；client 可以要求用存檔代替掃描；真正清除（非 dry run）後刪除該根目錄的存檔。
+
+符合篩選條件但不能清的項目會連同原因一起回報（Protected、處理方式不是移到垃圾桶、`not_regenerable`），client 用它說明為什麼沒有選到。
+
+這些規則只決定什麼會進入 plan。進入 plan 的每個項目在執行前仍要通過下面的重新驗證。
+
 ## 規則
 
 - 唯一會執行的處理方式是 `MoveToTrash`。
-- `ManagedOperation`（Docker、pnpm、npm、simulator、local snapshot、清空垃圾桶）、`InspectOnly`、`PermanentDelete` 的項目一律回報 `NotExecuted`，什麼都不做。兩個 client 也不會把這些項目選進 plan。
+- `ManagedOperation`（Docker、pnpm、npm、simulator、local snapshot、清空垃圾桶）、`InspectOnly`、`PermanentDelete` 的項目一律回報 `NotExecuted`，什麼都不做。選取規則也不會讓這些項目進入 plan。
 - 移到垃圾桶用 NSFileManager，不會跳 Finder 的權限詢問。Finder 的「放回原處」可能無法使用，UI 不承諾可以放回。
 - 不要求 root，沒有 privileged helper。移不動的項目（例如權限不足）回報 `Failed`。
 - Protected 項目一律拒絕（`Skipped`）。
@@ -86,10 +102,10 @@ Home 同時以傳入的路徑與解析 symlink 後的路徑比對。
 
 ### 用存檔的掃描結果清除
 
-Desktop 可以用上一次啟動留下的掃描存檔（scan cache，見 [architecture.md](architecture.md)）直接清除，不強制先重掃。這件事安全與否完全靠上面的重新驗證：存檔裡的 identity 與類型就是掃描當時記下的，`execute` 逐項拿它們與磁碟現況比對，掃描後被刪掉、被換掉或變成 symlink 的項目會被跳過，存檔多舊都一樣。存檔過期只會讓更多項目被跳過、容量數字不準，不會讓清除範圍變大。
+兩個 client 都可以用先前留下的掃描存檔（scan cache，見 [architecture.md](architecture.md)）直接清除，不強制先重掃：Desktop 啟動時載入存檔，CLI 用 `--saved-scan`。這件事安全與否完全靠上面的重新驗證：存檔裡的 identity 與類型就是掃描當時記下的，`execute` 逐項拿它們與磁碟現況比對，掃描後被刪掉、被換掉或變成 symlink 的項目會被跳過，存檔多舊都一樣。存檔過期只會讓更多項目被跳過、容量數字不準，不會讓清除範圍變大。
 
-- 掃描不是這次啟動做的時候，Review 畫面顯示掃描時間。
-- 真正清除（非 dry run）後刪除該根目錄的存檔；dry run 不刪。這確保下次啟動不會拿清除前的資料出來顯示。
+- 資料來自存檔時，client 顯示掃描時間（Desktop 在 Review 畫面，CLI 在輸出裡）。
+- 真正清除（非 dry run）後刪除該根目錄的存檔；dry run 不刪。這確保下次不會拿清除前的資料出來用。
 - 存檔刪除失敗只顯示訊息；留下來的舊存檔下次仍會經過同樣的重新驗證。
 - Desktop 在一次真正的清除後把這次掃描視為過期，必須重掃才能再清。
 
@@ -137,3 +153,4 @@ Desktop 可以用上一次啟動留下的掃描存檔（scan cache，見 [archit
 - `InspectOnly`、`ManagedOperation`、`PermanentDelete` 不被執行
 - 帶有未知欄位（例如指令）的規則檔被拒絕
 - 用存檔的掃描結果清除時，掃描後被替換的項目被跳過
+- 選取規則的每一條：Protected 與非 `MoveToTrash` 的項目在所有選項都開啟時仍選不到、`not_regenerable` 沒有明確同意時選不到、High 只在被要求時選到並被標記、三種篩選條件的 AND 組合、不存在的規則 id 報錯

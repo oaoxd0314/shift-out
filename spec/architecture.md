@@ -6,8 +6,8 @@
 
 | 層 | 內容 | 規則 |
 |---|---|---|
-| Presentation | GPUI Desktop 的各個 view、CLI 的參數解析與輸出 | 不直接碰檔案系統，只透過下面兩層 |
-| Application | 掃描、辨識、Review、清除的流程協調。Desktop 是 `session` 與 `rules` 兩個 module，CLI 是 `shift-out-cli` 的 `run` 與各指令的函式 | 不含 UI 型別；platform 一律用參數傳入 |
+| Presentation | 兩個 client：GPUI Desktop 的各個 view 與畫面狀態、CLI 的參數解析與輸出 | 不直接碰檔案系統，不自己做業務判斷，只透過下面兩層 |
+| Application | `shift_out_core::app`：哪些項目可以清、篩選與選取、使用者規則檔的載入與修改、掃描與存檔的協調、類別容量的分類、資料檔的位置 | 在 core 裡，兩個 client 共用同一份；不含 UI 型別，不依賴 gpui 與 clap；platform 一律用參數傳入 |
 | Core Engine | Scanner、檔案樹（Shared Index）、Junk Detector、Cleanup Engine | 不依賴 GPUI；刪除、磁碟用量這類 OS 操作只透過 `Platform` trait |
 | Platform | `Platform` trait 與 macOS 實作 | |
 | Persistence | SQLite（清除紀錄）、TOML（內建規則與使用者規則檔）、scan cache（掃描結果的二進位檔） | |
@@ -16,7 +16,7 @@
 
 Core 內的資料流：
 
-    Scanner → FileTree ─→ Disk Analyzer（容量統計與瀏覽，在 client 內）
+    Scanner → FileTree ─→ Disk Analyzer（類別容量在 `app::categories`，瀏覽在 client 內）
                        └→ Junk Detector → Cleanup Engine
 
 掃描一次產生一棵檔案樹，容量分析與垃圾辨識都讀同一份。
@@ -26,7 +26,7 @@ Core 內的資料流：
     shift-out/
     ├── Cargo.toml
     ├── crates/
-    │   ├── core/       package `shift-out-core`：module `scanner`、`detector`、`cleaner`、`platform`、`storage`、`model`
+    │   ├── core/       package `shift-out-core`：module `app`、`scanner`、`detector`、`cleaner`、`platform`、`storage`、`model`
     │   ├── cli/        package `shift-out-cli`，binary 名稱 `shift-out`
     │   └── desktop/    package `shift-out-desktop`
     ├── rules/          內建規則（TOML），編譯時嵌進 core
@@ -34,6 +34,25 @@ Core 內的資料流：
     └── spec/
 
 Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 與 `desktop` 都只依賴 `shift-out-core`，彼此不依賴。
+
+## Application 層（`shift_out_core::app`）
+
+業務邏輯只在 core。CLI 與 Desktop 是同一個業務模型的兩種呈現，透過同一組介面使用它，所以每一項能力兩邊都有，行為也相同。Client 只負責呈現：參數解析、輸出格式、畫面狀態、確認的互動。下面這些判斷 client 不自己實作，一律呼叫 `app`：
+
+| Module | 負責的判斷 | 主要介面 |
+|---|---|---|
+| `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`matches`、`select`、`validate_rule_ids`、`parse_size`、`parse_risks` |
+| `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
+| `app::scan` | 掃描、掃描結果的存檔與取用、清除後刪除存檔 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan_after` |
+| `app::categories` | 類別容量的分類與統計 | `breakdown` |
+| `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
+
+- 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是移到垃圾桶、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳被選到的項目、符合篩選但不能清的項目與原因，以及有沒有選到 High。
+- `Rules::load` 是 client 取得規則集的唯一途徑：檔案不存在等於空檔；讀不了、解析失敗或套用失敗（例如 override 內建的 Protected 規則）時進入 blocked 狀態，沒有規則集，`detect` 回傳空清單。警告另外回報，不擋。`Rules::apply` 的順序是修改、確認修改後的檔案載入得回來、存檔；任何一步失敗都不寫檔，blocked 狀態下一律拒絕，所以壞掉的檔案不會被蓋掉。
+- `ignore_form` 是 ignore 路徑唯一的正規化：相對路徑以目前目錄展開，去掉 `.` 與結尾的斜線，含 `..` 的路徑拒絕，home 底下的路徑寫成 `~/...`，其他寫成絕對路徑，home 本身維持絕對路徑。
+- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。每次清除後呼叫 `forget_saved_scan_after`，報告不是 dry run 時刪除該根目錄的存檔。
+- `detector::detect`、`cleaner::plan`、`cleaner::execute`、`storage::History` 不屬於 `app`，client 直接呼叫；`app` 決定的是傳進去的東西（規則集、被選到的候選項目、檔案樹的來源）。Cleanup Engine 的重新驗證與 denylist 不受 `app` 的任何選項影響。
+- `app` 的測試在 core 裡，用 tempdir 與假的 `Platform`，不碰真的 Application Support 與垃圾桶。
 
 ## 資料模型
 
@@ -137,7 +156,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 
 ## Scan cache
 
-掃描結果存檔，讓 Desktop 不必每次啟動都重掃。實作在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`），只有 Desktop 使用，CLI 不用。
+掃描結果存檔，讓 client 不必每次都重掃。檔案格式在 `core` 的 `storage::scan_cache`（`save`、`load`、`remove`）；什麼時候存、什麼時候用、什麼時候刪由 `app::scan` 決定，兩個 client 都透過它，共用同一批存檔。
 
 - **位置**：`~/Library/Application Support/shift-out/scan-cache/`，與 `history.db` 同一層。每個掃描根目錄一個檔，檔名是根目錄路徑的 FNV-1a 64-bit hash（`<16 位 hex>.scan`），每次存檔覆蓋。檔案裡也存了根目錄路徑，載入時與要求的根目錄不同就不採用。
 - **內容**：整棵 `FileTree`（每個節點的 parent、名稱的原始 bytes、類型、兩種 size、mtime、identity、scan status）、`ScanError` 清單、`complete`、`scanned_at`。節點 id 不存（id 就是位置），`children_index` 載入時由 `parent_id` 重建。Junk 候選項目不存，載入後用 `detect` 重算。
@@ -146,7 +165,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。格式沒有 checksum，所以數值被改掉但結構仍一致的損毀偵測不到。
 - **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
 - **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）後刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
-- **Desktop 的流程**：`session::scanned`（掃完後存檔並建立 session）與 `session::open`（有存檔就回傳 session，沒有就回報需要掃描）都在背景 thread 執行。存檔寫入或刪除失敗只顯示訊息，不影響這次的掃描結果。
+- **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`forget_saved_scan_after` 在真正清除後刪除。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由 `forget_saved_scan_after` 回傳訊息；兩者都只顯示訊息，不影響這次的掃描結果。
 
 實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 71–97 ms、載入約 83 ms、檔案 55.9 MB（每個節點約 56 bytes）。
 
@@ -156,12 +175,10 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 |---|---|---|
 | `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task | 有 |
 | `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件 | 有 |
-| `session` | 一次掃描與它的整個生命週期：候選項目、勾選、Review（dry run）、確認清除、過期狀態、scan cache 的存取 | 沒有 |
-| `rules` | 使用者規則檔的載入（fail closed）與 Settings 的修改 | 沒有 |
-| `quick_select` | 風險 chip 與大小篩選的邏輯 | 沒有 |
+| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、Review（dry run）、確認清除、過期狀態。能不能勾選、預設勾選、規則的載入與修改、存檔的取用與刪除都呼叫 `shift_out_core::app` | 沒有 |
+| `quick_select` | 風險 chip 與大小篩選的畫面狀態；選到哪些項目由 `app::selection` 決定 | 沒有 |
 | `explore` | Disk Analyzer 的目錄瀏覽：目前目錄的旭日圖與清單、進入子目錄 | 沒有 |
 | `sunburst` | 旭日圖的 layout（極座標、角度）與 hit testing | 沒有 |
-| `categories` | 類別容量條的分類與統計 | 沒有 |
 | `format` | 容量、時間、路徑的顯示格式 | 沒有 |
 
 - 沒有 gpui 型別的 module 是純 Rust，有單元測試。
@@ -175,7 +192,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 
 ### Desktop 的類別容量條
 
-`categories::breakdown(tree, home)` 回傳每個類別在掃描範圍內的 allocated bytes，以及組成它的最大資料夾（最多 10 個，由大到小）。只看路徑分類，先符合的先算：
+分類與統計在 core 的 `app::categories`，Desktop 只負責畫。`app::categories::breakdown(tree, home)` 回傳每個類別在掃描範圍內的 allocated bytes，以及組成它的最大資料夾（最多 10 個，由大到小）。只看路徑分類，先符合的先算：
 
 | 類別 | 路徑 |
 |---|---|
