@@ -32,6 +32,16 @@ _更新於 2026-12-05_
 
 注意：`cargo test -p shift-out-core platform` 每跑一次會在真的垃圾桶裡留下兩個測試檔。
 
+## 如何發佈
+
+    git tag v0.1.0 && git push origin v0.1.0
+
+`.github/workflows/release.yml` 會跑測試、build CLI（arm64）並建立 GitHub Release。最新版的固定下載網址：
+
+    https://github.com/oaoxd0314/shift-out/releases/latest/download/shift-out-aarch64-apple-darwin.tar.gz
+
+手動觸發這個 workflow（workflow_dispatch）只會 build 與打包，不會發佈。目前只發 CLI；Homebrew tap 與桌面版見 [roadmap.md](roadmap.md) 的「發佈」。
+
 ## 已定案的決策
 
 | 決策 | 狀態 |

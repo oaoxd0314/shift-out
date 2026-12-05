@@ -75,6 +75,13 @@
 - [ ] Scanner 效能最佳化與平行走訪比較
 - [ ] Descriptor-relative 的清除操作
 
+## 發佈
+
+- [x] Release workflow：push `v*` tag 後由 GitHub Actions 測試、build CLI（arm64）、建立 GitHub Release 並附上 tarball 與 sha256
+- [ ] Homebrew tap（`brew install` / `brew upgrade`），release 後自動更新 formula
+- [ ] Intel（`x86_64-apple-darwin`）或 universal binary
+- [ ] 桌面版的 `.app` 打包、Developer ID 簽章與 notarization
+
 ## MVP 驗收條件
 
 - 在 macOS 上以原生 GPUI 應用程式執行，不依賴 Electron、WebView 或 JS runtime。
