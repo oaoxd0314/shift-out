@@ -1,6 +1,6 @@
 use super::*;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicBool;
@@ -160,6 +160,8 @@ struct Env {
     home_dir: TempDir,
     side_dir: TempDir,
     platform: FakePlatform,
+    /// How often the disk was walked: every scan of these tests goes through `Env::scan`.
+    scans: Cell<usize>,
 }
 
 impl Env {
@@ -184,6 +186,7 @@ impl Env {
             },
             home_dir,
             side_dir,
+            scans: Cell::new(0),
         }
     }
 
@@ -204,6 +207,7 @@ impl Env {
 
     /// Scans the fake home through the core, which also saves the scan in the side tempdir.
     fn scan(&self) -> Scan {
+        self.scans.set(self.scans.get() + 1);
         app::scan(
             &self.paths(),
             &self.home(),
@@ -217,8 +221,12 @@ impl Env {
 
     /// A session over a fresh scan with the hand-built candidates.
     fn session(&self) -> Session {
+        self.session_over(self.scan())
+    }
+
+    /// A session over `result` with the hand-built candidates that are in it.
+    fn session_over(&self, result: Scan) -> Session {
         let home = self.home();
-        let result = self.scan();
         let candidates = CANDIDATES
             .iter()
             // Paths that are gone (after a cleanup) are simply not candidates any more.
@@ -333,23 +341,45 @@ const DELETE: RunMode = RunMode::Real(Disposal::Delete);
 const TRASH: RunMode = RunMode::Real(Disposal::Trash);
 
 /// The remove button and one run button of the dialog, as the app runs them, on this thread:
-/// the dialog, the job, then its result. The session is left in its rescanning stage.
-fn run(session: &mut Session, platform: &dyn Platform, mode: RunMode) -> Result<(), String> {
+/// the dialog, the job, then its result. The session is left in its updating stage, with the
+/// job of that step handed back.
+fn run(session: &mut Session, platform: &dyn Platform, mode: RunMode) -> Result<UpdateJob, String> {
     session.open_confirm()?;
     let job = session.confirm(mode)?;
-    assert!(session.finish_removal(job.run(platform, &mut |_| {})));
-    Ok(())
+    let outcome = job.run(platform, &mut |_| {});
+    Ok(session.finish_removal(outcome).expect("the update job"))
 }
 
 /// "Delete permanently".
-fn confirm(session: &mut Session, platform: &dyn Platform) -> Result<(), String> {
+fn confirm(session: &mut Session, platform: &dyn Platform) -> Result<UpdateJob, String> {
     run(session, platform, DELETE)
+}
+
+/// Steps 2 and 3 with the hand-built candidates: the scan the core updated in memory, and
+/// the session over it put in the place of the old one. No scan.
+fn updated(env: &Env, previous: Session, job: UpdateJob) -> Session {
+    let scan = job.update().expect("the scan is updated in memory");
+    env.session_over(scan).after(previous)
 }
 
 /// The rescan as the app does it: a new scan, a new session, put in the place of the old.
 fn rescan(env: &Env, previous: Session) -> Session {
     env.session().after(previous)
 }
+
+/// The step names of the run on screen, as the step indicator prints them.
+fn step_labels(session: &Session) -> [String; 3] {
+    let run = progress::Run::of(&session.stage).expect("a run is on screen");
+    run.steps
+        .map(|step| format!("{} {}", step.number(), step.name()))
+}
+
+fn step_of(session: &Session) -> Option<progress::Step> {
+    progress::Run::of(&session.stage).map(|run| run.step)
+}
+
+const UPDATING_STEPS: [&str; 3] = ["1 Removing", "2 Updating scan", "3 Finding junk"];
+const RESCANNING_STEPS: [&str; 3] = ["1 Removing", "2 Rescanning", "3 Finding junk"];
 
 fn rule_of(session: &Session, rel: &str) -> String {
     session.candidates[index_of(session, rel)].rule_id.clone()
@@ -730,7 +760,7 @@ fn confirmed_run_deletes_exactly_the_selected_items() {
         assert!(env.exists(kept), "{kept} must be untouched");
     }
 
-    assert_eq!(session.stage, Stage::Rescanning);
+    assert_eq!(session.stage, Stage::Updating);
     let run = session.last_cleanup().unwrap();
     assert!(!run.report.dry_run);
     assert_eq!(run.summary.deleted.items, 3);
@@ -767,7 +797,7 @@ fn item_replaced_between_review_and_confirm_is_skipped() {
     assert_eq!(session.last_cleanup().unwrap().summary.skipped, 1);
 }
 
-// --- the run: review, confirm dialog, removing, rescanning, finding junk, list ---
+// --- the run: review, confirm dialog, removing, updating the scan, finding junk, list ---
 
 #[test]
 fn flow_goes_from_the_list_through_the_dialog_and_the_three_steps_back_to_the_list() {
@@ -794,7 +824,7 @@ fn flow_goes_from_the_list_through_the_dialog_and_the_three_steps_back_to_the_li
     assert_eq!(session.stage, Stage::List);
     session.review(&env.platform).unwrap();
     assert!(matches!(session.stage, Stage::Review { .. }));
-    assert_eq!(progress::Step::of(&session.stage), None);
+    assert_eq!(step_of(&session), None);
 
     // Review -> Confirm: the dialog is open and nothing has run.
     session.open_confirm().unwrap();
@@ -812,10 +842,8 @@ fn flow_goes_from_the_list_through_the_dialog_and_the_three_steps_back_to_the_li
             count: 2
         }
     );
-    assert_eq!(
-        progress::Step::of(&session.stage),
-        Some(progress::Step::Removing)
-    );
+    assert_eq!(step_of(&session), Some(progress::Step::Removing));
+    assert_eq!(step_labels(&session), UPDATING_STEPS);
     assert!(session.is_busy() && session.is_removing() && session.is_stale());
     assert_eq!((env.platform.calls(), env.listing()), (0, before));
     assert!(env.is_saved(), "the saved scan goes when the run starts");
@@ -849,29 +877,44 @@ fn flow_goes_from_the_list_through_the_dialog_and_the_three_steps_back_to_the_li
     assert!(!env.is_saved());
     assert!(session.is_removing(), "until the result is handed back");
 
-    // Removing -> Rescanning -> Finding junk.
-    assert!(session.finish_removal(outcome));
-    assert_eq!(session.stage, Stage::Rescanning);
-    assert_eq!(
-        progress::Step::of(&session.stage),
-        Some(progress::Step::Rescanning)
-    );
-    assert!(session.is_busy() && session.is_rescanning() && !session.is_removing());
+    // Removing -> Updating scan -> Finding junk. The disk is not walked from here on.
+    let scans = env.scans.get();
+    let update = session.finish_removal(outcome).expect("the update job");
+    assert_eq!(session.stage, Stage::Updating);
+    assert_eq!(step_of(&session), Some(progress::Step::UpdatingScan));
+    assert_eq!(step_labels(&session), UPDATING_STEPS);
+    assert!(session.is_busy() && session.is_updating() && !session.is_removing());
+    // There is no rescan, so nothing to stop: "Stop rescan" is not offered and does nothing.
+    assert!(!session.is_rescanning());
+    assert!(!progress::Run::of(&session.stage).unwrap().can_stop);
+    session.rescan_stopped();
+    assert_eq!(session.stage, Stage::Updating);
     assert_eq!(outcomes(&session), vec![ItemOutcome::Deleted; 2]);
     session.finding_junk();
-    assert_eq!(session.stage, Stage::FindingJunk);
-    assert_eq!(
-        progress::Step::of(&session.stage),
-        Some(progress::Step::FindingJunk)
-    );
-    assert!(session.is_busy() && session.is_rescanning());
+    assert_eq!(session.stage, Stage::FindingJunk { rescanned: false });
+    assert_eq!(step_of(&session), Some(progress::Step::FindingJunk));
+    assert_eq!(step_labels(&session), UPDATING_STEPS);
+    assert!(session.is_busy() && session.is_updating() && !session.is_rescanning());
+    assert!(!progress::Run::of(&session.stage).unwrap().can_stop);
+    session.rescan_stopped();
+    assert_eq!(session.stage, Stage::FindingJunk { rescanned: false });
 
-    // Finding junk -> List: the session of the new scan takes the place of the old one.
+    // Finding junk -> List: the session of the updated scan takes the place of the old one.
+    // Something a walk of the disk would find is put there first.
+    let added = home.join("Library/Caches/added-after-the-cleanup");
+    fs::write(&added, b"new").unwrap();
     let removed_bytes = session.last_cleanup().unwrap().freed_bytes();
-    let mut fresh = rescan(&env, session);
+    let covered = session.covered();
+    let scanned_at = session.scan.scanned_at;
+    let mut fresh = updated(&env, session, update);
+    assert_eq!(env.scans.get(), scans, "the scanner is not called");
+    assert_eq!(fresh.tree().find(&added), None, "the disk was not walked");
+    assert_eq!(fresh.scan.scanned_at, scanned_at);
+    assert_eq!(fresh.covered(), covered - removed_bytes);
+    assert!(env.is_saved(), "the updated scan is the saved scan");
     assert_eq!(fresh.stage, Stage::List);
     assert!(!fresh.is_busy() && !fresh.is_stale());
-    // The removed items are not candidates of the new scan.
+    // The removed items are not candidates of the updated scan.
     assert!(!has(&fresh, cache_a) && !has(&fresh, logs));
     assert!(has(&fresh, cache_b) && has(&fresh, derived));
     // The selection is the core's default on the new candidates, not the one from before.
@@ -1020,7 +1063,11 @@ fn move_to_trash_instead_trashes_through_the_platform_and_frees_nothing() {
             count: 2
         }
     );
-    assert!(session.finish_removal(job.run(&env.platform, &mut |_| {})));
+    assert!(
+        session
+            .finish_removal(job.run(&env.platform, &mut |_| {}))
+            .is_some()
+    );
 
     let home = env.home();
     let mut trashed = env.platform.trashed.borrow().clone();
@@ -1073,7 +1120,10 @@ fn result_notice_counts_skipped_and_failed_and_opens_the_details() {
     fs::remove_dir_all(&a).unwrap();
     fs::create_dir(&a).unwrap();
     env.platform.failing.borrow_mut().push(b.clone());
-    confirm(&mut session, &env.platform).unwrap();
+    let update = confirm(&mut session, &env.platform).unwrap();
+    // A failed item: the core asks for a fresh scan.
+    assert!(update.run(&mut || {}).is_none());
+    assert!(session.rescan_required());
 
     assert_eq!(*env.platform.deleted.borrow(), std::slice::from_ref(&logs));
     assert!(a.exists() && b.exists() && !logs.exists());
@@ -1183,8 +1233,14 @@ fn stopped_rescan_lands_in_the_stale_list_and_refuses_cleaning_until_a_scan_comp
         session.set_include_not_regenerable(true);
         session.review(&env.platform).unwrap();
         confirm(&mut session, &env.platform).unwrap();
+        // The app is told that a fresh scan is required, and walks the disk.
+        assert!(session.rescan_required());
+        assert_eq!(step_labels(&session), RESCANNING_STEPS);
+        assert!(progress::Run::of(&session.stage).unwrap().can_stop);
         if stop_while_finding_junk {
             session.finding_junk();
+            assert_eq!(session.stage, Stage::FindingJunk { rescanned: true });
+            assert!(progress::Run::of(&session.stage).unwrap().can_stop);
         }
         let after_run = env.listing();
         let removed = env.platform.calls();
@@ -1279,45 +1335,242 @@ fn assert_run_guards(session: &mut Session, env: &Env) {
 }
 
 #[test]
-fn guards_hold_while_removing_and_while_rescanning() {
+fn guards_hold_in_every_step_of_a_run() {
+    for rescan_required in [false, true] {
+        let env = Env::new();
+        let mut session = env.detected();
+        session.review(&env.platform).unwrap();
+        session.open_confirm().unwrap();
+        let job = session.confirm(DELETE).unwrap();
+
+        // Removing: everything is refused, the window cannot be closed (`is_removing`), and
+        // there is no step 2 to stop, to turn into a rescan or to move on.
+        assert_run_guards(&mut session, &env);
+        assert!(session.is_removing(), "the window stays open");
+        session.rescan_stopped();
+        assert!(!session.rescan_required());
+        session.finding_junk();
+        assert!(session.is_removing());
+        assert_eq!(env.platform.calls(), 0);
+
+        // Updating the scan: the same refusals; the window may be closed; nothing to stop.
+        let update = session.finish_removal(job.run(&env.platform, &mut |_| {}));
+        let update = update.expect("the update job");
+        assert_eq!(session.stage, Stage::Updating);
+        assert_run_guards(&mut session, &env);
+        assert!(!session.is_removing(), "the window may be closed");
+        assert!(session.is_updating() && !session.is_rescanning());
+        session.rescan_stopped();
+        assert_eq!(session.stage, Stage::Updating);
+        assert!(session.last_cleanup().is_some(), "the run's result is kept");
+
+        if rescan_required {
+            // Rescanning: the same refusals, and the rescan may be stopped.
+            assert!(session.rescan_required());
+            assert_eq!(session.stage, Stage::Rescanning);
+            assert!(!session.rescan_required(), "only once");
+            assert_run_guards(&mut session, &env);
+            assert!(!session.is_removing() && !session.is_updating());
+            assert!(session.is_rescanning(), "the rescan may be stopped");
+            // Finding junk in the new scan: as while rescanning.
+            session.finding_junk();
+            assert_eq!(session.stage, Stage::FindingJunk { rescanned: true });
+            assert_run_guards(&mut session, &env);
+            assert!(!session.is_removing() && session.is_rescanning());
+        } else {
+            // Finding junk in the updated scan: as while updating.
+            session.finding_junk();
+            assert_eq!(session.stage, Stage::FindingJunk { rescanned: false });
+            assert_run_guards(&mut session, &env);
+            assert!(!session.is_removing() && !session.is_rescanning());
+            assert!(!session.rescan_required(), "the scan is already updated");
+            session.rescan_stopped();
+            assert_eq!(session.stage, Stage::FindingJunk { rescanned: false });
+        }
+
+        // Back in the list, all of it works again.
+        let home = env.home();
+        let next = match rescan_required {
+            true => Session::new(home.clone(), home, env.paths(), env.scan()),
+            false => update.run(&mut || {}).expect("updated in memory"),
+        };
+        let mut fresh = next.after(session);
+        assert!(!fresh.is_busy() && !fresh.is_stale());
+        let ignore = RuleEdit::Ignore {
+            path: "~/Library/Logs".into(),
+        };
+        assert_eq!(fresh.edit_rules(&ignore), Ok(()));
+        assert_eq!(fresh.rules.ignores(), ["~/Library/Logs"]);
+    }
+}
+
+/// The run as the app does it, with the job the session hands out: step 2 is the core's
+/// update in memory, step 3 is detection in the updated scan, and the scanner is never called.
+#[test]
+fn a_run_updates_the_scan_in_memory_and_never_walks_the_disk() {
     let env = Env::new();
-    let mut session = env.detected();
-    session.review(&env.platform).unwrap();
-    session.open_confirm().unwrap();
-    let job = session.confirm(DELETE).unwrap();
-
-    // Removing: everything is refused, the window cannot be closed (`is_removing`), and
-    // there is no rescan to stop or to move on.
-    assert_run_guards(&mut session, &env);
-    assert!(session.is_removing(), "the window stays open");
-    session.rescan_stopped();
-    session.finding_junk();
-    assert!(session.is_removing());
-    assert_eq!(env.platform.calls(), 0);
-
-    // Rescanning: the same refusals; the window may be closed and the rescan may be stopped.
-    assert!(session.finish_removal(job.run(&env.platform, &mut |_| {})));
-    assert_eq!(session.stage, Stage::Rescanning);
-    assert_run_guards(&mut session, &env);
-    assert!(!session.is_removing(), "the window may be closed");
-    assert!(session.is_rescanning(), "the rescan may be stopped");
-    assert!(session.last_cleanup().is_some(), "the run's result is kept");
-
-    // Finding junk: as while rescanning.
-    session.finding_junk();
-    assert_eq!(session.stage, Stage::FindingJunk);
-    assert_run_guards(&mut session, &env);
-    assert!(!session.is_removing() && session.is_rescanning());
-
-    // Back in the list of a new scan, all of it works again.
     let home = env.home();
-    let mut fresh = Session::new(home.clone(), home, env.paths(), env.scan()).after(session);
-    assert!(!fresh.is_busy());
-    let ignore = RuleEdit::Ignore {
-        path: "~/Library/Logs".into(),
+    let mut session = env.detected();
+    assert_eq!(env.scans.get(), 1);
+    assert!(has(&session, CACHE_A) && has(&session, CACHE_B));
+    session.set_min_size(1000);
+    let before = session.scan.clone();
+    let covered = session.covered();
+    let analyzer_before = crate::explore::Explorer::new(session.tree(), &home);
+
+    session.review(&env.platform).unwrap();
+    let update = confirm(&mut session, &env.platform).unwrap();
+    assert_eq!(session.stage, Stage::Updating);
+    assert_eq!(step_labels(&session), UPDATING_STEPS);
+    // While the run is on screen the Analyzer still shows the scan from before it, marked.
+    assert!(session.is_stale());
+    let report = session.last_cleanup().unwrap().report.clone();
+    let removed: Vec<PathBuf> = report
+        .results
+        .iter()
+        .map(|(item, outcome)| {
+            assert_eq!(*outcome, ItemOutcome::Deleted);
+            item.path.clone()
+        })
+        .collect();
+    assert!(removed.contains(&home.join(CACHE_A)) && removed.contains(&home.join(CACHE_B)));
+    let removed_bytes: u64 = removed
+        .iter()
+        .map(|path| {
+            before
+                .tree
+                .node(before.tree.find(path).unwrap())
+                .allocated_size
+        })
+        .sum();
+    assert!(removed_bytes > 0);
+    assert!(!env.is_saved());
+
+    // A walk of the disk would find this; the update in memory does not look.
+    let added = home.join("Library/Caches/com.example.added/blob");
+    fs::create_dir_all(added.parent().unwrap()).unwrap();
+    fs::write(&added, vec![b'x'; 9000]).unwrap();
+
+    let mut detecting = 0;
+    let fresh = update
+        .run(&mut || {
+            detecting += 1;
+            session.finding_junk();
+        })
+        .expect("updated in memory");
+    assert_eq!(detecting, 1);
+    assert_eq!(session.stage, Stage::FindingJunk { rescanned: false });
+    assert_eq!(step_labels(&session), UPDATING_STEPS);
+    let mut fresh = fresh.after(session);
+
+    // Zero scanner calls between the confirm and the list.
+    assert_eq!(env.scans.get(), 1);
+    assert_eq!(fresh.tree().find(&added), None);
+    assert_eq!(fresh.tree().find(added.parent().unwrap()), None);
+    assert_eq!(fresh.scan.scanned_at, before.scanned_at);
+    assert_eq!(fresh.scan.from_saved, before.from_saved);
+
+    // The list is back: fresh, not stale, the filter kept, the default selection, the notice.
+    assert_eq!(fresh.stage, Stage::List);
+    assert!(!fresh.is_busy() && !fresh.is_stale());
+    assert_eq!(fresh.filter().min_size, 1000);
+    assert_eq!(fresh.last_cleanup().map(|run| &run.report), Some(&report));
+    assert_eq!(
+        checked(&fresh),
+        app::select(&fresh.candidates, &Filter::default_for_clean()).selected
+    );
+    // The fresh candidate list lacks the removed items, and nothing inside them.
+    for path in &removed {
+        assert!(
+            !fresh.candidates.iter().any(|c| c.path.starts_with(path)),
+            "{path:?}"
+        );
+        assert_eq!(fresh.tree().find(path), None);
+    }
+    assert_eq!(fresh.cache_error, None);
+
+    // The Analyzer reads the same tree: the sizes are reduced, and there is no stale notice
+    // to show (`is_stale` is what the Analyzer asks).
+    assert_eq!(fresh.covered(), covered - removed_bytes);
+    let analyzer = crate::explore::Explorer::new(fresh.tree(), &home);
+    assert_eq!(
+        analyzer.view().size,
+        analyzer_before.view().size - removed_bytes
+    );
+    let categories = |tree: &FileTree| -> u64 {
+        let usage = app::breakdown(tree, &home);
+        usage.iter().map(|usage| usage.bytes).sum()
     };
-    assert_eq!(fresh.edit_rules(&ignore), Ok(()));
-    assert_eq!(fresh.rules.ignores(), ["~/Library/Logs"]);
+    assert_eq!(
+        categories(fresh.tree()),
+        categories(&before.tree) - removed_bytes
+    );
+
+    // The updated scan is the saved scan: the next launch opens the same list.
+    let reopened = env.reopened().expect("the updated scan is saved");
+    assert_eq!(reopened.candidates, fresh.candidates);
+    assert_eq!(reopened.tree(), fresh.tree());
+    assert_eq!(env.scans.get(), 1);
+
+    // It is the tree a walk of the disk reports once the file added meanwhile is gone again
+    // (directory times aside: the folder that lost its children has a new one on disk).
+    fs::remove_dir_all(added.parent().unwrap()).unwrap();
+    let walked = env.scan();
+    assert_eq!(walked.tree.nodes.len(), fresh.tree().nodes.len());
+    for (ours, theirs) in fresh.tree().nodes.iter().zip(&walked.tree.nodes) {
+        assert_eq!(
+            (&ours.name, ours.parent_id, ours.allocated_size),
+            (&theirs.name, theirs.parent_id, theirs.allocated_size)
+        );
+    }
+    // And the next cleanup can start from here.
+    if fresh.selection_total().0 > 0 {
+        assert!(fresh.review(&env.platform).is_ok());
+    }
+}
+
+/// An item that failed may be partly removed: the core does not guess, and the run takes
+/// the rescanning path, which is the one that can be stopped.
+#[test]
+fn a_failed_item_takes_the_rescanning_path() {
+    let env = Env::new();
+    let home = env.home();
+    let mut session = env.session();
+    let b = home.join("Library/Caches/com.example.b");
+    env.platform.failing.borrow_mut().push(b.clone());
+    session.review(&env.platform).unwrap();
+    let update = confirm(&mut session, &env.platform).unwrap();
+    assert_eq!(session.last_cleanup().unwrap().summary.failed, 1);
+    assert_eq!(session.last_cleanup().unwrap().summary.deleted.items, 1);
+    assert_eq!(session.stage, Stage::Updating);
+    let scans = env.scans.get();
+
+    // The job has no scan to give, and saves none.
+    assert!(update.run(&mut || panic!("nothing to detect in")).is_none());
+    assert_eq!(session.stage, Stage::Updating);
+    assert!(!env.is_saved());
+    assert_eq!(env.scans.get(), scans);
+
+    // The app is told so and starts the rescan: the middle step is named for it.
+    assert!(session.rescan_required());
+    assert_eq!(session.stage, Stage::Rescanning);
+    assert_eq!(step_of(&session), Some(progress::Step::Rescanning));
+    assert_eq!(step_labels(&session), RESCANNING_STEPS);
+    assert!(session.is_busy() && session.is_rescanning() && !session.is_updating());
+    assert!(progress::Run::of(&session.stage).unwrap().can_stop);
+    session.finding_junk();
+    assert_eq!(session.stage, Stage::FindingJunk { rescanned: true });
+    assert_eq!(step_labels(&session), RESCANNING_STEPS);
+    assert!(session.is_rescanning());
+    assert!(progress::Run::of(&session.stage).unwrap().can_stop);
+
+    let fresh = rescan(&env, session);
+    assert_eq!(env.scans.get(), scans + 1, "the disk is walked once");
+    assert!(!fresh.is_stale() && fresh.stage == Stage::List);
+    assert!(has(&fresh, "Library/Caches/com.example.b"));
+    assert!(!has(&fresh, "Library/Caches/com.example.a"));
+    assert_eq!(fresh.last_cleanup().unwrap().summary.failed, 1);
+    assert!(env.is_saved());
 }
 
 #[test]
@@ -1333,7 +1586,7 @@ fn a_removal_result_is_ignored_outside_the_removing_stage() {
 
     // Another session (a later scan) never takes a result it did not ask for.
     let mut other = env.session();
-    assert!(!other.finish_removal(outcome));
+    assert!(other.finish_removal(outcome).is_none());
     assert_eq!(other.stage, Stage::List);
     assert!(!other.is_stale());
     assert_eq!(other.last_cleanup(), None);
@@ -1372,6 +1625,7 @@ fn a_session_of_another_root_takes_no_filter_and_no_notice_from_a_cleaned_one() 
     session.set_include_not_regenerable(true);
     session.review(&env.platform).unwrap();
     confirm(&mut session, &env.platform).unwrap();
+    assert!(session.rescan_required());
     session.rescan_stopped();
 
     // Another folder is opened: its session is not the rescan of the cleaned one.
@@ -1456,7 +1710,7 @@ fn saved_scan_opens_as_a_session_with_the_same_candidates() {
 }
 
 #[test]
-fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_removes_it() {
+fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_forgets_it_until_the_scan_is_updated() {
     let env = Env::new();
     let mut session = env.session();
     assert!(env.is_saved());
@@ -1481,11 +1735,20 @@ fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_removes_it() {
         }
     });
     assert_eq!(saved_at_first_item, Some((false, 0)));
-    session.finish_removal(outcome);
+    let update = session.finish_removal(outcome).expect("the update job");
     assert_eq!(env.platform.calls(), 2);
     assert!(!env.is_saved());
     assert_eq!(session.last_cleanup().unwrap().saved_scan_error, None);
     assert!(env.reopened().is_none());
+
+    // Step 2 saves the scan as it is after the cleanup: the next launch opens that one.
+    let scans = env.scans.get();
+    let fresh = updated(&env, session, update);
+    assert_eq!(env.scans.get(), scans);
+    assert!(env.is_saved());
+    let reopened = env.reopened().expect("the updated scan");
+    assert_eq!(reopened.tree(), fresh.tree());
+    assert!(!has(&reopened, CACHE_A) && !has(&reopened, CACHE_B));
 }
 
 #[test]
@@ -1577,7 +1840,7 @@ fn assert_blocked(session: &mut Session, env: &Env) {
     for refused in [
         session.review(&env.platform),
         session.open_confirm(),
-        confirm(session, &env.platform),
+        confirm(session, &env.platform).map(drop),
         session.confirm(DELETE).map(drop),
         session.confirm(TRASH).map(drop),
     ] {

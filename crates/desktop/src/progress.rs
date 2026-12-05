@@ -1,5 +1,6 @@
 //! The loading screen of a cleanup run: which of its three steps is on, what the one bar
-//! shows, and the text beside it. No UI types; `ui` draws what these functions return.
+//! shows, and the text beside it. The middle step is the update of the scan in memory, or a
+//! rescan when the core asks for one. No UI types; `ui` draws what these functions return.
 
 use std::path::Path;
 
@@ -8,15 +9,58 @@ use shift_out_core::model::CleanupProgress;
 use crate::format::tilde;
 use crate::session::Stage;
 
-/// The steps of a run, in order.
+/// A step of a run. A run has three: removing, one of the two middle steps, finding junk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Removing,
+    /// The middle step: the removed items are taken out of the scan in memory.
+    UpdatingScan,
+    /// The middle step when a fresh scan is required: the disk is walked again.
     Rescanning,
     FindingJunk,
 }
 
-pub const STEPS: [Step; 3] = [Step::Removing, Step::Rescanning, Step::FindingJunk];
+/// The run a stage belongs to, as the loading screen shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    /// The step in progress.
+    pub step: Step,
+    /// The three steps of this run, in order. Until the core has answered, the middle one is
+    /// the update in memory.
+    pub steps: [Step; 3],
+    /// Whether "Stop rescan" is offered: only while the disk is walked again, and while junk
+    /// is found in what that walk returned.
+    pub can_stop: bool,
+}
+
+impl Run {
+    /// `None` outside a run.
+    pub fn of(stage: &Stage) -> Option<Run> {
+        let (step, rescan) = match stage {
+            Stage::Removing { .. } => (Step::Removing, false),
+            Stage::Updating => (Step::UpdatingScan, false),
+            Stage::Rescanning => (Step::Rescanning, true),
+            Stage::FindingJunk { rescanned } => (Step::FindingJunk, *rescanned),
+            Stage::List | Stage::Review { .. } | Stage::Confirm { .. } | Stage::Details => {
+                return None;
+            }
+        };
+        let middle = match rescan {
+            true => Step::Rescanning,
+            false => Step::UpdatingScan,
+        };
+        Some(Run {
+            step,
+            steps: [Step::Removing, middle, Step::FindingJunk],
+            can_stop: rescan,
+        })
+    }
+
+    /// Where `step` stands in this run.
+    pub fn state(&self, step: Step) -> StepState {
+        step.state(self.step)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepState {
@@ -26,24 +70,19 @@ pub enum StepState {
 }
 
 impl Step {
-    /// The step a session stage shows; `None` outside a run.
-    pub fn of(stage: &Stage) -> Option<Step> {
-        match stage {
-            Stage::Removing { .. } => Some(Step::Removing),
-            Stage::Rescanning => Some(Step::Rescanning),
-            Stage::FindingJunk => Some(Step::FindingJunk),
-            Stage::List | Stage::Review { .. } | Stage::Confirm { .. } | Stage::Details => None,
-        }
-    }
-
-    /// 1-based position, shown in front of the name.
+    /// 1-based position, shown in front of the name. Both middle steps are the second.
     pub fn number(self) -> usize {
-        STEPS.iter().position(|&step| step == self).unwrap_or(0) + 1
+        match self {
+            Step::Removing => 1,
+            Step::UpdatingScan | Step::Rescanning => 2,
+            Step::FindingJunk => 3,
+        }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Step::Removing => "Removing",
+            Step::UpdatingScan => "Updating scan",
             Step::Rescanning => "Rescanning",
             Step::FindingJunk => "Finding junk",
         }
@@ -114,7 +153,7 @@ pub fn removal_fraction(progress: Option<&CleanupProgress>) -> f32 {
 pub fn bar(step: Step, removal: Option<&CleanupProgress>) -> Bar {
     match step {
         Step::Removing => Bar::Determinate(removal_fraction(removal)),
-        Step::Rescanning | Step::FindingJunk => Bar::Indeterminate,
+        Step::UpdatingScan | Step::Rescanning | Step::FindingJunk => Bar::Indeterminate,
     }
 }
 
@@ -229,37 +268,84 @@ mod tests {
             disposal: Disposal::Delete,
             count: 2,
         };
-        assert_eq!(Step::of(&removing), Some(Step::Removing));
-        assert_eq!(Step::of(&Stage::Rescanning), Some(Step::Rescanning));
-        assert_eq!(Step::of(&Stage::FindingJunk), Some(Step::FindingJunk));
-        assert_eq!(Step::of(&Stage::List), None);
-        assert_eq!(Step::of(&Stage::Details), None);
+        let finding = |rescanned| Stage::FindingJunk { rescanned };
+        assert_eq!(step_of(&removing), Some(Step::Removing));
+        assert_eq!(step_of(&Stage::Updating), Some(Step::UpdatingScan));
+        assert_eq!(step_of(&Stage::Rescanning), Some(Step::Rescanning));
+        assert_eq!(step_of(&finding(false)), Some(Step::FindingJunk));
+        assert_eq!(step_of(&finding(true)), Some(Step::FindingJunk));
+        assert_eq!(step_of(&Stage::List), None);
+        assert_eq!(step_of(&Stage::Details), None);
+        assert_eq!(Run::of(&Stage::List), None);
+        assert_eq!(Run::of(&Stage::Details), None);
+    }
+
+    fn step_of(stage: &Stage) -> Option<Step> {
+        Run::of(stage).map(|run| run.step)
+    }
+
+    fn labels(run: Run) -> [String; 3] {
+        run.steps
+            .map(|step| format!("{} {}", step.number(), step.name()))
+    }
+
+    #[test]
+    fn the_middle_step_is_named_for_what_happens() {
+        use shift_out_core::model::Disposal;
+        let removing = Stage::Removing {
+            disposal: Disposal::Delete,
+            count: 2,
+        };
+        let updating = ["1 Removing", "2 Updating scan", "3 Finding junk"];
+        let rescanning = ["1 Removing", "2 Rescanning", "3 Finding junk"];
+        // The update in memory is what a run does unless the core asks for a fresh scan.
+        for stage in [
+            removing,
+            Stage::Updating,
+            Stage::FindingJunk { rescanned: false },
+        ] {
+            let run = Run::of(&stage).unwrap();
+            assert_eq!(labels(run), updating, "{stage:?}");
+            assert!(!run.can_stop, "{stage:?}: there is no rescan to stop");
+        }
+        for stage in [Stage::Rescanning, Stage::FindingJunk { rescanned: true }] {
+            let run = Run::of(&stage).unwrap();
+            assert_eq!(labels(run), rescanning, "{stage:?}");
+            assert!(run.can_stop, "{stage:?}");
+        }
     }
 
     #[test]
     fn step_states_for_each_phase() {
         use StepState::{Current, Done, Waiting};
-        let states = |current: Step| STEPS.map(|step| step.state(current));
-        assert_eq!(states(Step::Removing), [Current, Waiting, Waiting]);
-        assert_eq!(states(Step::Rescanning), [Done, Current, Waiting]);
-        assert_eq!(states(Step::FindingJunk), [Done, Done, Current]);
+        let states = |stage: Stage| {
+            let run = Run::of(&stage).unwrap();
+            run.steps.map(|step| run.state(step))
+        };
+        let removing = Stage::Removing {
+            disposal: shift_out_core::model::Disposal::Delete,
+            count: 1,
+        };
+        let phases = [
+            (removing, [Current, Waiting, Waiting]),
+            (Stage::Updating, [Done, Current, Waiting]),
+            (Stage::Rescanning, [Done, Current, Waiting]),
+            (
+                Stage::FindingJunk { rescanned: false },
+                [Done, Done, Current],
+            ),
+            (
+                Stage::FindingJunk { rescanned: true },
+                [Done, Done, Current],
+            ),
+        ];
         // Exactly one step is current in every phase, and each state has its own word.
-        for current in STEPS {
-            assert_eq!(
-                states(current)
-                    .iter()
-                    .filter(|&&state| state == Current)
-                    .count(),
-                1
-            );
+        for (stage, expected) in phases {
+            assert_eq!(states(stage), expected);
         }
         assert_eq!(
             [Done, Current, Waiting].map(StepState::text),
             ["done", "in progress", "waiting"]
-        );
-        assert_eq!(
-            STEPS.map(|step| format!("{} {}", step.number(), step.name())),
-            ["1 Removing", "2 Rescanning", "3 Finding junk"]
         );
     }
 
@@ -270,7 +356,7 @@ mod tests {
         assert_eq!(bar(Step::Removing, Some(&half)).percent(), Some(50));
         assert_eq!(bar(Step::Removing, None).percent(), Some(0));
         // The other steps have no total: no number, even when a removal progress is around.
-        for step in [Step::Rescanning, Step::FindingJunk] {
+        for step in [Step::UpdatingScan, Step::Rescanning, Step::FindingJunk] {
             for progress in [None, Some(&half)] {
                 assert_eq!(bar(step, progress), Bar::Indeterminate);
                 assert_eq!(bar(step, progress).percent(), None);

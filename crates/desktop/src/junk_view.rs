@@ -2,6 +2,7 @@
 //! loading screen of a run, and the result notice with its details.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use crate::format::{
     self, INCLUDE_NOT_REGENERABLE, human, not_selectable_text, outcome_parts, regenerability_text,
     risk_label, strategy_text, tilde,
 };
-use crate::progress::{self, Bar, Step};
+use crate::progress::{self, Bar, Run, Step};
 use crate::quick_select::{self, ChipState, SIZE_STEPS};
 use crate::session::{self, CleanupOutcome, Session, Stage, Warnings};
 use crate::settings_view::{edit_error_text, rules_error_panel};
@@ -37,7 +38,8 @@ const RULE_WIDTH: f32 = 230.0;
 const RULE_FILTER_HEIGHT: f32 = 68.0;
 /// Widest the loading screen of a run gets.
 const RUN_PANEL_WIDTH: f32 = 680.0;
-/// How often the window repaints while items are being removed.
+/// How often the window repaints while items are being removed and while the scan is being
+/// updated.
 const REMOVAL_REPAINT: Duration = Duration::from_millis(100);
 
 /// The mark of a chip that is the option in use, so the state is not shown by colour alone.
@@ -104,7 +106,7 @@ impl ShiftOut {
 
     /// Handler of the two run buttons of the confirm dialog, and of nothing else. The removal
     /// happens on the thread pool; the session stays in its removing stage, which refuses a
-    /// second run, until the result comes back and the rescan starts.
+    /// second run, until the result comes back and the scan is updated.
     fn start_cleanup(&mut self, mode: RunMode, cx: &mut Context<Self>) {
         let Some(session) = &mut self.session else {
             return;
@@ -149,15 +151,75 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// The removal is over: the rescan of the same root starts at once.
+    /// The removal is over: the core works out the scan after it, in memory and on the
+    /// thread pool, and junk is detected in that scan. The disk is not walked.
     fn finish_removal(&mut self, outcome: CleanupOutcome, cx: &mut Context<Self>) {
         self.removal = None;
-        if let Some(session) = &mut self.session
-            && session.finish_removal(outcome)
-        {
-            let root = session.root.clone();
-            self.usage = MacOs.disk_usage(&root).ok();
-            self.scan(root, cx);
+        let Some(job) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.finish_removal(outcome))
+        else {
+            cx.notify();
+            return;
+        };
+        let root = self
+            .session
+            .as_ref()
+            .map_or(self.root.clone(), |s| s.root.clone());
+        self.usage = MacOs.disk_usage(&root).ok();
+        // Set by the worker once the scan is updated and junk detection has started.
+        let detecting = Arc::new(AtomicBool::new(false));
+        let flag = detecting.clone();
+        let update = cx
+            .background_executor()
+            .spawn(async move { job.run(&mut || flag.store(true, Ordering::Relaxed)) });
+        cx.spawn(async move |this, cx| {
+            let updated = update.await;
+            this.update(cx, |this, cx| this.finish_update(updated, cx))
+                .ok();
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REMOVAL_REPAINT).await;
+                let updating = this.update(cx, |this, cx| {
+                    cx.notify();
+                    let Some(session) = &mut this.session else {
+                        return false;
+                    };
+                    if session.is_updating() && detecting.load(Ordering::Relaxed) {
+                        session.finding_junk();
+                    }
+                    session.is_updating()
+                });
+                if !updating.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The update job is over. With a session, the updated scan goes on screen like any
+    /// scan: the list is back. Without one the core asked for a fresh scan, and the rescan of
+    /// the same root starts at once.
+    fn finish_update(&mut self, updated: Option<Session>, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if !session.is_updating() {
+            return;
+        }
+        match updated {
+            Some(updated) => self.show_session(updated),
+            None => {
+                if session.rescan_required() {
+                    let root = session.root.clone();
+                    self.scan(root, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -189,8 +251,8 @@ impl ShiftOut {
             )
             .into_any_element();
         };
-        if let Some(step) = Step::of(&session.stage) {
-            return self.run_panel(session, step, cx);
+        if let Some(run) = Run::of(&session.stage) {
+            return self.run_panel(session, run, cx);
         }
         // Fail closed: with a broken rules file there are no candidates and nothing to review.
         if let Some(error) = session.rules.blocked() {
@@ -251,7 +313,8 @@ impl ShiftOut {
 
     /// The loading screen of a cleanup run: the three steps, one bar and what the step in
     /// progress is doing. It replaces the whole Junk Inspector until the list is back.
-    fn run_panel(&self, session: &Session, step: Step, cx: &mut Context<Self>) -> AnyElement {
+    fn run_panel(&self, session: &Session, run: Run, cx: &mut Context<Self>) -> AnyElement {
+        let step = run.step;
         let removal = self
             .removal
             .as_ref()
@@ -266,14 +329,25 @@ impl ShiftOut {
                 disposal: Disposal::Trash,
                 count,
             } => format!("Moving {} to the Trash…", format::items(*count)),
-            Stage::FindingJunk => "Finding junk in the new scan…".to_string(),
+            Stage::Updating => "Updating the scan…".to_string(),
+            Stage::FindingJunk { rescanned: false } => {
+                "Finding junk in the updated scan…".to_string()
+            }
+            Stage::FindingJunk { rescanned: true } => "Finding junk in the new scan…".to_string(),
             _ => "Rescanning…".to_string(),
         };
         // Beside the bar: the count of a removal and its percentage; no number otherwise.
         let status = match step {
             Step::Removing => progress::removal_text(removal.as_ref()),
+            Step::UpdatingScan => {
+                "Taking the removed items out of the scan; the disk is not scanned again"
+                    .to_string()
+            }
             Step::Rescanning => "Scanning: the total is not known until it ends".to_string(),
-            Step::FindingJunk => "Matching the rules against the new scan".to_string(),
+            Step::FindingJunk if run.can_stop => {
+                "Matching the rules against the new scan".to_string()
+            }
+            Step::FindingJunk => "Matching the rules against the updated scan".to_string(),
         };
         let percent = match bar {
             Bar::Determinate(_) => bar.percent().map(|percent| format!("{percent}%")),
@@ -294,7 +368,11 @@ impl ShiftOut {
             Step::Removing => div().text_color(rgb(ui::TEXT_SECONDARY)).child(
                 "A removal cannot be cancelled. Scanning, rule changes and closing the window wait until it has finished.",
             ),
-            Step::Rescanning | Step::FindingJunk => div()
+            // Nothing to stop: the scan is updated in memory.
+            _ if !run.can_stop => div().text_color(rgb(ui::TEXT_SECONDARY)).child(
+                "The removal is done. The list comes back as soon as the scan is updated.",
+            ),
+            _ => div()
                 .flex()
                 .items_center()
                 .gap_3()
@@ -320,7 +398,7 @@ impl ShiftOut {
                     .flex_col()
                     .gap_4()
                     .child(div().text_xl().child(title))
-                    .child(ui::step_indicator(step))
+                    .child(ui::step_indicator(run))
                     .child(
                         div()
                             .flex()

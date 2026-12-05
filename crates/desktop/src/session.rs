@@ -1,13 +1,16 @@
 //! One scan on screen and everything done with it: the filter, the checkboxes, the dry-run
-//! review, the confirm dialog, the removal, the rescan after it and the result notice. No UI
-//! types; the platform is always a parameter.
+//! review, the confirm dialog, the removal, the update of the scan after it (or the rescan,
+//! when the core asks for one) and the result notice. No UI types; the platform is always a
+//! parameter.
 //!
 //! Every decision is the core's (`shift_out_core::app`): what may be checked, what a filter
-//! selects, how the rules file is loaded and edited, and how a cleanup is run, recorded and
-//! summed up (`app::run_cleanup`). This module only keeps the state the screen needs between
-//! two clicks.
+//! selects, how the rules file is loaded and edited, how a cleanup is run, recorded and
+//! summed up (`app::run_cleanup`), and what the scan is after it
+//! (`app::save_scan_after_cleanup`). This module only keeps the state the screen needs
+//! between two clicks.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use shift_out_core::app::{
     self, CleanupRun, DataPaths, EditOutcome, Exclusion, Filter, IgnorePathError, RuleEdit,
@@ -57,16 +60,20 @@ pub enum Stage {
         /// Items the dry run said would be removed.
         count: usize,
     },
-    /// Step 2: the removal is over and the root is being scanned again.
+    /// Step 2: the removal is over and the core is taking the removed items out of the scan
+    /// in memory. The disk is not walked.
+    Updating,
+    /// Step 2 when the core says a fresh scan is required: the root is being scanned again.
     Rescanning,
-    /// Step 3: the new scan is in; junk is being detected in it.
-    FindingJunk,
+    /// Step 3: junk is being detected in the scan of step 2. `rescanned` says which step 2
+    /// it was: true after a walk of the disk, false after the update in memory.
+    FindingJunk { rescanned: bool },
     /// The per-item results of the last cleanup, opened from the result notice.
     Details,
 }
 
 /// What the result rows say about one cleaned item besides its outcome. Taken from the
-/// candidates when the run is confirmed: after the rescan those candidates are gone.
+/// candidates when the run is confirmed: in the scan after the run those candidates are gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemNote {
     pub path: PathBuf,
@@ -96,7 +103,8 @@ pub struct Session {
     /// Scan root; also the only place a cleanup may touch.
     pub root: PathBuf,
     paths: DataPaths,
-    pub scan: Scan,
+    /// Shared with the job that works out the scan after a cleanup, off the main thread.
+    pub scan: Arc<Scan>,
     /// Sorted by size, largest first.
     pub candidates: Vec<JunkCandidate>,
     checked: Vec<bool>,
@@ -109,7 +117,8 @@ pub struct Session {
     pub history_error: Option<String>,
     /// Set when the saved scan could not be written.
     pub cache_error: Option<String>,
-    /// The last real run, until its notice is dismissed. Survives the rescan that follows it.
+    /// The last real run, until its notice is dismissed. It moves over to the session of the
+    /// scan that follows it.
     last: Option<LastCleanup>,
     /// The rules `candidates` were detected with. While they are blocked there are no
     /// candidates and no cleanup.
@@ -164,6 +173,36 @@ impl CleanupJob {
     }
 }
 
+/// Step 2 of a run, to be executed off the main thread: the scan the cleanup ran on and the
+/// report of the run. Only `Session::finish_removal` makes one, and running it consumes it.
+#[derive(Debug)]
+pub struct UpdateJob {
+    home: PathBuf,
+    root: PathBuf,
+    paths: DataPaths,
+    scan: Arc<Scan>,
+    report: CleanupReport,
+}
+
+impl UpdateJob {
+    /// The core's scan after the cleanup: worked out in memory, without walking the disk, and
+    /// saved. `None` when the core says a fresh scan is required.
+    fn update(&self) -> Option<Scan> {
+        app::save_scan_after_cleanup(&self.paths, &self.scan, &self.report)
+    }
+
+    /// Steps 2 and 3 of a run: the updated scan, then junk detection in it. Returns the
+    /// session to put on screen, or `None` when the core says a fresh scan is required.
+    /// `on_updated` is called once the scan is updated and detection starts.
+    pub fn run(self, on_updated: &mut dyn FnMut()) -> Option<Session> {
+        let updated = self.update()?;
+        // The scan from before the cleanup is not needed here any more.
+        drop(self.scan);
+        on_updated();
+        Some(Session::new(self.home, self.root, self.paths, updated))
+    }
+}
+
 impl Session {
     /// Detects junk in `scan` with the built-in rules and the user's file, read now. Every
     /// session is built here, so the file is applied to every detection. Reads files and
@@ -192,7 +231,7 @@ impl Session {
             root,
             paths,
             cache_error: scan.cache_error.clone(),
-            scan,
+            scan: Arc::new(scan),
             candidates,
             checked,
             filter: Filter::listing(),
@@ -207,7 +246,7 @@ impl Session {
     /// Detects again in the tree already in memory, after the rules changed. The candidates
     /// are different ones now, so nothing stays checked, a review in progress (with its
     /// dialog) is dropped and rule chips of rules without candidates are released. After a
-    /// real cleanup the tree is out of date and is left alone until the rescan.
+    /// real cleanup the tree is out of date and is left alone until the scan that follows it.
     fn redetect(&mut self) {
         if self.stale {
             return;
@@ -222,11 +261,15 @@ impl Session {
         self.stage = Stage::List;
     }
 
-    /// True from the confirm until the list is back: removing, rescanning or finding junk.
+    /// True from the confirm until the list is back: removing, updating the scan or
+    /// rescanning, and finding junk.
     fn busy(&self) -> bool {
         matches!(
             self.stage,
-            Stage::Removing { .. } | Stage::Rescanning | Stage::FindingJunk
+            Stage::Removing { .. }
+                | Stage::Updating
+                | Stage::Rescanning
+                | Stage::FindingJunk { .. }
         )
     }
 
@@ -296,8 +339,9 @@ impl Session {
         self.stale
     }
 
-    /// True while the cleanup run is on screen: removing, rescanning or finding junk. Nothing
-    /// that changes the rules, the selection or the scan may start meanwhile.
+    /// True while the cleanup run is on screen: removing, updating the scan or rescanning, and
+    /// finding junk. Nothing that changes the rules, the selection or the scan may start
+    /// meanwhile.
     pub fn is_busy(&self) -> bool {
         self.busy()
     }
@@ -307,9 +351,22 @@ impl Session {
         matches!(self.stage, Stage::Removing { .. })
     }
 
-    /// True while the rescan after a removal is running (walking the disk or finding junk).
+    /// True while the rescan after a removal is running (walking the disk or finding junk in
+    /// what it found). Only this part of a run can be stopped.
     pub fn is_rescanning(&self) -> bool {
-        matches!(self.stage, Stage::Rescanning | Stage::FindingJunk)
+        matches!(
+            self.stage,
+            Stage::Rescanning | Stage::FindingJunk { rescanned: true }
+        )
+    }
+
+    /// True while the scan is being updated in memory after a removal, and while junk is
+    /// being found in the updated scan.
+    pub fn is_updating(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Updating | Stage::FindingJunk { rescanned: false }
+        )
     }
 
     // --- filter and checkboxes ---
@@ -438,7 +495,11 @@ impl Session {
         match &self.stage {
             Stage::Review { report, .. } | Stage::Confirm { report, .. } => Some(report),
             Stage::Details => self.last.as_ref().map(|last| &last.run.report),
-            Stage::List | Stage::Removing { .. } | Stage::Rescanning | Stage::FindingJunk => None,
+            Stage::List
+            | Stage::Removing { .. }
+            | Stage::Updating
+            | Stage::Rescanning
+            | Stage::FindingJunk { .. } => None,
         }
     }
 
@@ -605,23 +666,43 @@ impl Session {
         Ok(job)
     }
 
-    // --- the run: removing, rescanning, finding junk ---
+    // --- the run: removing, updating the scan (or rescanning), finding junk ---
 
-    /// Takes the result of the job `confirm` handed out and moves on to the rescan. Ignored
-    /// in any other stage. True when the caller has to start the rescan now.
-    pub fn finish_removal(&mut self, outcome: CleanupOutcome) -> bool {
+    /// Takes the result of the job `confirm` handed out and moves on to step 2. Ignored in
+    /// any other stage. The job it returns works out the scan after the cleanup; the caller
+    /// has to run it now, off the main thread.
+    pub fn finish_removal(&mut self, outcome: CleanupOutcome) -> Option<UpdateJob> {
         if !self.is_removing() {
+            return None;
+        }
+        let job = UpdateJob {
+            home: self.home.clone(),
+            root: self.root.clone(),
+            paths: self.paths.clone(),
+            scan: self.scan.clone(),
+            report: outcome.0.run.report.clone(),
+        };
+        self.last = Some(outcome.0);
+        self.stage = Stage::Updating;
+        Some(job)
+    }
+
+    /// The update job gave no scan: the core says a fresh scan is required. True when the
+    /// caller has to start the rescan now.
+    pub fn rescan_required(&mut self) -> bool {
+        if self.stage != Stage::Updating {
             return false;
         }
-        self.last = Some(outcome.0);
         self.stage = Stage::Rescanning;
         true
     }
 
-    /// The rescan has walked the disk; junk is being detected in the new tree.
+    /// Step 2 is over; junk is being detected in the updated scan, or in the new one.
     pub fn finding_junk(&mut self) {
-        if self.stage == Stage::Rescanning {
-            self.stage = Stage::FindingJunk;
+        match self.stage {
+            Stage::Updating => self.stage = Stage::FindingJunk { rescanned: false },
+            Stage::Rescanning => self.stage = Stage::FindingJunk { rescanned: true },
+            _ => {}
         }
     }
 
@@ -633,9 +714,10 @@ impl Session {
         }
     }
 
-    /// Puts this session, built from a new scan, in the place of `previous`. The size step is
-    /// a view setting and outlives every rescan. After a cleanup of `previous`, when this is a
-    /// scan of the same root, the rest of the filter is kept too (rule chips only for rules that still have candidates, so no chip is
+    /// Puts this session, built from a new scan or from the scan updated after a cleanup, in
+    /// the place of `previous`. The size step is a view setting and outlives every scan.
+    /// After a cleanup of `previous`, when this is a scan of the same root, the rest of the
+    /// filter is kept too (rule chips only for rules that still have candidates, so no chip is
     /// left that nobody can switch off) and the result notice moves over. The checked set
     /// stays the core's default selection of the new candidates.
     pub fn after(mut self, previous: Session) -> Session {

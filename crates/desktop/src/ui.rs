@@ -8,7 +8,7 @@ use gpui::{
 };
 use shift_out_core::model::{ItemOutcome, RiskLevel};
 
-use crate::progress::{self, Bar, STEPS, Step, StepState};
+use crate::progress::{self, Bar, Run, Step, StepState};
 
 // --- brand (fixed; every other token is derived from these four) ---
 
@@ -310,9 +310,9 @@ pub fn modal(
 /// The steps of a cleanup run in a row. Each carries its number and name, a box that is
 /// filled (done), holds a mark (the one in progress) or is empty (waiting), and the state in
 /// words, so the current step is not shown by colour alone.
-pub fn step_indicator(current: Step) -> Div {
+pub fn step_indicator(run: Run) -> Div {
     let step = |step: Step| {
-        let state = step.state(current);
+        let state = run.state(step);
         let frame = div()
             .size(px(16.))
             .flex_none()
@@ -356,7 +356,7 @@ pub fn step_indicator(current: Step) -> Div {
             )
     };
     let mut row = div().flex_none().flex().items_center().gap_3();
-    for (n, &item) in STEPS.iter().enumerate() {
+    for (n, &item) in run.steps.iter().enumerate() {
         if n > 0 {
             row = row.child(
                 div()

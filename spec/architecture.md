@@ -43,7 +43,7 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 |---|---|---|
 | `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、手動挑選的項目怎麼選、不能選的原因文字、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`is_not_regenerable`、`exclusion_reason`、`managed_command`、`matches`、`select`、`select_among`、`Selection`、`validate_rule_ids`、`parse_size`、`parse_risks`、`parse_risk_level` |
 | `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`user_is_empty`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
-| `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`prune_saved_scans` |
+| `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、清除後的掃描結果與它的存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`scan_after_cleanup`、`save_scan_after_cleanup`、`prune_saved_scans` |
 | `app::cleanup` | 一次清除從頭到尾：刪除存檔、執行、寫入清除紀錄、統計各種結果與釋放的容量 | `run_cleanup`、`CleanupRun`（`freed_bytes`）、`summarize`、`Summary`、`Tally` |
 | `app::categories` | 類別容量的分類與統計、只算一部分類別時的檔案樹、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`Usage`、`FilteredView`、`CategorySet`、`Category::parse`、`MAX_FOLDERS` |
 | `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
@@ -56,6 +56,7 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 - `Rules::load` 是 client 取得規則集的唯一途徑：檔案不存在等於空檔；讀不了、解析失敗或套用失敗（例如 override 內建的 Protected 規則）時進入 blocked 狀態，沒有規則集，`detect` 回傳空清單。警告另外回報，不擋。`Rules::apply` 的順序是修改、確認修改後的檔案載入得回來、存檔；任何一步失敗都不寫檔，blocked 狀態下一律拒絕，所以壞掉的檔案不會被蓋掉。
 - `ignore_form` 是 ignore 路徑唯一的正規化：相對路徑以目前目錄展開，去掉 `.` 與結尾的斜線，含 `..` 的路徑拒絕，home 底下的路徑寫成 `~/...`，其他寫成絕對路徑，home 本身維持絕對路徑。
 - `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。清除時刪除該根目錄的存檔：`app::run_cleanup` 在真正執行的一開始呼叫 `forget_saved_scan`，然後才開始移除項目，所以清除中途被中斷也不會留下過期的存檔。CLI 與 Desktop 都走 `run_cleanup`，不自己呼叫 `forget_saved_scan` 或 `forget_saved_scan_after`。
+- `app::save_scan_after_cleanup(paths, scan, report)` 是清除後取得掃描結果的入口（完整定義見 [cleanup.md](cleanup.md) 的「清除後的掃描結果」）：在記憶體中把被刪除與被移到垃圾桶的項目連同子樹從檔案樹拿掉、從每一層祖先扣掉容量，不走訪磁碟，然後存成該根目錄的存檔。回傳 `None` 表示需要重新掃描（dry run、有項目失敗、項目不在樹裡），這時不存檔。CLI 在 `clean --execute` 的 `run_cleanup` 之後呼叫它；Desktop 在移除結束後於背景呼叫它，回傳 `None` 時才用 `app::scan` 加 `ScanSource::Fresh` 重新掃描。兩個 client 都不自己修改檔案樹。
 - `prune_saved_scans(paths)` 整理存檔目錄：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔，回傳刪掉的檔案數；失敗視為 0，不回報。只碰 `DataPaths::scan_cache_dir`。不能在同一個 process 正在存檔時呼叫：CLI 在會掃描的指令（`scan`、`junk`、`clean`）開始時呼叫一次；Desktop 每次啟動呼叫一次，在背景執行，而且每個讀取或寫入存檔的背景工作都先等它完成。
 - `app::run_cleanup(plan, platform, paths, root, home, mode, on_progress)` 是執行一次清除的入口（完整定義見 [cleanup.md](cleanup.md) 的「執行一次清除」）：真正執行時先刪除存檔，呼叫 `cleaner::execute`，寫入清除紀錄，回傳 `CleanupRun`（報告、`Summary`、觀測到的可用空間變化、紀錄與存檔的錯誤訊息）。`mode` 是 `RunMode::DryRun(Disposal)` 或 `RunMode::Real(Disposal)`；預設的 disposal 是 `Disposal::default()`，也就是 `Delete`。`summarize(report)` 把報告依結果計數：永久刪除的與移到垃圾桶的分開，前者才是釋放的空間（`CleanupRun::freed_bytes`）。CLI 與 Desktop 的 dry run 與真正執行都走這個函式。
 - `detector::detect`、`cleaner::plan`、`cleaner::execute`、`storage::History` 不屬於 `app`；`app` 決定的是傳進去的東西（規則集、被選到的候選項目、檔案樹的來源）。Cleanup Engine 的重新驗證與 denylist 不受 `app` 的任何選項影響，也不受 disposal 影響。
@@ -174,9 +175,9 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
 - **Checksum**：檔案最後 8 bytes 是前面所有 bytes 的 FNV-1a 64-bit hash，存檔時邊寫邊算，載入時邊讀邊算，不符就當作沒有存檔。數值被改掉但結構仍一致的損毀（例如某個 size 變了）靠它擋下；只改到單一 byte 的損毀一定會被發現。它防的是意外損毀，不是防竄改。
 - **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
-- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）時刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
+- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）開始時刪除該根目錄的存檔，結束後存回清除後的掃描結果（需要重新掃描時不存）；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
 - **清理（`prune`）**：`prune(dir)` 刪除存檔目錄裡用不到的檔案並回傳刪掉的數量：記錄的根目錄已經不存在的存檔、格式版本不同的存檔、存檔中斷留下的暫存檔（`*.tmp`）。只處理檔名是 `*.scan` 或 `*.tmp`、開頭是 magic 的一般檔案；其他檔案、symlink、子目錄、header 讀不出來的檔、無法確認根目錄是否存在的存檔都不動。根目錄在沒掛上的外接磁碟時也算不存在。不能與同一個目錄的 `save` 同時執行。
-- **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`run_cleanup`、`forget_saved_scan` 或 `forget_saved_scan_after` 在真正清除時刪除。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由這些函式回傳訊息（`run_cleanup` 放在 `CleanupRun.saved_scan_error`）；兩者都只顯示訊息，不影響這次的掃描結果。
+- **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`run_cleanup`、`forget_saved_scan` 或 `forget_saved_scan_after` 在真正清除時刪除；`save_scan_after_cleanup` 在清除結束後存回清除後的掃描結果，它的 `scanned_at` 是原本那次掃描的時間。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由這些函式回傳訊息（`run_cleanup` 放在 `CleanupRun.saved_scan_error`）；兩者都只顯示訊息，不影響這次的掃描結果。
 
 實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 145–159 ms、載入約 142 ms、檔案 55.9 MB（每個節點約 56 bytes）；其中 checksum 約佔存檔與載入各 60 ms。
 
@@ -186,7 +187,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 |---|---|---|
 | `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task、確認對話框的圖層與 Escape；資料位置來自 `app::DataPaths::for_home` | 有 |
 | `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件。`ui` 裡有 design token，以及按鈕、modal 對話框（`modal`）、步驟列（`step_indicator`）、進度條（`progress_bar`）這些自己刻的元件 | 有 |
-| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、確認對話框、Removing、Rescanning、Finding junk 三個步驟、過期狀態、結果通知與它的逐項結果。能不能勾選、預設勾選、規則的載入與修改都呼叫 `shift_out_core::app`；dry run 與真正的清除都是 `app::run_cleanup` | 沒有 |
+| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、確認對話框、一次清除的三個步驟（Removing、Updating scan 或 Rescanning、Finding junk）、過期狀態、結果通知與它的逐項結果。能不能勾選、預設勾選、規則的載入與修改都呼叫 `shift_out_core::app`；dry run 與真正的清除都是 `app::run_cleanup`，清除後的掃描結果是 `app::save_scan_after_cleanup` | 沒有 |
 | `progress` | 載入畫面的計算：目前是哪個步驟與每個步驟的狀態、進度條的比例（確定或未知）、`Removing 3 of 12` 的文字、路徑從中間截短、未知進度的色塊位置 | 沒有 |
 | `quick_select` | 風險 chip、大小篩選、規則篩選的畫面狀態（chip 的數字與狀態、點一下要切換哪些列、哪些列顯示）；選到哪些項目由 `app::select`、顯示哪些列由 `app::matches` 決定 | 沒有 |
 | `explore` | Disk Analyzer 的畫面狀態（`Explorer`）：被算進去的類別（一個 `app::CategorySet`，每次掃描從全部開始）、目前的目錄、該目錄的旭日圖、區塊名稱與清單（`DirView`）、進入目錄、切換類別、`Include all`、目前目錄從畫面上消失時往上移、breadcrumb、清單的列與第一圈區塊的對應。每個項目的大小與哪些項目列出由 `app::FilteredView` 決定 | 沒有 |
@@ -197,9 +198,9 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
 - 掃描、存檔、載入存檔與辨識在 GPUI 的 background executor 執行。Scanner 的進度寫進一個共用的 slot，UI 每 150 ms 讀一次並重畫，不逐項觸發 render。移除的進度（`CleanupProgress`）用同一個做法：worker 的 callback 只把值放進 slot 就繼續，UI 每 100 ms 讀一次。
 - Review 的 dry run 在 main thread 執行（每個項目只做幾次檔案狀態檢查），呼叫 `app::run_cleanup` 加 `RunMode::DryRun(Disposal::Delete)`。
-- 一次清除在 `session` 裡是一串階段：`List` → `Review` → `Confirm`（對話框開著）→ `Removing` → `Rescanning` → `FindingJunk` → 新的 session 的 `List`。`Session::open_confirm` 開啟對話框，`close_confirm` 回到 `Review`；`Session::confirm(mode)` 只在 `Confirm` 階段有效，交出一個 `CleanupJob` 並進入 `Removing`；job 在 background executor 呼叫 `app::run_cleanup`，結果由 `Session::finish_removal` 收下並進入 `Rescanning`；接著 `main` 用 `app::scan` 加 `ScanSource::Fresh` 重新掃描，走訪結束、開始辨識時 `Session::finding_junk` 進入 `FindingJunk`；新的掃描做成的 session 以 `Session::after(previous)` 接手，帶走篩選條件與結果通知。重新掃描被停止時 `Session::rescan_stopped` 回到 `List`，session 維持過期。
-- `Removing`、`Rescanning`、`FindingJunk` 三個階段拒絕第二次清除、Review、開啟對話框、勾選與規則檔的修改，`main` 在這三個階段不開始掃描、不開啟另一個根目錄。視窗只有 `Removing` 階段不能關閉。
-- Desktop 沒有自己的清除流程：不呼叫 `cleaner::execute`，不寫清除紀錄，不刪存檔，這些都在 `app::run_cleanup` 裡。`RunMode::Real` 在 Desktop 的程式裡只出現兩次，都在確認對話框的按鈕 handler（`junk_view` 的 `confirm_dialog`）：`Delete permanently` 傳 `RunMode::Real(Disposal::Delete)`，`Move to Trash instead` 傳 `RunMode::Real(Disposal::Trash)`。`Session::confirm` 拒絕 dry run 的 mode，`CleanupJob` 只能由它建立，執行一次就消耗掉。
+- 一次清除在 `session` 裡是一串階段：`List` → `Review` → `Confirm`（對話框開著）→ `Removing` → `Updating` → `FindingJunk` → 新的 session 的 `List`；core 要求重新掃描時，`Updating` 之後是 `Rescanning`。`Session::open_confirm` 開啟對話框，`close_confirm` 回到 `Review`；`Session::confirm(mode)` 只在 `Confirm` 階段有效，交出一個 `CleanupJob` 並進入 `Removing`；job 在 background executor 呼叫 `app::run_cleanup`，結果由 `Session::finish_removal` 收下並進入 `Updating`，同時交出一個 `UpdateJob`（清除所依據的掃描結果與這次的報告；掃描結果以 `Arc<Scan>` 與 session 共用，不複製）。`UpdateJob::run` 在 background executor 呼叫 `app::save_scan_after_cleanup`，拿到更新後的掃描結果就開始辨識（這時 `Session::finding_junk` 進入 `FindingJunk { rescanned: false }`），做成的 session 以 `Session::after(previous)` 接手，帶走篩選條件與結果通知；這條路不呼叫 scanner，新的 session 不是過期狀態，Disk Analyzer 讀的是同一棵更新後的樹。`UpdateJob::run` 回傳 `None`（core 要求重新掃描）時，`Session::rescan_required` 進入 `Rescanning`，`main` 用 `app::scan` 加 `ScanSource::Fresh` 重新掃描，走訪結束、開始辨識時 `Session::finding_junk` 進入 `FindingJunk { rescanned: true }`，新的掃描做成的 session 同樣以 `Session::after(previous)` 接手。重新掃描被停止時 `Session::rescan_stopped` 回到 `List`，session 維持過期；`rescan_stopped` 只在 `Rescanning` 與 `FindingJunk { rescanned: true }` 有作用。步驟列的名稱與能不能停止由 `progress::Run::of(stage)` 決定。
+- `Removing`、`Updating`、`Rescanning`、`FindingJunk` 這些階段拒絕第二次清除、Review、開啟對話框、勾選與規則檔的修改，`main` 在這些階段不讓使用者開始掃描、不開啟另一個根目錄。視窗只有 `Removing` 階段不能關閉。
+- Desktop 沒有自己的清除流程：不呼叫 `cleaner::execute`，不寫清除紀錄，不刪存檔，這些都在 `app::run_cleanup` 裡；清除後的檔案樹也不自己算，那是 `app::save_scan_after_cleanup`。`RunMode::Real` 在 Desktop 的程式裡只出現兩次，都在確認對話框的按鈕 handler（`junk_view` 的 `confirm_dialog`）：`Delete permanently` 傳 `RunMode::Real(Disposal::Delete)`，`Move to Trash instead` 傳 `RunMode::Real(Disposal::Trash)`。`Session::confirm` 拒絕 dry run 的 mode，`CleanupJob` 只能由它建立，執行一次就消耗掉。
 - 確認對話框是視窗根元素的最後一個子元素，絕對定位、蓋滿視窗，`occlude()` 擋掉它後面所有元素的 pointer 事件。視窗根元素持有 focus 並處理 Escape；沒有任何按鍵會確認。
 - 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
 - 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不往下走。Layout、區塊名稱與清單只在切換目錄或切換類別開關時重算（切換開關時重建一個 `FilteredView`），滑鼠移動不重算。

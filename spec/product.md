@@ -103,7 +103,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 - `scan`、`junk`、`clean` 開始時先整理 `--cache-dir`：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔。整理失敗不影響指令，也不印訊息。其他指令不碰這個目錄。
 - `scan`、`junk`、`clean` 預設每次執行都重新掃描。掃描完成就存檔到 `--cache-dir`，覆蓋同一個根目錄先前的存檔；存檔與 Desktop 共用。存檔寫入失敗只在 stderr 印一行警告，這次的結果照常輸出。
 - 加 `--saved-scan` 時，該根目錄有存檔就直接用存檔、不掃描，並印一行 `Using the scan saved 3 hours ago (2026-12-05 10:11:12 UTC); run without --saved-scan to rescan`；沒有存檔就照常掃描並存檔，不印這一行。這一行在 `scan` 與 `junk` 是輸出的第一行，在 `clean` 接在篩選條件那一段之後；`--json` 時印到 stderr。
-- `clean --execute` 真正執行清除時先刪除該根目錄的存檔，再開始移除項目；dry run 與在確認提示取消的執行都保留存檔。用存檔清除時，每個項目在執行前仍逐項重新驗證（見 [cleanup.md](cleanup.md)）。
+- `clean --execute` 真正執行清除時先刪除該根目錄的存檔，再開始移除項目；結束後存回清除後的掃描結果（core 在記憶體中扣掉被移除的項目，不重新掃描），所以接下來的 `--saved-scan` 與 Desktop 看到的是清除後的狀態，被移除的項目不在裡面。這一步不印任何東西，存檔寫入失敗時在 stderr 印一行警告。有項目失敗時不存，該根目錄沒有存檔，下一次 `--saved-scan` 照常掃描。dry run 與在確認提示取消的執行都保留存檔。用存檔清除時，每個項目在執行前仍逐項重新驗證（見 [cleanup.md](cleanup.md)）。
 
 ### `scan` 的輸出
 
@@ -176,7 +176,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 ### 版面
 
 - Sidebar 有四項：Disk Analyzer、Junk Inspector，分隔線下方是 History、Settings。
-- Header 在每個畫面都有：掃描根目錄的名稱、掃描量與狀態（`Not scanned`、`Scanning…`、`Loading saved scan…`、`Scan completed`、`Scan incomplete`、`Cleaning…`）、資料的時間（例：`Scan completed · Scanned 3 hours ago (saved scan)`）、`Scan` / `Rescan` 按鈕（掃描中變成 `Cancel`，清除進行中不能按），以及一行磁碟用量的文字。
+- Header 在每個畫面都有：掃描根目錄的名稱、掃描量與狀態（`Not scanned`、`Scanning…`、`Loading saved scan…`、`Scan completed`、`Scan incomplete`、`Cleaning…`、`Updating scan…`）、資料的時間（例：`Scan completed · Scanned 3 hours ago (saved scan)`）、`Scan` / `Rescan` 按鈕（掃描中變成 `Cancel`，清除進行中不能按），以及一行磁碟用量的文字。
 - 磁碟用量只有文字，沒有容量條：`Volume: … used · … free of …`。Disk Analyzer 的類別容量條在畫面上時，可用空間由它的圖例顯示，這一行改成 `Volume: … used of …`，所以已用、可用、Not covered 各只出現一次。
 - 掃描中顯示已掃描的項目數、已發現的容量、經過時間與目前的資料夾，不顯示百分比。
 - 取消掃描後畫面回到掃描前的樣子（上一次的掃描結果，或沒有結果的空畫面），header 顯示 `Scan cancelled.`。被取消的掃描不產生結果，也不存檔。
@@ -234,12 +234,12 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
   - 三個按鈕：`Cancel`（回到 Review，什麼都沒變）、`Move to Trash instead`（同一個流程，disposal 是 `Trash`）、`Delete permanently`（danger 樣式，disposal 是 `Delete`）。真正的清除只有這兩個按鈕能啟動。
   - Escape 等同 `Cancel`。沒有預設按鈕，Return 不會確認。
 - 按下 `Delete permanently` 或 `Move to Trash instead` 之後，Junk Inspector 整個換成載入畫面，直到回到候選清單：
-  - 步驟列有三個步驟：`1 Removing`、`2 Rescanning`、`3 Finding junk`。每個步驟有一個方框與一行狀態文字：做完的是填滿的方框與 `done`，進行中的是方框裡一個實心方點與 `in progress`，還沒輪到的是空框與 `waiting`。
-  - 畫面上只有一條進度條。Removing 時它顯示確定的進度：已處理項目的容量除以 plan 的總容量（plan 的容量是 0 時用項目數），旁邊寫 `Removing 3 of 12` 與百分比，下面是目前項目的路徑（home 寫成 `~`，太長時從中間截短，頭尾都留著）。Rescanning 與 Finding junk 的總量未知，進度條是一個由左往右重複移動的色塊，不顯示百分比；Rescanning 時下面是掃描的進度文字（已掃描的項目數、已發現的容量、經過時間、目前的資料夾）。
-  - Removing 不能取消，視窗不能關閉。Rescanning 與 Finding junk 有 `Stop rescan`（header 的 `Cancel` 作用相同）：它只停止重新掃描，移除已經完成。這兩個步驟視窗可以關閉。
+  - 步驟列有三個步驟：`1 Removing`、`2 Updating scan`、`3 Finding junk`。第二步是在記憶體中把被移除的項目從掃描結果拿掉，不重新掃描磁碟，通常一下子就完成。core 判斷需要重新掃描時（有項目失敗，它可能只被刪掉一部分），第二步的名稱是 `2 Rescanning`，整個根目錄重新掃描一次。每個步驟有一個方框與一行狀態文字：做完的是填滿的方框與 `done`，進行中的是方框裡一個實心方點與 `in progress`，還沒輪到的是空框與 `waiting`。
+  - 畫面上只有一條進度條。Removing 時它顯示確定的進度：已處理項目的容量除以 plan 的總容量（plan 的容量是 0 時用項目數），旁邊寫 `Removing 3 of 12` 與百分比，下面是目前項目的路徑（home 寫成 `~`，太長時從中間截短，頭尾都留著）。Updating scan、Rescanning 與 Finding junk 的總量未知，進度條是一個由左往右重複移動的色塊，不顯示百分比；Updating scan 時旁邊寫「Taking the removed items out of the scan; the disk is not scanned again」，Rescanning 時下面是掃描的進度文字（已掃描的項目數、已發現的容量、經過時間、目前的資料夾）。標題依步驟是 `Updating the scan…`、`Rescanning…`、`Finding junk in the updated scan…` 或 `Finding junk in the new scan…`。沒有為了讓步驟看得見而加的延遲。
+  - Removing 不能取消，視窗不能關閉。`Stop rescan` 只在重新掃描的那條路上出現（Rescanning，以及它之後的 Finding junk；header 的 `Cancel` 作用相同）：它只停止重新掃描，移除已經完成。Updating scan 與它之後的 Finding junk 沒有可以停止的東西，那裡只有一行「The removal is done. The list comes back as soon as the scan is updated.」。Removing 以外的步驟視窗可以關閉。
   - 三個步驟期間，header 的 `Rescan`、開啟另一個資料夾、Review、勾選、「Include items that cannot be regenerated」開關，以及 Settings 的 Reload、Remove 與風險選項都不能用；第二次清除也無法開始。
-  - 移除、重新掃描與辨識都在背景執行，視窗照常重畫與回應；移除的進度每 100 ms 讀一次。Review 的 dry run 只做檔案狀態檢查，直接在按下時完成。
-- 重新掃描與辨識完成後自動回到候選清單，沒有必經的結果畫面：清單來自新的掃描，被移除的項目不在裡面；勾選是預設選取；大小篩選、規則篩選與「Include items that cannot be regenerated」開關維持清除前的值（已經沒有候選項目的規則從規則篩選移除）。清單上方有一則結果通知，按 `Dismiss` 關掉：
+  - 移除、掃描結果的更新、重新掃描與辨識都在背景執行，視窗照常重畫與回應；移除的進度每 100 ms 讀一次。Review 的 dry run 只做檔案狀態檢查，直接在按下時完成。
+- 辨識完成後自動回到候選清單，沒有必經的結果畫面：清單來自更新後的掃描結果（或重新掃描的結果），被移除的項目不在裡面；Disk Analyzer 顯示同一棵樹，容量已經扣掉被移除的項目，沒有「Items were removed after this scan. Rescan to see the current state.」那一行（它只在清除進行中與過期狀態出現）。Header 的掃描時間仍是原本那次掃描的時間，`Rescan` 按鈕照常可以按。勾選是預設選取；大小篩選、規則篩選與「Include items that cannot be regenerated」開關維持清除前的值（已經沒有候選項目的規則從規則篩選移除）。清單上方有一則結果通知，按 `Dismiss` 關掉：
   - 第一行是 `Deleted N items, X freed`；移到垃圾桶時是 `Moved N items to the Trash; space is freed when the Trash is emptied`。
   - 有項目被跳過、失敗或未執行時多一行，例如 `2 skipped, 1 failed`，旁邊的 `Details` 開啟逐項結果的畫面（每個項目的結果、原因與副作用），畫面上有 `Back`。這個畫面只能從結果通知進入。
   - 取得到時，一行觀測到的可用空間變化；寫入清除紀錄失敗、刪除存檔失敗時各一行錯誤訊息。
@@ -270,7 +270,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 - 啟動時如果 home 有存檔就直接顯示，不掃描；沒有存檔時等使用者按 Scan。用「Choose Folder…」選的資料夾有存檔也直接顯示，沒有才掃。
 - Header 的 `(saved scan)` 表示這份資料不是這次啟動掃的。
 - 候選項目不存檔，每次都從載入的檔案樹重新辨識。
-- 可以直接用存檔的資料清除（清除前會逐項重新驗證，見 [cleanup.md](cleanup.md)）。按下確認、清除開始之前就刪掉存檔，所以清除中途被中斷也不會留下描述清除前狀態的存檔。
+- 可以直接用存檔的資料清除（清除前會逐項重新驗證，見 [cleanup.md](cleanup.md)）。按下確認後，移除項目前先刪掉存檔，所以清除中途被中斷也不會留下描述清除前狀態的存檔。移除結束後存回清除後的掃描結果，下次啟動直接顯示它；需要重新掃描時，存的是那次重新掃描的結果。
 
 ## 視覺識別
 

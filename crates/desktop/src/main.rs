@@ -162,8 +162,9 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// True while a cleanup run is on screen: removing, rescanning or finding junk. Nothing
-    /// else that replaces the session or changes the rules may start meanwhile.
+    /// True while a cleanup run is on screen: removing, updating the scan or rescanning, and
+    /// finding junk. Nothing else that replaces the session or changes the rules may start
+    /// meanwhile.
     pub(crate) fn busy(&self) -> bool {
         self.session.as_ref().is_some_and(Session::is_busy)
     }
@@ -182,7 +183,8 @@ impl ShiftOut {
     }
 
     /// Scans `root` in the background and puts the result on screen. The callers decide
-    /// whether a scan may start: `start_scan`, and a cleanup run for its rescan step.
+    /// whether a scan may start: `start_scan`, and a cleanup run when the core asks for a
+    /// fresh scan.
     pub(crate) fn scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
@@ -292,8 +294,9 @@ impl ShiftOut {
         cx.notify();
     }
 
-    /// Puts a session on screen, whether it was just scanned or loaded from the saved scan.
-    fn show_session(&mut self, session: Session) {
+    /// Puts a session on screen, whether it was just scanned, loaded from the saved scan or
+    /// updated after a cleanup.
+    pub(crate) fn show_session(&mut self, session: Session) {
         // What outlives the session on screen (the size step; after a cleanup the whole
         // filter and the result notice) is the session's to decide.
         let session = match self.session.take() {
@@ -450,10 +453,12 @@ impl ShiftOut {
         };
         let scanned = self.session.as_ref().filter(|s| s.root == self.root);
         let (cleaning, busy) = (self.removing(), self.busy());
+        let updating = self.session.as_ref().is_some_and(Session::is_updating);
         let (total, status) = match (&self.running, scanned) {
             (Some(_), _) => (None, "Scanning…"),
             (None, _) if self.loading.is_some() => (None, "Loading saved scan…"),
             (None, Some(s)) if cleaning => (Some(s.covered()), "Cleaning…"),
+            (None, Some(s)) if updating => (Some(s.covered()), "Updating scan…"),
             (None, Some(s)) if s.scan.complete => (Some(s.covered()), "Scan completed"),
             (None, Some(s)) => (Some(s.covered()), "Scan incomplete"),
             (None, None) => (None, "Not scanned"),
@@ -662,8 +667,8 @@ fn main() {
                     app
                 });
                 // Closing the window quits the app, which would cut a removal short before it
-                // is recorded: the window stays until the removal is over. During the rescan
-                // that follows it the window can be closed.
+                // is recorded: the window stays until the removal is over. While the scan is
+                // updated or the disk is scanned again after it, the window can be closed.
                 let shown = app.clone();
                 window.on_window_should_close(cx, move |_, cx| !shown.read(cx).removing());
                 app

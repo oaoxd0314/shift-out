@@ -92,7 +92,7 @@ Desktop 預設也是 `Delete`：確認對話框的 `Delete permanently` 用 `Del
 4. **篩選條件以 AND 組合**：風險等級、最小容量、規則 id（可不指定）三者同時成立。容量用候選項目的預估可回收容量，未知的容量當作 0。最小容量可以是任何 byte 數（client 可以提供預設選項），剛好相等也算，單位是十進位（1 GB = 1,000,000,000 bytes）。
 5. **不存在的規則 id** 是錯誤，錯誤訊息列出有效規則集裡的所有 id；不會變成一個空的選取結果。
 6. **使用者規則檔**：規則集是內建規則加上使用者規則檔，fail closed：檔案格式錯誤或 override 被拒絕時沒有候選項目，也不能清除。警告會顯示，但不擋。修改是先驗證再存檔：會讓檔案載入不回來的修改不會被寫入，壞掉的檔案也不會被修改蓋掉。
-7. **掃描結果存檔**：跑完（沒有被取消）的掃描會存檔；client 可以要求用存檔代替掃描；真正清除（非 dry run）時刪除該根目錄的存檔。
+7. **掃描結果存檔**：跑完（沒有被取消）的掃描會存檔；client 可以要求用存檔代替掃描；真正清除（非 dry run）開始時刪除該根目錄的存檔，清除結束後把扣掉被移除項目的掃描結果存回去（見「清除後的掃描結果」）。磁碟的狀態無法確定時不存，該根目錄就沒有存檔。
 
 符合篩選條件但不能清的項目會連同原因一起回報（Protected、處理方式不是 `Remove`、`not_regenerable`），client 用它說明為什麼沒有選到。
 
@@ -164,6 +164,7 @@ Denylist 的每一次比對（完全相符與 prefix、系統路徑與 home 路�
 
 - 資料來自存檔時，client 顯示掃描時間（Desktop 在 Review 畫面，CLI 在輸出裡）。
 - 真正清除（非 dry run）時先刪除該根目錄的存檔，再開始移除項目；dry run 不刪。這確保下次不會拿清除前的資料出來用，清除中途被中斷也一樣。
+- 清除結束後，兩個 client 都呼叫 `app::save_scan_after_cleanup`：存回去的是清除後的掃描結果，下一次 `--saved-scan` 或開啟 Desktop 看到的就是清除後的狀態。有項目失敗時不存，該根目錄沒有存檔，下一次照常掃描。
 - 存檔刪除失敗只顯示訊息；留下來的舊存檔下次仍會經過同樣的重新驗證。
 - Desktop 在移除結束後自動重新掃描同一個根目錄，再辨識一次 junk。從按下確認到這次重新掃描完成為止，畫面上的掃描視為過期，不能用來清除；重新掃描被停止時維持過期，要等一次掃描完成。
 
@@ -211,6 +212,38 @@ pub struct Tally { pub items: usize, pub bytes: u64 }
 5. 把報告寫入清除紀錄（dry run 也寫）。
 
 寫入紀錄或刪除存檔失敗不影響清除的結果，錯誤訊息放在 `history_error`、`saved_scan_error`。`summarize(report)` 單獨算出 `Summary`。`CleanupRun::freed_bytes()` 是這次真正釋放的容量：真正執行時被永久刪除的項目容量加總；dry run 與移到垃圾桶的部分是 0。
+
+### 清除後的掃描結果
+
+清除只移除幾個項目，其餘的檔案樹與掃描當時相同。清除後的掃描結果由 core 在記憶體中從原本的掃描結果算出來，不走訪磁碟（home 目錄約 770 萬個項目，走訪一次約 5 分鐘）。CLI 與 Desktop 在 `run_cleanup` 回傳後呼叫同一個函式：
+
+```rust
+// shift_out_core::app
+pub fn scan_after_cleanup(scan: &Scan, report: &CleanupReport) -> Option<Scan>;
+
+pub fn save_scan_after_cleanup(
+    paths: &DataPaths,
+    scan: &Scan,
+    report: &CleanupReport,
+) -> Option<Scan>;
+```
+
+`scan` 是這次清除所依據的掃描結果，`report` 是 `CleanupRun.report`。`scan_after_cleanup` 只做計算；`save_scan_after_cleanup` 是 client 呼叫的那一個：算出結果後存成該根目錄的存檔（`run_cleanup` 在開始時刪掉的那一份），存檔失敗寫在回傳的 `Scan.cache_error`，與掃描的存檔失敗相同，結果照樣回傳。
+
+- 結果是 `Deleted` 或 `Trashed` 的項目連同整個子樹離開檔案樹，它的 `logical_size` 與 `allocated_size` 從每一層祖先扣掉，一路到 root。
+- `Skipped`、`NotExecuted`、`WouldDelete`、`WouldTrash` 的項目不動。
+- 回傳的樹與 scanner 產生的形狀相同：id 就是位置（沒有空號）、parent 排在 child 前面、同一層的順序不變、`children_index` 與 `parent_id` 一致，所以 `storage::scan_cache::save` 接受它，其他程式也把它當成一般的掃描結果。被移除的節點不留在 arena 裡。
+- `scanned_at`、`complete`、`from_saved` 照原本的值：沒被移除的部分仍然是那次掃描看到的樣子，資料不會顯得比實際新。`errors` 裡路徑在被移除子樹內的項目拿掉，其餘保留。
+- 回傳 `None` 表示需要重新掃描，函式不猜：報告是 dry run；有任何項目是 `Failed`（它可能只被刪掉一部分，實際狀態不明）；被移除項目的路徑在樹裡找不到、是 root 本身、或 identity 與樹裡的節點不同；樹不是 scanner 的形狀，或祖先的容量小於被移除項目的容量。回傳 `None` 時什麼都不存，傳入的 `scan` 在任何情況下都不被修改。
+- 做法是走一遍整個 arena，跳過被移除的子樹並重新編號。時間與額外記憶體都與節點數成正比，與被移除的項目數無關。結果是另一棵樹，所以完成前記憶體裡同時有清除前後兩棵樹；除此之外的工作記憶體是每個節點 5 bytes。
+
+已知的不準確，下一次走訪磁碟的掃描會修正：
+
+- Scanner 對有多個 hard link 的檔案只算一次，算在它先看到的那個名稱。那個名稱所在的子樹被移除時，這些 bytes 會從總量扣掉，即使同一個檔案的另一個名稱還在樹的別處（那裡顯示 0 bytes）。
+- 移到垃圾桶的項目也離開檔案樹。垃圾桶本身在掃描範圍內時（例如掃描 home），走訪磁碟會在垃圾桶裡看到它們，更新後的掃描結果沒有。
+- 少了子項目的目錄，修改時間與目錄本身佔用的 blocks 維持掃描當時的值。
+
+實測（2026-12-05，release build，100 萬個合成節點，移除 10 個各 1000 個節點的子樹）：`scan_after_cleanup` 26–49 ms（中位數約 35 ms）；`save_scan_after_cleanup`（含存檔）約 100 ms。
 
 ## 部分失敗
 
@@ -271,5 +304,6 @@ Cleaner 的安全檢查測試每一個都對兩種 disposal 各跑一次（`<測
 - 透過 `MacOs` 在 tempdir 內真正刪除：結果是 `Deleted`、路徑消失、樹外的 symlink 目標還在；dry run 是 `WouldDelete`、什麼都沒少；刪到一半的項目是 `Failed` 並帶 `partly removed`，下一個項目照常刪除
 - `delete_permanently`（測試名稱都以 `delete_permanently_` 開頭）：一般檔案；巢狀目錄（單一目錄 700 個項目）；指向檔案、指向目錄、指向另一個 tempdir 的目錄、指向祖先與指向樹本身的 symlink（目標以內容驗證）；dangling symlink；hard link（另一個名稱、內容與 link 數）；唯讀檔案與唯讀目錄；讀不了的目錄（失敗，其餘照刪）；parent 唯讀（失敗，parent 的權限不變）；不存在的路徑；帶 `uchg` 的檔案（失敗、flag 不變、訊息寫明）；mount point 的判斷（device ID 比對，另以替換過判斷函式的走訪驗證「項目是 mount point 時拒絕」與「子目錄在另一個 volume 時不進入」，不掛載任何東西）；symlink 不會被當成目錄開啟；不是合法 UTF-8 的路徑
 - `run_cleanup`：真正執行會刪除、寫入紀錄並刪除存檔；`Trash` 釋放 0；dry run 什麼都不動並保留存檔；`Summary` 各種結果的計數；紀錄與存檔的失敗只回報
+- 清除後的掃描結果：在 tempdir 裡移除一個葉目錄、一個巢狀目錄、多個項目（其中兩個在同一個 parent）、root 的直接子項目，每一種都與真的刪掉那些路徑後 `scanner::scan` 的結果比對（相同的節點、id、名稱、容量、identity 與子項目順序；只有目錄的修改時間不比），並通過 `scan_cache::save` 再 `load` 回來相同；`Failed`、dry run、樹裡沒有的路徑、root、identity 不同各自回傳 `None` 且不存檔、不改輸入；`Skipped` 與 `NotExecuted` 不改變任何東西；被移除子樹內的 `errors` 被拿掉；`scanned_at` 不變；存檔失敗寫在 `cache_error`；透過 `run_cleanup` 真正刪除與移到（假的）垃圾桶後的結果與走訪磁碟相同。100 萬節點的計時是 `#[ignore]` 的測試
 - 清除紀錄：沒有 `disposal` 欄位的資料庫可以開啟並列出（讀成 `Trash`），之後寫入的列帶有 disposal
 - 規則檔的處理方式 id：內建規則都是 `remove`；`move_to_trash` 仍可載入並在存檔時寫成 `remove`；`permanent_delete` 被拒絕
