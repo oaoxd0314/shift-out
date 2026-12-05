@@ -7,7 +7,7 @@
 | 層 | 內容 | 規則 |
 |---|---|---|
 | Presentation | 兩個 client：GPUI Desktop 的各個 view 與畫面狀態、CLI 的參數解析與輸出 | 不直接碰檔案系統，不自己做業務判斷，只透過下面兩層 |
-| Application | `shift_out_core::app`：哪些項目可以清、篩選與選取、使用者規則檔的載入與修改、掃描與存檔的協調、類別容量的分類、資料檔的位置 | 在 core 裡，兩個 client 共用同一份；不含 UI 型別，不依賴 gpui 與 clap；platform 一律用參數傳入 |
+| Application | `shift_out_core::app`：哪些項目可以清、篩選與選取、使用者規則檔的載入與修改、掃描與存檔的協調、一次清除的執行與統計、類別容量的分類、資料檔的位置 | 在 core 裡，兩個 client 共用同一份；不含 UI 型別，不依賴 gpui 與 clap；platform 一律用參數傳入 |
 | Core Engine | Scanner、檔案樹（Shared Index）、Junk Detector、Cleanup Engine | 不依賴 GPUI；刪除、磁碟用量這類 OS 操作只透過 `Platform` trait |
 | Platform | `Platform` trait 與 macOS 實作 | |
 | Persistence | SQLite（清除紀錄）、TOML（內建規則與使用者規則檔）、scan cache（掃描結果的二進位檔） | |
@@ -44,19 +44,21 @@ Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。`cli` 
 | `app::selection` | 哪些候選項目可以清、篩選條件怎麼選出項目、手動挑選的項目怎麼選、不能選的原因文字、大小與風險字串的解析 | `Filter`、`RiskFilter`、`cleanability`、`is_not_regenerable`、`exclusion_reason`、`managed_command`、`matches`、`select`、`select_among`、`Selection`、`validate_rule_ids`、`parse_size`、`parse_risks`、`parse_risk_level` |
 | `app::rules` | 有效規則集（內建規則加使用者規則檔）的載入、fail closed、修改、ignore 路徑的寫法 | `Rules`（`load`、`blocked`、`warnings`、`user_is_empty`、`detect`、`apply`）、`RuleEdit`、`ignore_form` |
 | `app::scan` | 掃描、掃描結果的存檔與取用、清除時刪除存檔、存檔目錄的整理 | `scan`、`ScanSource`、`load_saved_scan`、`forget_saved_scan`、`forget_saved_scan_after`、`prune_saved_scans` |
+| `app::cleanup` | 一次清除從頭到尾：刪除存檔、執行、寫入清除紀錄、統計各種結果與釋放的容量 | `run_cleanup`、`CleanupRun`（`freed_bytes`）、`summarize`、`Summary`、`Tally` |
 | `app::categories` | 類別容量的分類與統計、只算一部分類別時的檔案樹、一個類別裡的資料夾、類別名稱的解析 | `breakdown`、`FilteredView`、`CategorySet`、`Usage::entries`、`Entry`、`Rest`、`Category::parse`、`MAX_FOLDERS` |
 | `app::paths` | 清除紀錄、使用者規則檔、scan cache 的預設位置 | `DataPaths::for_home` |
 
-- 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是移到垃圾桶、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳 `Selection`：被選到的項目（`selected`）、符合篩選但不能清的項目與原因（`excluded`）、有沒有選到 High（`includes_high`），以及被選到的項目裡靠明確同意才選得到的那些（`not_regenerable`，`selected` 的子集）。
+- 選取規則見 [cleanup.md](cleanup.md) 的「選取規則」。`cleanability` 回答一個候選項目能不能被選（不能時回傳原因：Protected、處理方式不是 `Remove`、`not_regenerable` 而沒有明確同意）；`matches` 只看風險、大小、規則 id，用於列出；`select` 是兩者的交集，回傳 `Selection`：被選到的項目（`selected`）、符合篩選但不能清的項目與原因（`excluded`）、有沒有選到 High（`includes_high`），以及被選到的項目裡靠明確同意才選得到的那些（`not_regenerable`，`selected` 的子集）。
 - `select_among(candidates, picked, include_not_regenerable)` 用在使用者逐項挑選的情況（Desktop 的勾選框）：`picked` 是索引，每一個都重新套用 `cleanability`，所以被勾選本身不足以進入清除；回傳同一個 `Selection`。`is_not_regenerable` 回答單一項目是不是只有明確同意才能選。
-- `exclusion_reason(candidate, include_not_regenerable)` 回傳不能選的原因，一句英文，兩個 client 原樣顯示（CLI 的 `junk` 清單、Desktop 的詳細面板）；能選時是 `None`。`Exclusion::NotMovedToTrash` 底下的三種處理方式各有自己的句子：managed 項目寫出該用的指令（`managed_command`），inspect only 與 permanent delete 各一句。Client 只在句子後面補上自己的操作方式（CLI 的旗標名稱、Desktop 的開關位置）。
+- `exclusion_reason(candidate, include_not_regenerable)` 回傳不能選的原因，一句英文，兩個 client 原樣顯示（CLI 的 `junk` 清單、Desktop 的詳細面板）；能選時是 `None`。`Exclusion::NotRemovable` 底下的處理方式各有自己的句子：managed 項目寫出該用的指令（`managed_command`），inspect only 一句。Client 只在句子後面補上自己的操作方式（CLI 的旗標名稱、Desktop 的開關位置）。
 - `parse_risk_level` 讀單一風險等級，接受 `low`、`medium`、`high`、`protected`（`rules set-risk` 用）；`parse_risks` 讀篩選用的清單，不接受 `protected`。
 - `Rules::user_is_empty` 回答使用者規則檔是不是什麼都沒改（沒有 override、沒有 ignore、沒有自訂規則）。
 - `Rules::load` 是 client 取得規則集的唯一途徑：檔案不存在等於空檔；讀不了、解析失敗或套用失敗（例如 override 內建的 Protected 規則）時進入 blocked 狀態，沒有規則集，`detect` 回傳空清單。警告另外回報，不擋。`Rules::apply` 的順序是修改、確認修改後的檔案載入得回來、存檔；任何一步失敗都不寫檔，blocked 狀態下一律拒絕，所以壞掉的檔案不會被蓋掉。
 - `ignore_form` 是 ignore 路徑唯一的正規化：相對路徑以目前目錄展開，去掉 `.` 與結尾的斜線，含 `..` 的路徑拒絕，home 底下的路徑寫成 `~/...`，其他寫成絕對路徑，home 本身維持絕對路徑。
-- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。清除時刪除該根目錄的存檔有兩個入口：手上有報告的呼叫 `forget_saved_scan_after`（報告不是 dry run 才刪，CLI 用這個）；在背景執行清除的 client 在清除開始之前呼叫 `forget_saved_scan`（Desktop 在按下確認、交出清除工作時呼叫），這樣清除中途被中斷也不會留下過期的存檔。
+- `app::scan::scan` 以 `ScanSource` 決定來源：`Fresh` 一定走訪磁碟，`PreferSaved` 有存檔就直接回傳存檔、沒有才走訪。走訪完成的掃描會存檔；被取消的掃描回傳 `None`，不存檔。清除時刪除該根目錄的存檔：`app::run_cleanup` 在真正執行的一開始呼叫 `forget_saved_scan`，然後才開始移除項目，所以清除中途被中斷也不會留下過期的存檔（CLI 走這條）。自己呼叫 `cleaner::execute` 的 client 有兩個入口：清除開始前呼叫 `forget_saved_scan`（Desktop 在按下確認、交出清除工作時呼叫），或拿著報告呼叫 `forget_saved_scan_after`（報告不是 dry run 才刪）。
 - `prune_saved_scans(paths)` 整理存檔目錄：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔，回傳刪掉的檔案數；失敗視為 0，不回報。只碰 `DataPaths::scan_cache_dir`。不能在同一個 process 正在存檔時呼叫：CLI 在會掃描的指令（`scan`、`junk`、`clean`）開始時呼叫一次；Desktop 每次啟動呼叫一次，在背景執行，而且每個讀取或寫入存檔的背景工作都先等它完成。
-- `detector::detect`、`cleaner::plan`、`cleaner::execute`、`storage::History` 不屬於 `app`，client 直接呼叫；`app` 決定的是傳進去的東西（規則集、被選到的候選項目、檔案樹的來源）。Cleanup Engine 的重新驗證與 denylist 不受 `app` 的任何選項影響。
+- `app::run_cleanup(plan, platform, paths, root, home, mode, on_progress)` 是執行一次清除的入口（完整定義見 [cleanup.md](cleanup.md) 的「執行一次清除」）：真正執行時先刪除存檔，呼叫 `cleaner::execute`，寫入清除紀錄，回傳 `CleanupRun`（報告、`Summary`、觀測到的可用空間變化、紀錄與存檔的錯誤訊息）。`mode` 是 `RunMode::DryRun(Disposal)` 或 `RunMode::Real(Disposal)`；預設的 disposal 是 `Disposal::default()`，也就是 `Delete`。`summarize(report)` 把報告依結果計數：永久刪除的與移到垃圾桶的分開，前者才是釋放的空間（`CleanupRun::freed_bytes`）。CLI 的 dry run 與真正執行都走這個函式。
+- `detector::detect`、`cleaner::plan`、`cleaner::execute`、`storage::History` 不屬於 `app`；`app` 決定的是傳進去的東西（規則集、被選到的候選項目、檔案樹的來源）。Cleanup Engine 的重新驗證與 denylist 不受 `app` 的任何選項影響，也不受 disposal 影響。
 - `app` 的測試在 core 裡，用 tempdir 與假的 `Platform`，不碰真的 Application Support 與垃圾桶。
 
 ## 資料模型
@@ -140,6 +142,7 @@ pub trait Platform {
     fn disk_usage(&self, path: &Path) -> Result<DiskUsage, PlatformError>;
     fn file_identity(&self, path: &Path) -> Result<FileIdentity, PlatformError>;
     fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError>;
+    fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError>;
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), PlatformError>;
 }
 ```
@@ -151,13 +154,14 @@ pub trait Platform {
 | `disk_usage` | `statfs`，回傳 total、free、available bytes |
 | `file_identity` | `lstat` 的 device ID 與 inode（symlink 回傳的是 link 本身） |
 | `move_to_trash` | `trash` crate 的 NSFileManager 模式；symlink 被移走的是 link 本身，不是目標。不是合法 UTF-8 的路徑直接回傳錯誤，不碰任何檔案（見 [cleanup.md](cleanup.md)） |
+| `delete_permanently` | `platform/delete.rs`：以 `openat`、`fstatat`、`unlinkat`、`fdopendir` 相對於已開啟的目錄 descriptor 走訪並刪除；不跟隨 symlink，不進入另一個 volume，不改 file flag，部分失敗時回報已刪掉與刪不掉的數量（保證與限制見 [cleanup.md](cleanup.md) 的「永久刪除」） |
 | `reveal_in_file_manager` | `open -R` |
 
-Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試用假的 `Platform` 取代。
+Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試用假的 `Platform` 取代。Cleaner 的入口是 `cleaner::execute(plan, platform, allowed_root, home, mode, on_progress)`：`mode` 是 `RunMode`，決定是不是 dry run 以及通過檢查的項目呼叫 `delete_permanently` 還是 `move_to_trash`；`on_progress` 在每個項目開始前與全部結束後各收到一份 `CleanupProgress`。
 
 ## 清除紀錄
 
-`storage::History` 是一個 SQLite 檔，一張表 `cleanup_history`，每個清除項目一筆：plan id、開始時間、是否 dry run、路徑（原始 bytes）、策略、容量、結果、原因。`record` 把一份報告的所有項目放在同一個 transaction 寫入；`list` 由新到舊列出，解不出來的列會被跳過，不影響其他列。CLI 與 Desktop 共用同一個檔，開啟時設 5 秒的 busy timeout。
+`storage::History` 是一個 SQLite 檔，一張表 `cleanup_history`，每個清除項目一筆：plan id、開始時間、是否 dry run、disposal、路徑（原始 bytes）、策略、容量、結果、原因。`open` 遇到沒有 `disposal` 欄位的資料庫時補上這個欄位，既有的列讀成 `Trash`。`record` 把一份報告的所有項目放在同一個 transaction 寫入；`list` 由新到舊列出，解不出來的列會被跳過，不影響其他列。CLI 與 Desktop 共用同一個檔，開啟時設 5 秒的 busy timeout。
 
 ## Scan cache
 
@@ -170,9 +174,9 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - **載入時不信任檔案內容**：magic 或版本不對、檔案被截斷、結尾有多餘的 bytes、parent id 超出範圍或不在子節點之前、旗標或狀態值不認得、長度或筆數超過檔案大小所能容納，一律當作沒有存檔（回傳 `None`），不 panic，也不依檔案宣稱的長度配置記憶體。
 - **Checksum**：檔案最後 8 bytes 是前面所有 bytes 的 FNV-1a 64-bit hash，存檔時邊寫邊算，載入時邊讀邊算，不符就當作沒有存檔。數值被改掉但結構仍一致的損毀（例如某個 size 變了）靠它擋下；只改到單一 byte 的損毀一定會被發現。它防的是意外損毀，不是防竄改。
 - **存檔時的限制**：只接受 scanner 產生的那種樹（root 是 node 0、parent 一定排在 child 前面、`children_index` 依 id 遞增）。不符合就拒絕存檔，不會寫出載入後與原本不同的檔。
-- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）後刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
+- **失效**：重掃同一個根目錄會覆蓋；真正清除（非 dry run）時刪除該根目錄的存檔；被取消的掃描不存檔。沒有依時間過期的機制，資料多舊由 UI 顯示的掃描時間告訴使用者。
 - **清理（`prune`）**：`prune(dir)` 刪除存檔目錄裡用不到的檔案並回傳刪掉的數量：記錄的根目錄已經不存在的存檔、格式版本不同的存檔、存檔中斷留下的暫存檔（`*.tmp`）。只處理檔名是 `*.scan` 或 `*.tmp`、開頭是 magic 的一般檔案；其他檔案、symlink、子目錄、header 讀不出來的檔、無法確認根目錄是否存在的存檔都不動。根目錄在沒掛上的外接磁碟時也算不存在。不能與同一個目錄的 `save` 同時執行。
-- **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`forget_saved_scan_after` 在真正清除後刪除。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由 `forget_saved_scan_after` 回傳訊息；兩者都只顯示訊息，不影響這次的掃描結果。
+- **流程**：`app::scan::scan` 掃完就存檔；`ScanSource::PreferSaved` 或 `load_saved_scan` 取用存檔；`run_cleanup`、`forget_saved_scan` 或 `forget_saved_scan_after` 在真正清除時刪除。Desktop 在背景 thread 呼叫它們。存檔寫入失敗記在 `Scan.cache_error`，刪除失敗由這些函式回傳訊息（`run_cleanup` 放在 `CleanupRun.saved_scan_error`）；兩者都只顯示訊息，不影響這次的掃描結果。
 
 實測（2026-12-05，release build，100 萬個合成節點，檔名約 27 bytes）：存檔 145–159 ms、載入約 142 ms、檔案 55.9 MB（每個節點約 56 bytes）；其中 checksum 約佔存檔與載入各 60 ms。
 
@@ -192,7 +196,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
 - 掃描、存檔、載入存檔與辨識在 GPUI 的 background executor 執行。Scanner 的進度寫進一個共用的 slot，UI 每 150 ms 讀一次並重畫，不逐項觸發 render。
 - Review 的 dry run 在 main thread 執行（每個項目只做幾次檔案狀態檢查）。真正的清除在 background executor 執行：確認按鈕呼叫 `Session::begin_cleanup`，session 進入 Cleaning 階段並交出一個 `CleanupJob`；job 在背景執行清除、寫入清除紀錄、刪除存檔，結果由 `Session::finish_cleanup` 收下。Cleaning 階段拒絕第二次確認、Review、勾選與規則檔的修改，也不能開始掃描或關閉視窗。
-- 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`CleanupJob::run`）。`CleanupJob` 只能由 `Session::begin_cleanup` 建立，執行一次就消耗掉，而 `begin_cleanup` 只能從 Review 畫面的確認按鈕走到。
+- 真正的清除（`RunMode::Real` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`CleanupJob::run`）。`CleanupJob` 只能由 `Session::begin_cleanup` 建立，執行一次就消耗掉，而 `begin_cleanup` 只能從 Review 畫面的確認按鈕走到。
 - 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
 - 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不再往下走。Layout 與清單只在切換目錄時重算。
 - 視窗預設 1180 × 780，最小 980 × 740。
@@ -232,7 +236,7 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 |---|---|
 | UI | gpui `=0.2.2` + `runtime_shaders` |
 | 目錄走訪 | `std::fs`（`read_dir`、`symlink_metadata`） |
-| 原生整合 | `libc`（`statfs`）、`trash` crate（NSFileManager） |
+| 原生整合 | `libc`（`statfs`；永久刪除用的 `openat`、`fstatat`、`unlinkat`、`fdopendir`）、`trash` crate（NSFileManager） |
 | 規則 | TOML（`toml`）+ `serde` |
 | 持久化 | SQLite（`rusqlite`，bundled）；scan cache 是自己寫的二進位格式 |
 | 錯誤處理 | `thiserror` |

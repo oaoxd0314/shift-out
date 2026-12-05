@@ -18,7 +18,7 @@
 
 ## 現在有什麼
 
-- **Core**（`shift-out-core`）：只讀 metadata 的 scanner、宣告式規則的 junk detector（48 條內建規則，加上使用者規則檔）、逐項重新驗證後才移到垃圾桶的 cleaner、SQLite 清除紀錄、掃描結果存檔（scan cache）。
+- **Core**（`shift-out-core`）：只讀 metadata 的 scanner、宣告式規則的 junk detector（48 條內建規則，加上使用者規則檔）、逐項重新驗證後才永久刪除（或移到垃圾桶）的 cleaner、SQLite 清除紀錄、掃描結果存檔（scan cache）。
 - **CLI**（`shift-out`）：`scan`、`junk`、`clean`（預設 dry run）、`rules`、`history`。
 - **Desktop**（GPUI，`Shift Out.app`）：Disk Analyzer、Junk Inspector（含 Review 與結果畫面）、History、Settings 四個畫面。
 - **發佈**：推 tag 後由 GitHub Actions 產生 arm64 的 dmg 與 CLI tarball，並更新 Homebrew tap。
@@ -97,7 +97,7 @@ App 沒有 icon。
 | 只清 System Data 大項目，不碰專案資料夾內的內容 | 定案 |
 | 掃描一次、共用索引；一般掃描只讀 metadata | 定案 |
 | 宣告式規則（TOML），規則不得執行任意指令 | 定案 |
-| 預設移到垃圾桶，不做 privileged helper | 定案 |
+| 清除預設是永久刪除，空間立即釋放；移到垃圾桶是明確指定才用的選項（CLI 的 `--trash`）。不做 privileged helper | 定案 |
 | 全部本機執行，不外傳資料 | 定案 |
 | gpui 鎖定 `=0.2.2` 並使用 `runtime_shaders`（不需要完整 Xcode） | 定案 |
 | 桌面元件自己刻，不用 gpui-component | 定案 |

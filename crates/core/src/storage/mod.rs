@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 
-use crate::model::{CleanupPlanId, CleanupReport, CleanupStrategy, ItemOutcome, ManagedAction};
+use crate::model::{
+    CleanupPlanId, CleanupReport, CleanupStrategy, Disposal, ItemOutcome, ManagedAction,
+};
 
 pub mod scan_cache;
 
@@ -23,6 +25,8 @@ pub struct HistoryEntry {
     pub plan_id: CleanupPlanId,
     pub started_at: SystemTime,
     pub dry_run: bool,
+    /// What the run did, or in a dry run would have done, with the items it removed.
+    pub disposal: Disposal,
     pub path: PathBuf,
     pub strategy: CleanupStrategy,
     pub bytes: u64,
@@ -50,8 +54,13 @@ CREATE TABLE IF NOT EXISTS cleanup_history (
     strategy      TEXT    NOT NULL,
     bytes         INTEGER NOT NULL,
     outcome       TEXT    NOT NULL,
-    reason        TEXT
+    reason        TEXT,
+    disposal      TEXT
 )";
+
+/// A database written without the `disposal` column gets it here. Its rows keep NULL there,
+/// which reads as Trash: the only disposal such a database can have recorded.
+const ADD_DISPOSAL: &str = "ALTER TABLE cleanup_history ADD COLUMN disposal TEXT";
 
 impl History {
     pub fn open(db: &Path) -> Result<History, StorageError> {
@@ -62,6 +71,14 @@ impl History {
         // The CLI and the desktop app share this file.
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        let has_disposal: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('cleanup_history') WHERE name = 'disposal'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_disposal {
+            conn.execute_batch(ADD_DISPOSAL)?;
+        }
         Ok(History { conn })
     }
 
@@ -75,8 +92,9 @@ impl History {
         {
             let mut insert = tx.prepare(
                 "INSERT INTO cleanup_history
-                 (plan_id, started_at_ns, dry_run, path, strategy, bytes, outcome, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (plan_id, started_at_ns, dry_run, path, strategy, bytes, outcome, reason,
+                  disposal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for (item, outcome) in &report.results {
                 let strategy = strategy_to_db(item.strategy);
@@ -97,6 +115,7 @@ impl History {
                     item.bytes as i64,
                     outcome_name,
                     reason,
+                    disposal_to_db(report.disposal),
                 ])?;
             }
         }
@@ -108,7 +127,8 @@ impl History {
     /// A row that cannot be decoded is skipped, so one bad row never hides the rest.
     pub fn list(&self) -> Result<Vec<HistoryEntry>, StorageError> {
         let mut select = self.conn.prepare(
-            "SELECT id, plan_id, started_at_ns, dry_run, path, strategy, bytes, outcome, reason
+            "SELECT id, plan_id, started_at_ns, dry_run, path, strategy, bytes, outcome, reason,
+                    disposal
              FROM cleanup_history
              ORDER BY started_at_ns DESC, id ASC",
         )?;
@@ -133,6 +153,7 @@ fn read_entry(row: &rusqlite::Row<'_>) -> Result<HistoryEntry, StorageError> {
         plan_id: row.get::<_, i64>(1)? as u64,
         started_at: UNIX_EPOCH + Duration::from_nanos(started_at_ns.max(0) as u64),
         dry_run: row.get(3)?,
+        disposal: disposal_from_db(row.get(9)?)?,
         path: PathBuf::from(OsString::from_vec(row.get(4)?)),
         strategy: strategy_from_db(&strategy)?,
         bytes: row.get::<_, i64>(6)? as u64,
@@ -165,8 +186,7 @@ const MANAGED_ACTIONS: &[ManagedAction] = &[
 
 fn strategy_to_db(strategy: CleanupStrategy) -> String {
     match strategy {
-        CleanupStrategy::MoveToTrash => "move_to_trash".into(),
-        CleanupStrategy::PermanentDelete => "permanent_delete".into(),
+        CleanupStrategy::Remove => "remove".into(),
         CleanupStrategy::InspectOnly => "inspect_only".into(),
         CleanupStrategy::ManagedOperation(action) => {
             format!("{MANAGED_PREFIX}{}", managed_action_name(action))
@@ -177,8 +197,9 @@ fn strategy_to_db(strategy: CleanupStrategy) -> String {
 fn strategy_from_db(value: &str) -> Result<CleanupStrategy, StorageError> {
     let unknown = || StorageError::Corrupt(format!("unknown strategy '{value}'"));
     match value {
-        "move_to_trash" => Ok(CleanupStrategy::MoveToTrash),
-        "permanent_delete" => Ok(CleanupStrategy::PermanentDelete),
+        // `move_to_trash` and `permanent_delete` are what databases written with the
+        // disposal as part of the strategy hold.
+        "remove" | "move_to_trash" | "permanent_delete" => Ok(CleanupStrategy::Remove),
         "inspect_only" => Ok(CleanupStrategy::InspectOnly),
         other => {
             let name = other.strip_prefix(MANAGED_PREFIX).ok_or_else(unknown)?;
@@ -193,6 +214,8 @@ fn strategy_from_db(value: &str) -> Result<CleanupStrategy, StorageError> {
 
 fn outcome_to_db(outcome: &ItemOutcome) -> (&'static str, Option<&str>) {
     match outcome {
+        ItemOutcome::Deleted => ("deleted", None),
+        ItemOutcome::WouldDelete => ("would_delete", None),
         ItemOutcome::Trashed => ("trashed", None),
         ItemOutcome::WouldTrash => ("would_trash", None),
         ItemOutcome::Skipped(reason) => ("skipped", Some(reason)),
@@ -204,11 +227,28 @@ fn outcome_to_db(outcome: &ItemOutcome) -> (&'static str, Option<&str>) {
 fn outcome_from_db(value: &str, reason: Option<String>) -> Result<ItemOutcome, StorageError> {
     let reason = reason.unwrap_or_default();
     match value {
+        "deleted" => Ok(ItemOutcome::Deleted),
+        "would_delete" => Ok(ItemOutcome::WouldDelete),
         "trashed" => Ok(ItemOutcome::Trashed),
         "would_trash" => Ok(ItemOutcome::WouldTrash),
         "skipped" => Ok(ItemOutcome::Skipped(reason)),
         "failed" => Ok(ItemOutcome::Failed(reason)),
         "not_executed" => Ok(ItemOutcome::NotExecuted(reason)),
         other => Err(StorageError::Corrupt(format!("unknown outcome '{other}'"))),
+    }
+}
+
+fn disposal_to_db(disposal: Disposal) -> &'static str {
+    match disposal {
+        Disposal::Delete => "delete",
+        Disposal::Trash => "trash",
+    }
+}
+
+fn disposal_from_db(value: Option<String>) -> Result<Disposal, StorageError> {
+    match value.as_deref() {
+        Some("delete") => Ok(Disposal::Delete),
+        Some("trash") | None => Ok(Disposal::Trash),
+        Some(other) => Err(StorageError::Corrupt(format!("unknown disposal '{other}'"))),
     }
 }

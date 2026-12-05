@@ -130,12 +130,14 @@ mod tests {
 
     use crate::app::rules::Rules;
     use crate::app::selection::{Filter, select};
-    use crate::cleaner;
-    use crate::model::{FileIdentity, ItemOutcome, JunkCandidate};
+    use crate::cleaner::{self, RunMode};
+    use crate::model::{Disposal, FileIdentity, ItemOutcome, JunkCandidate};
     use crate::platform::{DiskUsage, Platform, PlatformError};
 
     const CACHE_A: &str = "Library/Caches/com.example.a";
     const CACHE_B: &str = "Library/Caches/com.example.b";
+    const DRY: RunMode = RunMode::DryRun(Disposal::Trash);
+    const REAL: RunMode = RunMode::Real(Disposal::Trash);
 
     /// Moves "trashed" items into a tempdir and remembers them. Never the real Trash.
     struct FakePlatform {
@@ -174,6 +176,10 @@ mod tests {
             })?;
             self.trashed.borrow_mut().push(path.to_path_buf());
             Ok(())
+        }
+
+        fn delete_permanently(&self, _path: &Path) -> Result<(), PlatformError> {
+            unimplemented!("these tests move to the fake Trash")
         }
 
         fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), PlatformError> {
@@ -368,12 +374,26 @@ mod tests {
         assert_eq!(selected.len(), 2);
         let plan = cleaner::plan(&scan.tree, &selected);
 
-        let dry = cleaner::execute(&plan, &env.platform, env.home(), env.home(), true);
+        let dry = cleaner::execute(
+            &plan,
+            &env.platform,
+            env.home(),
+            env.home(),
+            DRY,
+            &mut |_| {},
+        );
         assert!(dry.dry_run);
         assert_eq!(forget_saved_scan_after(&dry, &env.paths, env.home()), None);
         assert!(env.is_saved());
 
-        let real = cleaner::execute(&plan, &env.platform, env.home(), env.home(), false);
+        let real = cleaner::execute(
+            &plan,
+            &env.platform,
+            env.home(),
+            env.home(),
+            REAL,
+            &mut |_| {},
+        );
         assert!(!real.dry_run);
         assert_eq!(env.platform.trashed.borrow().len(), 2);
         assert_eq!(forget_saved_scan_after(&real, &env.paths, env.home()), None);
@@ -453,7 +473,14 @@ mod tests {
         let env = Env::new();
         let scan = env.scan(ScanSource::Fresh).unwrap();
         let plan = cleaner::plan(&scan.tree, &env.cleanable(&scan));
-        let real = cleaner::execute(&plan, &env.platform, env.home(), env.home(), false);
+        let real = cleaner::execute(
+            &plan,
+            &env.platform,
+            env.home(),
+            env.home(),
+            REAL,
+            &mut |_| {},
+        );
 
         // A directory where the saved scan was: it cannot be removed as a file.
         let file = scan_cache::file_path(&env.paths.scan_cache_dir, env.home());
@@ -480,7 +507,14 @@ mod tests {
         let saved = env.scan(ScanSource::PreferSaved).unwrap();
         assert!(saved.from_saved);
         let plan = cleaner::plan(&saved.tree, &env.cleanable(&saved));
-        let report = cleaner::execute(&plan, &env.platform, env.home(), env.home(), false);
+        let report = cleaner::execute(
+            &plan,
+            &env.platform,
+            env.home(),
+            env.home(),
+            REAL,
+            &mut |_| {},
+        );
 
         // Revalidation saw another inode and skipped the replaced folder.
         assert!(replaced.join("precious").exists());

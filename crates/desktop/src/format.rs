@@ -91,11 +91,8 @@ pub fn regenerability_text(regenerability: Regenerability) -> &'static str {
 
 pub fn strategy_text(strategy: CleanupStrategy) -> String {
     match strategy {
-        CleanupStrategy::MoveToTrash => "Move to Trash".to_string(),
+        CleanupStrategy::Remove => "Move to Trash".to_string(),
         CleanupStrategy::InspectOnly => "Inspect only".to_string(),
-        CleanupStrategy::PermanentDelete => {
-            "Permanent delete (not run by this version)".to_string()
-        }
         CleanupStrategy::ManagedOperation(action) => format!(
             "Managed by {} (not run by this version)",
             app::managed_command(action)
@@ -120,6 +117,8 @@ pub fn not_selectable_text(
 /// Label and, where there is one, the reason.
 pub fn outcome_parts(outcome: &ItemOutcome) -> (&'static str, Option<&str>) {
     match outcome {
+        ItemOutcome::Deleted => ("Deleted", None),
+        ItemOutcome::WouldDelete => ("Would delete", None),
         ItemOutcome::Trashed => ("Trashed", None),
         ItemOutcome::WouldTrash => ("Would trash", None),
         ItemOutcome::Skipped(reason) => ("Skipped", Some(reason)),

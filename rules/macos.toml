@@ -19,7 +19,7 @@ reason = "Per-app cache folder in ~/Library/Caches"
 side_effect = "Quit the app first; it rebuilds its cache on next launch, which may be slower"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -40,7 +40,7 @@ reason = "Log files written by apps into ~/Library/Logs"
 side_effect = "Past logs and crash reports are no longer available for troubleshooting"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -61,7 +61,7 @@ reason = "Log files written by system services and installers into /Library/Logs
 side_effect = "Past diagnostic reports are no longer available; removal needs admin rights"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -157,7 +157,7 @@ reason = "Spotify streaming cache, which may also hold offline data"
 side_effect = "Quit Spotify first; cached and offline tracks take a long time to download again"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -178,7 +178,7 @@ reason = "Cache folder inside a sandboxed app's container"
 side_effect = "Quit the app first; it rebuilds its cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -198,7 +198,7 @@ reason = "Electron/Chromium HTTP cache kept inside the app's Application Support
 side_effect = "Quit the app first; it rebuilds the cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -218,7 +218,7 @@ reason = "Electron/Chromium compiled script cache kept inside the app's Applicat
 side_effect = "Quit the app first; it rebuilds the cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -238,7 +238,7 @@ reason = "Electron/Chromium GPU shader cache kept inside the app's Application S
 side_effect = "Quit the app first; it rebuilds the cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -258,7 +258,7 @@ reason = "Electron/Chromium cached compiled code kept inside the app's Applicati
 side_effect = "Quit the app first; it rebuilds the cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -278,7 +278,7 @@ reason = "Electron/Chromium service worker cache storage kept inside the app's A
 side_effect = "Quit the app first; it rebuilds the cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 
 [[rules]]
@@ -297,5 +297,5 @@ reason = "iOS firmware installers downloaded by Finder for device updates and re
 side_effect = "The installer is downloaded again the next time a device is updated or restored"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true

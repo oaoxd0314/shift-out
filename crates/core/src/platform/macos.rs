@@ -85,6 +85,10 @@ impl Platform for MacOs {
             .map_err(|e| PlatformError::Other(format!("{}: {e}", path.display())))
     }
 
+    fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError> {
+        super::delete::delete_permanently(path)
+    }
+
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), PlatformError> {
         let status = Command::new("open")
             .arg("-R")

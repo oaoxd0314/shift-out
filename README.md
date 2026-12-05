@@ -6,12 +6,12 @@
 
 <p align="center"><a href="README.md">English</a> | <a href="README.zh-TW.md">繁體中文</a></p>
 
-Find and clear what fills macOS System Data. shift-out scans your home folder, lists caches, logs and developer tool data that can be recreated, and shows the reason, risk and side effect of each item before anything is moved. It comes as a CLI (`shift-out`) and a desktop app (`Shift Out.app`) that share one engine.
+Find and clear what fills macOS System Data. shift-out scans your home folder, lists caches, logs and developer tool data that can be recreated, and shows the reason, risk and side effect of each item before anything is removed. It comes as a CLI (`shift-out`) and a desktop app (`Shift Out.app`) that share one engine.
 
 ## Highlights
 
 - Dry run by default. Nothing changes until you confirm.
-- Cleaning moves items to the Trash. The space is freed when you empty the Trash.
+- Cleaning with the CLI deletes the items permanently, so the space is freed at once. `clean --trash` moves them to the Trash instead, which frees the space when you empty the Trash. The desktop app moves items to the Trash.
 - Never touches project folders (`node_modules`, `target`, build output) or `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`.
 - Items that need a tool's own cleanup (Docker, the pnpm store, simulators) are listed with the command to run, but not cleaned.
 - Runs locally. No paths or scan results leave your Mac.
@@ -36,11 +36,12 @@ shift-out scan ~/Library --top 10                                      # where t
 shift-out scan --exclude-category documents --top 5                    # the home folder, not counting Documents
 shift-out junk ~/Library --risk low,medium --min-size 500MB            # list candidates
 shift-out clean ~/Library --risk low,medium --min-size 1GB             # dry run
-shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and clean, asks for `yes`
+shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and delete for good, asks for `yes`
+shift-out clean ~/Library --execute --trash                            # move to the Trash instead of deleting
 shift-out history                                                      # past cleanup runs
 ```
 
-`scan` and `junk` are read-only, and `clean` is a dry run unless `--execute` is given. The path defaults to your home folder, and `clean` never touches anything outside it. `shift-out --help` and `shift-out <COMMAND> --help` list everything, including the global flags `--home`, `--db` and `--rules`.
+`scan` and `junk` are read-only, and `clean` is a dry run unless `--execute` is given. `clean --execute` deletes permanently: the items do not go to the Trash and cannot be restored, and the prompt says so before you type `yes`. With `--trash` the items are moved to the Trash instead, and no space is freed until you empty it. `history` shows which of the two each run used. The path defaults to your home folder, and `clean` never touches anything outside it. `shift-out --help` and `shift-out <COMMAND> --help` list everything, including the global flags `--home`, `--db` and `--rules`.
 
 | Flag | Applies to | Meaning | Default |
 |---|---|---|---|
@@ -51,7 +52,8 @@ shift-out history                                                      # past cl
 | `--risk <LEVELS>` | `junk`, `clean` | Comma-separated: `low`, `medium`, `high` | `junk`: every level; `clean`: `low` |
 | `--min-size <SIZE>` | `junk`, `clean` | Bytes, or a number with `KB`, `MB`, `GB`, `TB` (decimal, e.g. `1.5GB`) | no minimum |
 | `--rule <ID>` | `junk`, `clean` | Only this rule id; repeat for several | every rule |
-| `--execute` | `clean` | Move the items to the Trash after you type `yes` | dry run |
+| `--execute` | `clean` | Delete the items permanently after you type `yes` | dry run |
+| `--trash` | `clean` | Move the items to the Trash instead of deleting them; no space is freed until you empty the Trash | delete permanently |
 | `--yes` | `clean` | With `--execute`: skip the prompt, for scripts | off |
 
 ## Rules file
@@ -82,7 +84,7 @@ regenerability = "regenerable"
 reason = "Cache of my own tool"
 side_effect = "Rebuilt on next run"
 [rule.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 ```
 
@@ -111,10 +113,11 @@ The sidebar has four views: Disk Analyzer, Junk Inspector, History and Settings.
 
 ## Safety
 
-- Every item is checked again right before it is moved: it still exists, it is the same file, it is still inside the scanned folder and it is not a symlink. Anything that fails is skipped and reported.
+- Every item is checked again right before it is removed, whether it is deleted or moved to the Trash: it still exists, it is the same file, it is still inside the scanned folder and it is not a symlink. Anything that fails is skipped and reported.
 - A fixed denylist cannot be overridden by any rule: `/`, `/Users`, `/System`, `/usr`, `/bin`, `/sbin`, `/Applications`, your home folder itself, `~/Library` itself, and the six user folders listed under Highlights.
 - Rules are declarative. A rules file cannot run commands, and shift-out never asks for root.
-- `clean` never selects protected items, items that cannot be recreated, or items not cleaned by moving to the Trash.
+- `clean` never selects protected items, items that cannot be recreated, or items not cleaned by removing their files (those a tool manages, and those listed for inspection only).
+- Deleting never follows a symlink and never leaves the volume the item is on: a link inside a cache folder is removed as a link and what it points to stays. Locked files (the `uchg` or `schg` flag) are left alone and reported.
 
 ## Architecture
 

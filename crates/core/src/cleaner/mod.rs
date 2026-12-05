@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
-    CleanupItem, CleanupPlan, CleanupPlanId, CleanupReport, CleanupStrategy, FileKind, FileTree,
-    ItemOutcome, JunkCandidate, RiskLevel,
+    CleanupItem, CleanupPlan, CleanupPlanId, CleanupProgress, CleanupReport, CleanupStrategy,
+    Disposal, FileKind, FileTree, ItemOutcome, JunkCandidate, RiskLevel,
 };
 use crate::platform::{Platform, PlatformError};
 
@@ -82,12 +82,36 @@ pub fn plan(tree: &FileTree, selected: &[JunkCandidate]) -> CleanupPlan {
     }
 }
 
+/// Whether a run changes anything, and what it does with the items it removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunMode {
+    /// Every check runs and nothing is touched.
+    DryRun(Disposal),
+    Real(Disposal),
+}
+
+impl RunMode {
+    pub fn disposal(self) -> Disposal {
+        match self {
+            RunMode::DryRun(disposal) | RunMode::Real(disposal) => disposal,
+        }
+    }
+
+    pub fn is_dry_run(self) -> bool {
+        matches!(self, RunMode::DryRun(_))
+    }
+}
+
+/// Runs `plan`: every item goes through the same checks whatever the mode and the disposal,
+/// and only an item that passes all of them is deleted or moved to the Trash. `on_progress`
+/// is called before each item and once at the end, dry runs included; it only observes.
 pub fn execute(
     plan: &CleanupPlan,
     platform: &dyn Platform,
     allowed_root: &Path,
     home: &Path,
-    dry_run: bool,
+    mode: RunMode,
+    on_progress: &mut dyn FnMut(CleanupProgress),
 ) -> CleanupReport {
     let started_at = SystemTime::now();
     // The home directory as given and as it really is on disk (they differ behind a symlink).
@@ -95,17 +119,28 @@ pub fn execute(
     if let Ok(real) = home.canonicalize() {
         homes.push(real);
     }
-    let results = plan
-        .items
-        .iter()
-        .map(|item| {
-            let outcome = execute_item(item, platform, allowed_root, &homes, dry_run);
-            (item.clone(), outcome)
-        })
-        .collect();
+    let mut progress = CleanupProgress {
+        done: 0,
+        total: plan.items.len(),
+        current: None,
+        bytes_done: 0,
+        bytes_total: plan.items.iter().map(|item| item.bytes).sum(),
+    };
+    let mut results = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        progress.current = Some(item.path.clone());
+        on_progress(progress.clone());
+        let outcome = execute_item(item, platform, allowed_root, &homes, mode);
+        results.push((item.clone(), outcome));
+        progress.done += 1;
+        progress.bytes_done += item.bytes;
+    }
+    progress.current = None;
+    on_progress(progress);
     CleanupReport {
         plan_id: plan.id,
-        dry_run,
+        dry_run: mode.is_dry_run(),
+        disposal: mode.disposal(),
         results,
         started_at,
     }
@@ -116,24 +151,19 @@ fn execute_item(
     platform: &dyn Platform,
     allowed_root: &Path,
     homes: &[PathBuf],
-    dry_run: bool,
+    mode: RunMode,
 ) -> ItemOutcome {
     if item.risk == RiskLevel::Protected {
         return ItemOutcome::Skipped("protected item".into());
     }
     match item.strategy {
-        CleanupStrategy::MoveToTrash => {}
+        CleanupStrategy::Remove => {}
         CleanupStrategy::InspectOnly => {
             return ItemOutcome::NotExecuted("inspect-only item, nothing to clean".into());
         }
         CleanupStrategy::ManagedOperation(_) => {
             return ItemOutcome::NotExecuted(
                 "managed operations are not supported in this version".into(),
-            );
-        }
-        CleanupStrategy::PermanentDelete => {
-            return ItemOutcome::NotExecuted(
-                "permanent delete is not supported in this version".into(),
             );
         }
     }
@@ -146,11 +176,20 @@ fn execute_item(
     if let Err(reason) = revalidate(item, platform) {
         return ItemOutcome::Skipped(reason);
     }
-    if dry_run {
-        return ItemOutcome::WouldTrash;
-    }
-    match platform.move_to_trash(&item.path) {
-        Ok(()) => ItemOutcome::Trashed,
+    // Only here, after every check, do the two disposals differ.
+    let (removed, done) = match mode {
+        RunMode::DryRun(Disposal::Delete) => return ItemOutcome::WouldDelete,
+        RunMode::DryRun(Disposal::Trash) => return ItemOutcome::WouldTrash,
+        RunMode::Real(Disposal::Delete) => (
+            platform.delete_permanently(&item.path),
+            ItemOutcome::Deleted,
+        ),
+        RunMode::Real(Disposal::Trash) => {
+            (platform.move_to_trash(&item.path), ItemOutcome::Trashed)
+        }
+    };
+    match removed {
+        Ok(()) => done,
         Err(err) => ItemOutcome::Failed(err.to_string()),
     }
 }

@@ -12,9 +12,9 @@ use shift_out_core::app::{
     self, DataPaths, EditOutcome, Exclusion, Filter, IgnorePathError, RuleEdit, RuleEditError,
     Rules, Scan, Selection,
 };
-use shift_out_core::cleaner;
+use shift_out_core::cleaner::{self, RunMode};
 use shift_out_core::model::{
-    CleanupPlan, CleanupReport, FileTree, ItemOutcome, JunkCandidate, RiskLevel,
+    CleanupPlan, CleanupReport, Disposal, FileTree, ItemOutcome, JunkCandidate, RiskLevel,
 };
 use shift_out_core::platform::{DiskUsage, Platform};
 use shift_out_core::storage::History;
@@ -132,7 +132,15 @@ impl CleanupJob {
     /// was handed out.
     pub fn run(self, platform: &dyn Platform) -> CleanupOutcome {
         let before = platform.disk_usage(&self.root).ok();
-        let report = cleaner::execute(&self.plan, platform, &self.root, &self.home, false);
+        let mode = RunMode::Real(Disposal::Trash);
+        let report = cleaner::execute(
+            &self.plan,
+            platform,
+            &self.root,
+            &self.home,
+            mode,
+            &mut |_| {},
+        );
         let history_error = record(&self.history_db, &report);
         let after = platform.disk_usage(&self.root).ok();
         let available_delta = before
@@ -430,7 +438,8 @@ impl Session {
             .map(|&index| self.candidates[index].clone())
             .collect();
         let plan = cleaner::plan(self.tree(), &selected);
-        let report = cleaner::execute(&plan, platform, &self.root, &self.home, true);
+        let mode = RunMode::DryRun(Disposal::Trash);
+        let report = cleaner::execute(&plan, platform, &self.root, &self.home, mode, &mut |_| {});
         self.history_error = record(&self.paths.history_db, &report);
         self.stage = Stage::Review {
             plan,

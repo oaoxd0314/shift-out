@@ -8,33 +8,114 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::model::{
-    FileIdentity, FileNode, JunkCategory, ManagedAction, Regenerability, ScanStatus,
+    Disposal, FileIdentity, FileNode, JunkCategory, ManagedAction, Regenerability, ScanStatus,
 };
 use crate::platform::DiskUsage;
 
 /// A home directory that does not exist, for tests where the home denylist is irrelevant.
 const NO_HOME: &str = "/nonexistent/home";
 
-/// "Trashes" by renaming into its own tempdir; never touches the real Trash.
+/// "Trashes" and "deletes" by renaming into its own tempdir, one folder per disposal: it
+/// never touches the real Trash and never deletes anything, whatever path it is given.
 struct TestPlatform {
-    trash: TempDir,
+    taken: TempDir,
     /// Every platform call, of any method.
     calls: RefCell<Vec<PathBuf>>,
+    /// Every call that removes: `move_to_trash` and `delete_permanently`.
+    removals: RefCell<Vec<(Disposal, PathBuf)>>,
     fail_on: Option<PathBuf>,
 }
 
 impl TestPlatform {
     fn new() -> Self {
+        let taken = tempfile::tempdir().unwrap();
+        for disposal in BOTH {
+            fs::create_dir(taken.path().join(folder(disposal))).unwrap();
+        }
         TestPlatform {
-            trash: tempfile::tempdir().unwrap(),
+            taken,
             calls: RefCell::new(Vec::new()),
+            removals: RefCell::new(Vec::new()),
             fail_on: None,
         }
     }
 
-    fn trashed(&self, name: &str) -> bool {
-        self.trash.path().join(name).symlink_metadata().is_ok()
+    /// True when `name` was removed, and by this disposal.
+    fn took(&self, disposal: Disposal, name: &str) -> bool {
+        let at = |disposal| self.taken.path().join(folder(disposal)).join(name);
+        let other = BOTH.into_iter().find(|other| *other != disposal).unwrap();
+        at(disposal).symlink_metadata().is_ok() && at(other).symlink_metadata().is_err()
     }
+
+    fn take(&self, disposal: Disposal, path: &Path) -> Result<(), PlatformError> {
+        self.calls.borrow_mut().push(path.to_path_buf());
+        self.removals
+            .borrow_mut()
+            .push((disposal, path.to_path_buf()));
+        if self.fail_on.as_deref() == Some(path) {
+            return Err(PlatformError::Other("simulated failure".into()));
+        }
+        let to = self.taken.path().join(folder(disposal));
+        fs::rename(path, to.join(path.file_name().unwrap())).map_err(|source| PlatformError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+const BOTH: [Disposal; 2] = [Disposal::Trash, Disposal::Delete];
+
+fn folder(disposal: Disposal) -> &'static str {
+    match disposal {
+        Disposal::Trash => "trash",
+        Disposal::Delete => "deleted",
+    }
+}
+
+fn real(disposal: Disposal) -> RunMode {
+    RunMode::Real(disposal)
+}
+
+fn dry(disposal: Disposal) -> RunMode {
+    RunMode::DryRun(disposal)
+}
+
+/// The outcome of an item a real run removed.
+fn done(disposal: Disposal) -> ItemOutcome {
+    match disposal {
+        Disposal::Trash => ItemOutcome::Trashed,
+        Disposal::Delete => ItemOutcome::Deleted,
+    }
+}
+
+/// The outcome of an item a dry run would remove.
+fn would(disposal: Disposal) -> ItemOutcome {
+    match disposal {
+        Disposal::Trash => ItemOutcome::WouldTrash,
+        Disposal::Delete => ItemOutcome::WouldDelete,
+    }
+}
+
+/// Runs the test once per disposal, as `<name>::trash` and `<name>::delete`: every check of
+/// the cleaner has to hold for both.
+macro_rules! both_disposals {
+    (fn $name:ident($disposal:ident: Disposal) $body:block) => {
+        mod $name {
+            use super::*;
+
+            fn case($disposal: Disposal) $body
+
+            #[test]
+            fn trash() {
+                case(Disposal::Trash)
+            }
+
+            #[test]
+            fn delete() {
+                case(Disposal::Delete)
+            }
+        }
+    };
 }
 
 impl Platform for TestPlatform {
@@ -51,16 +132,11 @@ impl Platform for TestPlatform {
     }
 
     fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError> {
-        self.calls.borrow_mut().push(path.to_path_buf());
-        if self.fail_on.as_deref() == Some(path) {
-            return Err(PlatformError::Other("simulated trash failure".into()));
-        }
-        fs::rename(path, self.trash.path().join(path.file_name().unwrap())).map_err(|source| {
-            PlatformError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })
+        self.take(Disposal::Trash, path)
+    }
+
+    fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError> {
+        self.take(Disposal::Delete, path)
     }
 
     fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), PlatformError> {
@@ -93,7 +169,7 @@ fn item_for(path: &Path) -> CleanupItem {
         path: path.to_path_buf(),
         identity: Some(lstat_identity(path).unwrap()),
         kind: lstat_kind(path),
-        strategy: CleanupStrategy::MoveToTrash,
+        strategy: CleanupStrategy::Remove,
         risk: RiskLevel::Low,
         bytes: 1,
     }
@@ -145,7 +221,7 @@ fn candidate(node_id: u32, path: &Path, estimated: Option<u64>) -> JunkCandidate
         side_effect: String::new(),
         regenerability: Regenerability::Regenerable,
         estimated_reclaimable_bytes: estimated,
-        cleanup_strategy: CleanupStrategy::MoveToTrash,
+        cleanup_strategy: CleanupStrategy::Remove,
     }
 }
 
@@ -168,8 +244,8 @@ fn tree_with_cache_dir(root: &Path) -> (FileTree, PathBuf, PathBuf) {
     (tree, dir, file)
 }
 
-#[test]
-fn cleaner_happy_path_trashes_the_file() {
+both_disposals! {
+fn cleaner_happy_path_removes_the_file(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let (tree, _dir, file) = tree_with_cache_dir(root.path());
     let platform = TestPlatform::new();
@@ -182,32 +258,34 @@ fn cleaner_happy_path_trashes_the_file() {
     assert_eq!(plan.items[0].bytes, 1024);
     assert_eq!(plan.estimated_bytes, Some(1024));
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     assert_eq!(report.plan_id, plan.id);
     assert!(!report.dry_run);
-    assert_eq!(outcomes(&report), [&ItemOutcome::Trashed]);
+    assert_eq!(outcomes(&report), [&done(disposal)]);
     assert!(!file.exists());
-    assert!(platform.trashed("blob"));
+    assert!(platform.took(disposal, "blob"));
+}
 }
 
-#[test]
-fn cleaner_dry_run_changes_nothing_and_yields_would_trash() {
+both_disposals! {
+fn cleaner_dry_run_changes_nothing_and_says_what_it_would_do(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let (tree, _dir, file) = tree_with_cache_dir(root.path());
     let platform = TestPlatform::new();
 
     let plan = plan(&tree, &[candidate(2, &file, None)]);
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), true);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), dry(disposal), &mut |_| {});
 
     assert!(report.dry_run);
-    assert_eq!(outcomes(&report), [&ItemOutcome::WouldTrash]);
+    assert_eq!(outcomes(&report), [&would(disposal)]);
     assert_eq!(fs::read(&file).unwrap(), b"junk");
-    assert!(!platform.trashed("blob"));
+    assert!(platform.removals.borrow().is_empty());
+}
 }
 
-#[test]
-fn cleaner_file_deleted_after_planning_is_skipped() {
+both_disposals! {
+fn cleaner_file_deleted_after_planning_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("gone");
     fs::write(&file, b"junk").unwrap();
@@ -215,13 +293,15 @@ fn cleaner_file_deleted_after_planning_is_skipped() {
     fs::remove_file(&file).unwrap();
     let platform = TestPlatform::new();
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     assert_eq!(skip_reason(&report), "no longer exists");
+    assert!(platform.removals.borrow().is_empty());
+}
 }
 
-#[test]
-fn cleaner_file_replaced_at_same_path_is_skipped_and_new_file_survives() {
+both_disposals! {
+fn cleaner_file_replaced_at_same_path_is_skipped_and_new_file_survives(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("data");
     fs::write(&file, b"junk").unwrap();
@@ -232,15 +312,16 @@ fn cleaner_file_replaced_at_same_path_is_skipped_and_new_file_survives() {
     fs::rename(&replacement, &file).unwrap();
     let platform = TestPlatform::new();
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     assert!(skip_reason(&report).contains("identity changed"));
     assert_eq!(fs::read(&file).unwrap(), b"precious");
-    assert!(!platform.trashed("data"));
+    assert!(platform.removals.borrow().is_empty());
+}
 }
 
-#[test]
-fn cleaner_directory_replaced_by_symlink_to_outside_is_skipped_and_target_survives() {
+both_disposals! {
+fn cleaner_directory_replaced_by_symlink_to_outside_is_skipped_and_target_survives(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let dir = root.path().join("cache");
@@ -252,16 +333,17 @@ fn cleaner_directory_replaced_by_symlink_to_outside_is_skipped_and_target_surviv
     symlink(outside.path(), &dir).unwrap();
     let platform = TestPlatform::new();
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     assert!(skip_reason(&report).contains("identity changed"));
     assert!(dir.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(fs::read(outside.path().join("precious")).unwrap(), b"keep");
-    assert!(!platform.trashed("cache"));
+    assert!(platform.removals.borrow().is_empty());
+}
 }
 
-#[test]
-fn cleaner_kind_changed_with_matching_identity_is_skipped() {
+both_disposals! {
+fn cleaner_kind_changed_with_matching_identity_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let link = root.path().join("cache");
@@ -276,16 +358,18 @@ fn cleaner_kind_changed_with_matching_identity_is_skipped() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     assert!(skip_reason(&report).contains("file type changed"));
+    assert!(platform.removals.borrow().is_empty());
     assert!(link.symlink_metadata().is_ok());
     assert!(outside.path().exists());
 }
+}
 
-#[test]
-fn cleaner_parent_replaced_by_symlink_leading_outside_is_skipped() {
+both_disposals! {
+fn cleaner_parent_replaced_by_symlink_leading_outside_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("victim"), b"keep").unwrap();
@@ -297,15 +381,16 @@ fn cleaner_parent_replaced_by_symlink_leading_outside_is_skipped() {
     let plan = plan_of(vec![item_for(&path)]);
     let platform = TestPlatform::new();
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     assert_eq!(skip_reason(&report), "path is outside the cleanup root");
     assert_eq!(fs::read(outside.path().join("victim")).unwrap(), b"keep");
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_path_with_parent_dir_component_is_skipped() {
+both_disposals! {
+fn cleaner_path_with_parent_dir_component_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("sub")).unwrap();
     let file = root.path().join("file");
@@ -319,16 +404,17 @@ fn cleaner_path_with_parent_dir_component_is_skipped() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     assert_eq!(skip_reason(&report), "path contains '..'");
     assert!(file.exists());
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_relative_path_is_skipped() {
+both_disposals! {
+fn cleaner_relative_path_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
     fs::write(&file, b"junk").unwrap();
@@ -341,15 +427,16 @@ fn cleaner_relative_path_is_skipped() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     assert_eq!(skip_reason(&report), "path is not absolute");
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_item_outside_allowed_root_is_skipped() {
+both_disposals! {
+fn cleaner_item_outside_allowed_root_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let file = outside.path().join("elsewhere");
@@ -361,23 +448,24 @@ fn cleaner_item_outside_allowed_root_is_skipped() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     assert_eq!(skip_reason(&report), "path is outside the cleanup root");
     assert!(file.exists());
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_allowed_root_itself_and_its_ancestors_are_skipped() {
+both_disposals! {
+fn cleaner_allowed_root_itself_and_its_ancestors_are_skipped(disposal: Disposal) {
     let outer = tempfile::tempdir().unwrap();
     let root = outer.path().join("root");
     fs::create_dir(&root).unwrap();
     let platform = TestPlatform::new();
     let plan = plan_of(vec![item_for(&root), item_for(outer.path())]);
 
-    let report = execute(&plan, &platform, &root, Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, &root, Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     for (_, outcome) in &report.results {
         assert_eq!(
@@ -388,9 +476,10 @@ fn cleaner_allowed_root_itself_and_its_ancestors_are_skipped() {
     assert!(root.exists());
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_protected_item_is_skipped() {
+both_disposals! {
+fn cleaner_protected_item_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("keychain");
     fs::write(&file, b"keep").unwrap();
@@ -403,16 +492,17 @@ fn cleaner_protected_item_is_skipped() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     assert_eq!(skip_reason(&report), "protected item");
     assert!(file.exists());
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_denylisted_path_is_skipped_without_calling_the_platform() {
+both_disposals! {
+fn cleaner_denylisted_path_is_skipped_without_calling_the_platform(disposal: Disposal) {
     let item = CleanupItem {
         path: PathBuf::from("/usr"),
         identity: Some(FileIdentity {
@@ -420,7 +510,7 @@ fn cleaner_denylisted_path_is_skipped_without_calling_the_platform() {
             inode: 1,
         }),
         kind: FileKind::Directory,
-        strategy: CleanupStrategy::MoveToTrash,
+        strategy: CleanupStrategy::Remove,
         risk: RiskLevel::Low,
         bytes: 1,
     };
@@ -432,7 +522,7 @@ fn cleaner_denylisted_path_is_skipped_without_calling_the_platform() {
         &platform,
         Path::new("/"),
         Path::new(NO_HOME),
-        true,
+        dry(disposal), &mut |_| {},
     );
 
     assert_eq!(
@@ -441,9 +531,10 @@ fn cleaner_denylisted_path_is_skipped_without_calling_the_platform() {
     );
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_paths_under_system_locations_are_skipped_without_calling_the_platform() {
+both_disposals! {
+fn cleaner_paths_under_system_locations_are_skipped_without_calling_the_platform(disposal: Disposal) {
     let items: Vec<CleanupItem> = [
         "/usr/local/x",
         "/System/Library/x",
@@ -459,7 +550,7 @@ fn cleaner_paths_under_system_locations_are_skipped_without_calling_the_platform
             inode: 1,
         }),
         kind: FileKind::Directory,
-        strategy: CleanupStrategy::MoveToTrash,
+        strategy: CleanupStrategy::Remove,
         risk: RiskLevel::Low,
         bytes: 1,
     })
@@ -472,7 +563,7 @@ fn cleaner_paths_under_system_locations_are_skipped_without_calling_the_platform
         &platform,
         Path::new("/"),
         Path::new(NO_HOME),
-        true,
+        dry(disposal), &mut |_| {},
     );
 
     assert_eq!(report.results.len(), 5);
@@ -485,6 +576,7 @@ fn cleaner_paths_under_system_locations_are_skipped_without_calling_the_platform
         );
     }
     assert!(platform.calls.borrow().is_empty());
+}
 }
 
 #[test]
@@ -545,8 +637,8 @@ fn fake_home(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (home, document, cache)
 }
 
-#[test]
-fn cleaner_denylist_follows_home_argument_not_the_environment() {
+both_disposals! {
+fn cleaner_denylist_follows_home_argument_not_the_environment(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (home, document, _cache) = fake_home(tmp.path());
     // The process's $HOME is something else entirely (or unset).
@@ -558,7 +650,7 @@ fn cleaner_denylist_follows_home_argument_not_the_environment() {
 
     // With `home` passed, home/Documents/a/b and home/Library are refused.
     let platform = TestPlatform::new();
-    let report = execute(&plan, &platform, &home, &home, false);
+    let report = execute(&plan, &platform, &home, &home, real(disposal), &mut |_| {});
     for (item, outcome) in &report.results {
         assert_eq!(
             outcome,
@@ -572,15 +664,16 @@ fn cleaner_denylist_follows_home_argument_not_the_environment() {
 
     // The very same items are not denylisted when `home` is a different directory, which
     // shows the list comes from the argument and from nothing else.
-    let report = execute(&plan, &platform, &home, Path::new(NO_HOME), true);
+    let report = execute(&plan, &platform, &home, Path::new(NO_HOME), dry(disposal), &mut |_| {});
     assert_eq!(
         outcomes(&report),
-        [&ItemOutcome::WouldTrash, &ItemOutcome::WouldTrash]
+        [&would(disposal), &would(disposal)]
     );
 }
+}
 
-#[test]
-fn cleaner_home_library_children_are_still_allowed() {
+both_disposals! {
+fn cleaner_home_library_children_are_still_allowed(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (home, _document, cache) = fake_home(tmp.path());
     let platform = TestPlatform::new();
@@ -590,16 +683,17 @@ fn cleaner_home_library_children_are_still_allowed() {
         &platform,
         &home,
         &home,
-        false,
+        real(disposal), &mut |_| {},
     );
 
-    assert_eq!(outcomes(&report), [&ItemOutcome::Trashed]);
+    assert_eq!(outcomes(&report), [&done(disposal)]);
     assert!(!cache.exists());
-    assert!(platform.trashed("x"));
+    assert!(platform.took(disposal, "x"));
+}
 }
 
-#[test]
-fn cleaner_home_denylist_holds_across_symlinked_spellings() {
+both_disposals! {
+fn cleaner_home_denylist_holds_across_symlinked_spellings(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (real_home, real_document, _cache) = fake_home(&tmp.path().canonicalize().unwrap());
     let linked_home = tmp.path().join("home-link");
@@ -610,16 +704,17 @@ fn cleaner_home_denylist_holds_across_symlinked_spellings() {
 
     // `home` given through the symlink, item path spelled with the real location.
     let plan = plan_of(vec![item_for(&real_document)]);
-    let report = execute(&plan, &platform, &real_home, &linked_home, false);
+    let report = execute(&plan, &platform, &real_home, &linked_home, real(disposal), &mut |_| {});
     assert_eq!(outcomes(&report), [&skipped]);
 
     // `home` given as the real location, item path spelled through the symlink.
     let plan = plan_of(vec![item_for(&linked_document)]);
-    let report = execute(&plan, &platform, &linked_home, &real_home, false);
+    let report = execute(&plan, &platform, &linked_home, &real_home, real(disposal), &mut |_| {});
     assert_eq!(outcomes(&report), [&skipped]);
 
     assert_eq!(fs::read(&real_document).unwrap(), b"precious");
     assert!(platform.calls.borrow().is_empty());
+}
 }
 
 #[test]
@@ -649,8 +744,8 @@ fn cleaner_plan_ids_are_unique_per_call() {
     assert_ne!(plan(&tree, &selected).id, plan(&tree, &selected).id);
 }
 
-#[test]
-fn cleaner_one_failing_item_does_not_stop_the_others() {
+both_disposals! {
+fn cleaner_one_failing_item_does_not_stop_the_others(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let paths: Vec<PathBuf> = ["a", "b", "c"]
         .iter()
@@ -664,14 +759,14 @@ fn cleaner_one_failing_item_does_not_stop_the_others() {
     platform.fail_on = Some(paths[1].clone());
     let plan = plan_of(paths.iter().map(|path| item_for(path)).collect());
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), real(disposal), &mut |_| {});
 
     assert_eq!(
         outcomes(&report),
         [
-            &ItemOutcome::Trashed,
-            &ItemOutcome::Failed("simulated trash failure".into()),
-            &ItemOutcome::Trashed,
+            &done(disposal),
+            &ItemOutcome::Failed("simulated failure".into()),
+            &done(disposal),
         ]
     );
     assert!(!paths[0].exists());
@@ -686,8 +781,9 @@ fn cleaner_one_failing_item_does_not_stop_the_others() {
         .count();
     assert_eq!(
         attempts, 2,
-        "one file_identity call + one move_to_trash call"
+        "one file_identity call + one removal call"
     );
+}
 }
 
 /// APFS refuses to create a name that is not valid UTF-8, so the two halves of this case are
@@ -719,6 +815,9 @@ fn cleaner_non_utf8_path_fails_only_its_own_item() {
             }
             self.inner.move_to_trash(path)
         }
+        fn delete_permanently(&self, path: &Path) -> Result<(), PlatformError> {
+            self.inner.delete_permanently(path)
+        }
         fn reveal_in_file_manager(&self, path: &Path) -> Result<(), PlatformError> {
             self.inner.reveal_in_file_manager(path)
         }
@@ -748,7 +847,14 @@ fn cleaner_non_utf8_path_fails_only_its_own_item() {
         non_utf8,
     };
 
-    let report = execute(&plan, &platform, root.path(), Path::new(NO_HOME), false);
+    let report = execute(
+        &plan,
+        &platform,
+        root.path(),
+        Path::new(NO_HOME),
+        real(Disposal::Trash),
+        &mut |_| {},
+    );
 
     let results = outcomes(&report);
     assert_eq!(results[0], &ItemOutcome::Trashed);
@@ -764,18 +870,19 @@ fn cleaner_non_utf8_path_fails_only_its_own_item() {
     assert_eq!(fs::read(&paths[3]).unwrap(), b"junk");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     assert_eq!(
-        fs::read_dir(platform.inner.trash.path()).unwrap().count(),
+        fs::read_dir(platform.inner.taken.path().join("trash"))
+            .unwrap()
+            .count(),
         2
     );
 }
 
-#[test]
-fn cleaner_inspect_only_managed_and_permanent_delete_are_not_executed() {
+both_disposals! {
+fn cleaner_inspect_only_and_managed_are_not_executed(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let strategies = [
         CleanupStrategy::InspectOnly,
         CleanupStrategy::ManagedOperation(ManagedAction::DockerPrune),
-        CleanupStrategy::PermanentDelete,
     ];
     let items: Vec<CleanupItem> = strategies
         .iter()
@@ -795,10 +902,10 @@ fn cleaner_inspect_only_managed_and_permanent_delete_are_not_executed() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
-    assert_eq!(report.results.len(), 3);
+    assert_eq!(report.results.len(), 2);
     for (item, outcome) in &report.results {
         assert!(
             matches!(outcome, ItemOutcome::NotExecuted(reason) if !reason.is_empty()),
@@ -809,9 +916,10 @@ fn cleaner_inspect_only_managed_and_permanent_delete_are_not_executed() {
     }
     assert!(platform.calls.borrow().is_empty());
 }
+}
 
-#[test]
-fn cleaner_item_without_identity_is_skipped() {
+both_disposals! {
+fn cleaner_item_without_identity_is_skipped(disposal: Disposal) {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("unverifiable");
     fs::write(&file, b"keep").unwrap();
@@ -824,11 +932,13 @@ fn cleaner_item_without_identity_is_skipped() {
         &platform,
         root.path(),
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     assert!(skip_reason(&report).contains("cannot verify"));
+    assert!(platform.removals.borrow().is_empty());
     assert!(file.exists());
+}
 }
 
 // --- letter case: macOS volumes are case-insensitive by default ---
@@ -881,16 +991,28 @@ fn item_spelled(spelled: &Path, real: &Path) -> CleanupItem {
 
 /// Runs one item for real (not a dry run) and requires it to be refused before the platform
 /// is asked anything.
-fn assert_refused(item: CleanupItem, allowed_root: &Path, home: &Path) {
-    if let Err(leak) = refused(item, allowed_root, home) {
+fn assert_refused(disposal: Disposal, item: CleanupItem, allowed_root: &Path, home: &Path) {
+    if let Err(leak) = refused(disposal, item, allowed_root, home) {
         panic!("{leak}");
     }
 }
 
-fn refused(item: CleanupItem, allowed_root: &Path, home: &Path) -> Result<(), String> {
+fn refused(
+    disposal: Disposal,
+    item: CleanupItem,
+    allowed_root: &Path,
+    home: &Path,
+) -> Result<(), String> {
     let platform = TestPlatform::new();
     let path = item.path.clone();
-    let report = execute(&plan_of(vec![item]), &platform, allowed_root, home, false);
+    let report = execute(
+        &plan_of(vec![item]),
+        &platform,
+        allowed_root,
+        home,
+        real(disposal),
+        &mut |_| {},
+    );
     let outcome = &report.results[0].1;
     let calls = platform.calls.borrow().len();
     if outcome == &ItemOutcome::Skipped(DENIED_REASON.into()) && calls == 0 {
@@ -900,8 +1022,8 @@ fn refused(item: CleanupItem, allowed_root: &Path, home: &Path) -> Result<(), St
     }
 }
 
-#[test]
-fn cleaner_denylisted_home_folder_spelled_in_another_case_is_skipped() {
+both_disposals! {
+fn cleaner_denylisted_home_folder_spelled_in_another_case_is_skipped(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (tmp, names) = fake_home_with_every_denylisted_folder(&tmp);
     let home = tmp.join("home");
@@ -916,7 +1038,7 @@ fn cleaner_denylisted_home_folder_spelled_in_another_case_is_skipped() {
             let real = home.join(name);
             // Still there for the next spelling even if this one got it moved away.
             fs::create_dir_all(&real).unwrap();
-            leaks.extend(refused(item_spelled(&home.join(&spelling), &real), &home, &home).err());
+            leaks.extend(refused(disposal, item_spelled(&home.join(&spelling), &real), &home, &home).err());
         }
         assert_eq!(
             fs::read(home.join(name).join("keep.txt")).ok(),
@@ -924,6 +1046,7 @@ fn cleaner_denylisted_home_folder_spelled_in_another_case_is_skipped() {
         );
     }
     assert!(leaks.is_empty(), "not refused:\n{}", leaks.join("\n"));
+}
 }
 
 #[test]
@@ -1041,8 +1164,8 @@ fn cleaner_on_disk_name_is_found_by_identity_not_by_the_given_spelling() {
     );
 }
 
-#[test]
-fn cleaner_item_whose_on_disk_name_cannot_be_read_is_skipped() {
+both_disposals! {
+fn cleaner_item_whose_on_disk_name_cannot_be_read_is_skipped(disposal: Disposal) {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1061,7 +1184,7 @@ fn cleaner_item_whose_on_disk_name_cannot_be_read_is_skipped() {
         &platform,
         &tmp,
         Path::new(NO_HOME),
-        false,
+        real(disposal), &mut |_| {},
     );
 
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1073,21 +1196,23 @@ fn cleaner_item_whose_on_disk_name_cannot_be_read_is_skipped() {
     assert!(platform.calls.borrow().is_empty());
     assert!(file.exists());
 }
+}
 
-#[test]
-fn cleaner_home_itself_spelled_in_another_case_is_skipped() {
+both_disposals! {
+fn cleaner_home_itself_spelled_in_another_case_is_skipped(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (tmp, _names) = fake_home_with_every_denylisted_folder(&tmp);
     let home = tmp.join("home");
 
     for spelling in ["HOME", "Home", "hOmE"] {
-        assert_refused(item_spelled(&tmp.join(spelling), &home), &tmp, &home);
+        assert_refused(disposal, item_spelled(&tmp.join(spelling), &home), &tmp, &home);
         assert!(home.join("Documents/keep.txt").exists());
     }
 }
+}
 
-#[test]
-fn cleaner_denylist_holds_when_an_intermediate_component_is_spelled_in_another_case() {
+both_disposals! {
+fn cleaner_denylist_holds_when_an_intermediate_component_is_spelled_in_another_case(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (tmp, names) = fake_home_with_every_denylisted_folder(&tmp);
     let home = tmp.join("home");
@@ -1095,13 +1220,13 @@ fn cleaner_denylist_holds_when_an_intermediate_component_is_spelled_in_another_c
     for name in names {
         let real = home.join(name);
         // Home in another case, the folder as it is on disk.
-        assert_refused(
+        assert_refused(disposal,
             item_spelled(&tmp.join("hOmE").join(name), &real),
             &tmp,
             &home,
         );
         // Home and the folder both in another case.
-        assert_refused(
+        assert_refused(disposal,
             item_spelled(&tmp.join("HOME").join(name.to_lowercase()), &real),
             &tmp,
             &home,
@@ -1114,15 +1239,16 @@ fn cleaner_denylist_holds_when_an_intermediate_component_is_spelled_in_another_c
                 home.join(name.to_lowercase()).join("KEEP.TXT"),
                 tmp.join("Home").join(name.to_lowercase()).join("keep.txt"),
             ] {
-                assert_refused(item_spelled(&spelled, &inside), &tmp, &home);
+                assert_refused(disposal, item_spelled(&spelled, &inside), &tmp, &home);
             }
         }
         assert_eq!(fs::read(real.join("keep.txt")).unwrap(), b"precious");
     }
 }
+}
 
-#[test]
-fn cleaner_denylist_holds_for_spellings_that_lowercasing_does_not_equate() {
+both_disposals! {
+fn cleaner_denylist_holds_for_spellings_that_lowercasing_does_not_equate(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (tmp, _names) = fake_home_with_every_denylisted_folder(&tmp);
     let home = tmp.join("home");
@@ -1139,17 +1265,18 @@ fn cleaner_denylist_holds_for_spellings_that_lowercasing_does_not_equate() {
             spelled.symlink_metadata().is_ok(),
             "this volume does not equate {spelling} with {name}: this test cannot run here"
         );
-        assert_refused(item_spelled(&spelled, &home.join(name)), &home, &home);
-        assert_refused(
+        assert_refused(disposal, item_spelled(&spelled, &home.join(name)), &home, &home);
+        assert_refused(disposal,
             item_spelled(&spelled.join("keep.txt"), &home.join(name).join("keep.txt")),
             &home,
             &home,
         );
     }
 }
+}
 
-#[test]
-fn cleaner_legitimate_item_spelled_in_another_case_is_still_trashed() {
+both_disposals! {
+fn cleaner_legitimate_item_spelled_in_another_case_is_still_removed(disposal: Disposal) {
     let tmp = tempfile::tempdir().unwrap();
     let (tmp, _names) = fake_home_with_every_denylisted_folder(&tmp);
     let home = tmp.join("home");
@@ -1165,15 +1292,218 @@ fn cleaner_legitimate_item_spelled_in_another_case_is_still_trashed() {
         let item = item_spelled(&spelled, &real);
 
         let platform = TestPlatform::new();
-        let dry = execute(&plan_of(vec![item.clone()]), &platform, &tmp, &home, true);
-        assert_eq!(outcomes(&dry), [&ItemOutcome::WouldTrash], "{spelled:?}");
+        let dry = execute(&plan_of(vec![item.clone()]), &platform, &tmp, &home, dry(disposal), &mut |_| {});
+        assert_eq!(outcomes(&dry), [&would(disposal)], "{spelled:?}");
         assert!(real.exists());
 
         let platform = TestPlatform::new();
-        let report = execute(&plan_of(vec![item]), &platform, &tmp, &home, false);
-        assert_eq!(outcomes(&report), [&ItemOutcome::Trashed], "{spelled:?}");
+        let report = execute(&plan_of(vec![item]), &platform, &tmp, &home, RunMode::Real(disposal), &mut |_| {});
+        assert_eq!(outcomes(&report), [&done(disposal)], "{spelled:?}");
         assert!(!real.exists());
         // The platform is asked about the path exactly as the plan spells it.
         assert_eq!(*platform.calls.borrow(), [spelled.clone(), spelled.clone()]);
     }
+}
+}
+
+// --- progress ---
+
+both_disposals! {
+fn cleaner_progress_reports_every_item_in_order_whatever_its_outcome(disposal: Disposal) {
+    let root = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"junk").unwrap();
+            path
+        })
+        .collect();
+    let mut items: Vec<CleanupItem> = paths.iter().map(|path| item_for(path)).collect();
+    for (item, bytes) in items.iter_mut().zip([10, 200, 3000, 40_000]) {
+        item.bytes = bytes;
+    }
+    // b is skipped, c fails, a and d are removed.
+    items[1].risk = RiskLevel::Protected;
+    let mut platform = TestPlatform::new();
+    platform.fail_on = Some(paths[2].clone());
+    let plan = plan_of(items);
+
+    for mode in [dry(disposal), real(disposal)] {
+        let mut seen: Vec<CleanupProgress> = Vec::new();
+        let report = execute(
+            &plan,
+            &platform,
+            root.path(),
+            Path::new(NO_HOME),
+            mode,
+            &mut |progress| {
+                // Called before the item is touched.
+                if let Some(current) = &progress.current {
+                    assert!(current.exists(), "{current:?}");
+                }
+                seen.push(progress)
+            },
+        );
+
+        let expected: Vec<CleanupProgress> = [
+            (0, Some(&paths[0]), 0),
+            (1, Some(&paths[1]), 10),
+            (2, Some(&paths[2]), 210),
+            (3, Some(&paths[3]), 3210),
+            (4, None, 43_210),
+        ]
+        .into_iter()
+        .map(|(done, current, bytes_done)| CleanupProgress {
+            done,
+            total: 4,
+            current: current.cloned(),
+            bytes_done,
+            bytes_total: 43_210,
+        })
+        .collect();
+        assert_eq!(seen, expected);
+        assert!(seen.windows(2).all(|pair| pair[0].done < pair[1].done));
+        let last = seen.last().unwrap();
+        assert_eq!((last.done, last.bytes_done), (last.total, last.bytes_total));
+        if !mode.is_dry_run() {
+            assert_eq!(
+                outcomes(&report),
+                [
+                    &done(disposal),
+                    &ItemOutcome::Skipped("protected item".into()),
+                    &ItemOutcome::Failed("simulated failure".into()),
+                    &done(disposal),
+                ]
+            );
+        }
+    }
+}
+}
+
+#[test]
+fn cleaner_progress_of_an_empty_plan_is_one_closing_call() {
+    let root = tempfile::tempdir().unwrap();
+    let platform = TestPlatform::new();
+    let mut seen = Vec::new();
+    execute(
+        &plan_of(Vec::new()),
+        &platform,
+        root.path(),
+        Path::new(NO_HOME),
+        real(Disposal::Delete),
+        &mut |progress| seen.push(progress),
+    );
+    assert_eq!(
+        seen,
+        [CleanupProgress {
+            done: 0,
+            total: 0,
+            current: None,
+            bytes_done: 0,
+            bytes_total: 0,
+        }]
+    );
+}
+
+// --- the real deletion, through `MacOs`, inside a tempdir ---
+
+/// Runs `plan` with the real platform. Every item has to be inside `root`, a directory made
+/// by `tempfile`, before anything is executed.
+fn execute_for_real(plan: &CleanupPlan, root: &TempDir, mode: RunMode) -> CleanupReport {
+    use crate::platform::macos::MacOs;
+
+    let real_root = root.path().canonicalize().unwrap();
+    for item in &plan.items {
+        assert!(
+            item.path.starts_with(&real_root) && item.path != real_root,
+            "{:?} is not inside the test's own tempdir",
+            item.path
+        );
+    }
+    execute(
+        plan,
+        &MacOs,
+        &real_root,
+        Path::new(NO_HOME),
+        mode,
+        &mut |_| {},
+    )
+}
+
+#[test]
+fn cleaner_real_delete_removes_the_item_for_good_and_a_dry_run_removes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let real_root = root.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("precious"), b"keep").unwrap();
+    let dir = real_root.join("cache");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/blob"), b"junk").unwrap();
+    symlink(outside.path(), dir.join("link-out")).unwrap();
+    let file = real_root.join("file.bin");
+    fs::write(&file, b"junk").unwrap();
+    let kept = real_root.join("kept.txt");
+    fs::write(&kept, b"keep").unwrap();
+    let plan = plan_of(vec![item_for(&dir), item_for(&file)]);
+
+    let dry = execute_for_real(&plan, &root, dry(Disposal::Delete));
+    assert!(dry.dry_run);
+    assert_eq!(dry.disposal, Disposal::Delete);
+    assert_eq!(
+        outcomes(&dry),
+        [&ItemOutcome::WouldDelete, &ItemOutcome::WouldDelete]
+    );
+    assert_eq!(fs::read(dir.join("sub/blob")).unwrap(), b"junk");
+    assert_eq!(fs::read(&file).unwrap(), b"junk");
+
+    let report = execute_for_real(&plan, &root, real(Disposal::Delete));
+    assert!(!report.dry_run);
+    assert_eq!(report.disposal, Disposal::Delete);
+    assert_eq!(
+        outcomes(&report),
+        [&ItemOutcome::Deleted, &ItemOutcome::Deleted]
+    );
+    assert!(dir.symlink_metadata().is_err());
+    assert!(file.symlink_metadata().is_err());
+    assert_eq!(fs::read(&kept).unwrap(), b"keep");
+    assert_eq!(fs::read(outside.path().join("precious")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&real_root).unwrap().count(), 1);
+}
+
+#[test]
+fn cleaner_partly_deleted_item_is_failed_with_that_text_and_the_next_item_is_deleted() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let real_root = root.path().canonicalize().unwrap();
+    let dir = real_root.join("cache");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("free"), b"junk").unwrap();
+    let locked = dir.join("locked");
+    fs::write(&locked, b"locked").unwrap();
+    let next = real_root.join("next");
+    fs::write(&next, b"junk").unwrap();
+    let plan = plan_of(vec![item_for(&dir), item_for(&next)]);
+    let set_flags = |flags: u32| {
+        let path = std::ffi::CString::new(locked.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string.
+        assert_eq!(unsafe { libc::chflags(path.as_ptr(), flags) }, 0);
+    };
+
+    set_flags(libc::UF_IMMUTABLE);
+    let report = execute_for_real(&plan, &root, real(Disposal::Delete));
+    set_flags(0);
+
+    match &report.results[0].1 {
+        ItemOutcome::Failed(reason) => {
+            assert!(reason.contains("partly removed"), "{reason}");
+            assert!(reason.contains("locked"), "{reason}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(report.results[1].1, ItemOutcome::Deleted);
+    assert_eq!(fs::read(&locked).unwrap(), b"locked");
+    assert!(!dir.join("free").exists());
+    assert!(!next.exists());
 }

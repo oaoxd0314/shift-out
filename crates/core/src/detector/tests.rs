@@ -495,13 +495,7 @@ fn detector_builtin_nested_candidates_resolve_sensibly() {
 
 #[test]
 fn detector_path_rule_yields_one_candidate_with_subtree_size() {
-    let rules = parse(&rule(
-        "a",
-        r#"path = "~/Library/A""#,
-        "low",
-        "move_to_trash",
-    ))
-    .unwrap();
+    let rules = parse(&rule("a", r#"path = "~/Library/A""#, "low", "remove")).unwrap();
     let t = tree(&[
         ("/Users/tester/Library/A/x", 3),
         ("/Users/tester/Library/A/y", 4),
@@ -512,7 +506,7 @@ fn detector_path_rule_yields_one_candidate_with_subtree_size() {
     assert_eq!(found[0].rule_id, "a");
     assert_eq!(found[0].rule_name, "Rule a");
     assert_eq!(found[0].side_effect, "side effect a");
-    assert_eq!(found[0].cleanup_strategy, CleanupStrategy::MoveToTrash);
+    assert_eq!(found[0].cleanup_strategy, CleanupStrategy::Remove);
     assert_eq!(t.path_of(found[0].node_id), found[0].path);
 }
 
@@ -522,7 +516,7 @@ fn detector_children_of_yields_one_candidate_per_child_sorted_by_size() {
         "c",
         r#"children_of = "~/Library/Caches""#,
         "low",
-        "move_to_trash",
+        "remove",
     ))
     .unwrap();
     let t = tree(&[
@@ -544,13 +538,8 @@ fn detector_children_of_yields_one_candidate_per_child_sorted_by_size() {
 
 #[test]
 fn detector_missing_or_out_of_tree_paths_do_not_match() {
-    let text = rule("a", r#"path = "~/Library/Missing""#, "low", "move_to_trash")
-        + &rule(
-            "b",
-            r#"children_of = "/Volumes/Other""#,
-            "low",
-            "move_to_trash",
-        );
+    let text = rule("a", r#"path = "~/Library/Missing""#, "low", "remove")
+        + &rule("b", r#"children_of = "/Volumes/Other""#, "low", "remove");
     let rules = parse(&text).unwrap();
     let mut t = tree(&[("/Users/tester/Library/A/x", 3)]);
     assert!(run(&t, &rules).is_empty());
@@ -565,7 +554,7 @@ fn detector_multi_rule_hit_keeps_all_reasons_and_most_conservative_risk() {
         "generic",
         r#"children_of = "~/Library/Caches""#,
         "low",
-        "move_to_trash",
+        "remove",
     ) + &rule(
         "specific",
         r#"path = "~/Library/Caches/tool""#,
@@ -586,13 +575,8 @@ fn detector_multi_rule_hit_keeps_all_reasons_and_most_conservative_risk() {
 
 #[test]
 fn detector_descendant_of_candidate_is_dropped() {
-    let text = rule("parent", r#"path = "~/Library/A""#, "low", "move_to_trash")
-        + &rule(
-            "child",
-            r#"path = "~/Library/A/B/C""#,
-            "low",
-            "move_to_trash",
-        );
+    let text = rule("parent", r#"path = "~/Library/A""#, "low", "remove")
+        + &rule("child", r#"path = "~/Library/A/B/C""#, "low", "remove");
     let rules = parse(&text).unwrap();
     let t = tree(&[("/Users/tester/Library/A/B/C/f", 8)]);
     let found = run(&t, &rules);
@@ -602,12 +586,7 @@ fn detector_descendant_of_candidate_is_dropped() {
     // A managed or inspect-only ancestor also keeps a lower-risk trashable descendant out.
     for strategy in ["inspect_only", "managed\"\nmanaged_action = \"docker_prune"] {
         let text = rule("parent", r#"path = "~/Library/A""#, "medium", strategy)
-            + &rule(
-                "child",
-                r#"path = "~/Library/A/B/C""#,
-                "low",
-                "move_to_trash",
-            );
+            + &rule("child", r#"path = "~/Library/A/B/C""#, "low", "remove");
         let found = run(&t, &parse(&text).unwrap());
         assert_eq!(paths(&found), ["/Users/tester/Library/A"], "{strategy}");
     }
@@ -615,19 +594,9 @@ fn detector_descendant_of_candidate_is_dropped() {
 
 #[test]
 fn detector_riskier_descendant_survives_and_ancestor_is_dropped() {
-    let text = rule("parent", r#"path = "~/Library/A""#, "low", "move_to_trash")
-        + &rule(
-            "child",
-            r#"path = "~/Library/A/B/C""#,
-            "medium",
-            "move_to_trash",
-        )
-        + &rule(
-            "sibling",
-            r#"path = "~/Library/A/other""#,
-            "low",
-            "move_to_trash",
-        );
+    let text = rule("parent", r#"path = "~/Library/A""#, "low", "remove")
+        + &rule("child", r#"path = "~/Library/A/B/C""#, "medium", "remove")
+        + &rule("sibling", r#"path = "~/Library/A/other""#, "low", "remove");
     let t = tree(&[
         ("/Users/tester/Library/A/B/C/f", 8),
         ("/Users/tester/Library/A/other/f", 2),
@@ -648,12 +617,8 @@ fn detector_non_trashable_descendant_survives_trashable_ancestor() {
     let t = tree(&[("/Users/tester/Library/A/B/C/f", 8)]);
     for strategy in ["inspect_only", "managed\"\nmanaged_action = \"docker_prune"] {
         // Same risk: only the strategy protects the descendant.
-        let text = rule(
-            "parent",
-            r#"path = "~/Library/A""#,
-            "medium",
-            "move_to_trash",
-        ) + &rule("child", r#"path = "~/Library/A/B/C""#, "medium", strategy);
+        let text = rule("parent", r#"path = "~/Library/A""#, "medium", "remove")
+            + &rule("child", r#"path = "~/Library/A/B/C""#, "medium", strategy);
         let found = run(&t, &parse(&text).unwrap());
         assert_eq!(paths(&found), ["/Users/tester/Library/A/B/C"], "{strategy}");
         assert_eq!(found[0].rule_id, "child");
@@ -662,18 +627,8 @@ fn detector_non_trashable_descendant_survives_trashable_ancestor() {
 
 #[test]
 fn detector_equal_risk_tie_prefers_non_destructive_strategy() {
-    let trash = rule(
-        "trash",
-        r#"path = "~/Library/A""#,
-        "medium",
-        "move_to_trash",
-    );
-    let trash2 = rule(
-        "trash2",
-        r#"path = "~/Library/A""#,
-        "medium",
-        "move_to_trash",
-    );
+    let trash = rule("trash", r#"path = "~/Library/A""#, "medium", "remove");
+    let trash2 = rule("trash2", r#"path = "~/Library/A""#, "medium", "remove");
     let managed = rule("managed", r#"path = "~/Library/A""#, "medium", "managed").replace(
         "strategy = \"managed\"",
         "strategy = \"managed\"\nmanaged_action = \"docker_prune\"",
@@ -727,7 +682,7 @@ fn detector_rejects_forbidden_targets_at_load() {
         r#"path = "~/Music/Music""#,
         r#"path = "~/Library/../Documents""#,
     ] {
-        let result = parse(&rule("bad-rule", target, "low", "move_to_trash"));
+        let result = parse(&rule("bad-rule", target, "low", "remove"));
         assert!(
             matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
             "{target} was not rejected: {result:?}"
@@ -745,12 +700,12 @@ fn detector_rejects_forbidden_targets_at_load() {
                 format!(r#"children_of = "~/{name}""#),
                 format!(r#"children_of = "~/{name}/x""#),
             ] {
-                let result = parse(&rule("bad-rule", &target, "low", "move_to_trash"));
+                let result = parse(&rule("bad-rule", &target, "low", "remove"));
                 assert!(
                     matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
                     "{target} was not rejected: {result:?}"
                 );
-                let user = load_user(&user_rule("bad-rule", &target, "low", "move_to_trash"));
+                let user = load_user(&user_rule("bad-rule", &target, "low", "remove"));
                 assert!(user.is_err(), "{target} was accepted in the user file");
             }
         }
@@ -759,7 +714,7 @@ fn detector_rejects_forbidden_targets_at_load() {
         r#"children_of = "~/library""#,
         r#"children_of = "~/LIBRARY/""#,
     ] {
-        let result = parse(&rule("bad-rule", target, "low", "move_to_trash"));
+        let result = parse(&rule("bad-rule", target, "low", "remove"));
         assert!(
             matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
             "{target} was not rejected: {result:?}"
@@ -774,7 +729,7 @@ fn detector_rejects_forbidden_targets_at_load() {
         r#"path = "~/Library/Application Support/Documents""#,
     ] {
         assert!(
-            parse(&rule("ok", target, "low", "move_to_trash")).is_ok(),
+            parse(&rule("ok", target, "low", "remove")).is_ok(),
             "{target}"
         );
     }
@@ -786,7 +741,7 @@ fn detector_children_of_exclude_skips_exact_names_and_prefixes() {
         "c",
         "children_of = \"~/Library/Caches\"\nexclude = [\"com.apple.*\", \"pnpm\"]",
         "low",
-        "move_to_trash",
+        "remove",
     ))
     .unwrap();
     let t = tree(&[
@@ -811,7 +766,7 @@ fn detector_children_of_subpath_targets_nested_node_when_present() {
         "c",
         "children_of = \"~/Library/Containers\"\nsubpath = \"Data/Library/Caches\"\nexclude = [\"skip.*\"]",
         "low",
-        "move_to_trash",
+        "remove",
     ))
     .unwrap();
     let t = tree(&[
@@ -841,7 +796,7 @@ fn detector_rejects_bad_exclude_and_subpath() {
             "bad-rule",
             &format!("children_of = \"~/Library/Caches\"\n{extra}"),
             "low",
-            "move_to_trash",
+            "remove",
         ))
     };
     for extra in [
@@ -871,7 +826,7 @@ fn detector_rejects_bad_exclude_and_subpath() {
             "bad-rule",
             &format!("path = \"~/Library/A\"\n{extra}"),
             "low",
-            "move_to_trash",
+            "remove",
         );
         assert!(
             matches!(parse(&text), Err(RuleError::Invalid(_))),
@@ -882,22 +837,14 @@ fn detector_rejects_bad_exclude_and_subpath() {
 
 #[test]
 fn detector_protected_descendant_survives_and_ancestor_is_dropped() {
-    let text = rule(
-        "parent",
-        r#"path = "~/Library/A""#,
-        "medium",
-        "move_to_trash",
-    ) + &rule(
-        "vault",
-        r#"path = "~/Library/A/B/vault""#,
-        "protected",
-        "inspect_only",
-    ) + &rule(
-        "sibling",
-        r#"path = "~/Library/A/other""#,
-        "low",
-        "move_to_trash",
-    );
+    let text = rule("parent", r#"path = "~/Library/A""#, "medium", "remove")
+        + &rule(
+            "vault",
+            r#"path = "~/Library/A/B/vault""#,
+            "protected",
+            "inspect_only",
+        )
+        + &rule("sibling", r#"path = "~/Library/A/other""#, "low", "remove");
     let rules = parse(&text).unwrap();
     let t = tree(&[
         ("/Users/tester/Library/A/B/vault/f", 8),
@@ -916,7 +863,7 @@ fn detector_protected_descendant_survives_and_ancestor_is_dropped() {
 
 #[test]
 fn detector_disabled_rule_is_ignored() {
-    let text = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash")
+    let text = rule("a", r#"path = "~/Library/A""#, "low", "remove")
         .replace("enabled = true", "enabled = false");
     let rules = parse(&text).unwrap();
     assert_eq!(rules.rules.len(), 1);
@@ -926,7 +873,7 @@ fn detector_disabled_rule_is_ignored() {
 
 #[test]
 fn detector_rejects_unknown_field_such_as_command() {
-    let base = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash");
+    let base = rule("a", r#"path = "~/Library/A""#, "low", "remove");
     assert!(parse(&base).is_ok());
     for (section, extra) in [
         ("[rules.cleanup]", "command = \"rm -rf\""),
@@ -944,8 +891,8 @@ fn detector_rejects_unknown_field_such_as_command() {
 
 #[test]
 fn detector_rejects_duplicate_rule_id() {
-    let text = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash")
-        + &rule("a", r#"path = "~/Library/B""#, "low", "move_to_trash");
+    let text = rule("a", r#"path = "~/Library/A""#, "low", "remove")
+        + &rule("a", r#"path = "~/Library/B""#, "low", "remove");
     assert!(matches!(parse(&text), Err(RuleError::Invalid(msg)) if msg.contains("duplicate")));
 }
 
@@ -955,12 +902,12 @@ fn detector_rejects_match_with_both_or_neither_key() {
         "a",
         "path = \"~/Library/A\"\nchildren_of = \"~/Library/B\"",
         "low",
-        "move_to_trash",
+        "remove",
     );
     assert!(matches!(parse(&both), Err(RuleError::Invalid(_))));
-    let neither = rule("a", "", "low", "move_to_trash");
+    let neither = rule("a", "", "low", "remove");
     assert!(matches!(parse(&neither), Err(RuleError::Invalid(_))));
-    let relative = rule("a", r#"path = "Library/A""#, "low", "move_to_trash");
+    let relative = rule("a", r#"path = "Library/A""#, "low", "remove");
     assert!(matches!(parse(&relative), Err(RuleError::Invalid(_))));
 }
 
@@ -978,9 +925,9 @@ fn detector_managed_strategy_requires_matching_action() {
         CleanupStrategy::ManagedOperation(ManagedAction::DockerPrune)
     );
 
-    let stray = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash").replace(
-        "strategy = \"move_to_trash\"",
-        "strategy = \"move_to_trash\"\nmanaged_action = \"docker_prune\"",
+    let stray = rule("a", r#"path = "~/Library/A""#, "low", "remove").replace(
+        "strategy = \"remove\"",
+        "strategy = \"remove\"\nmanaged_action = \"docker_prune\"",
     );
     assert!(matches!(parse(&stray), Err(RuleError::Invalid(_))));
 
@@ -1169,7 +1116,7 @@ fn detector_user_extra_rule_produces_candidates() {
         "my-tool-cache",
         r#"path = "~/.mytool/cache""#,
         "low",
-        "move_to_trash",
+        "remove",
     );
     let (set, warnings) = with_user(&text).unwrap();
     assert!(warnings.is_empty());
@@ -1220,7 +1167,7 @@ fn detector_user_extra_rule_rejects_forbidden_targets() {
         r#"children_of = "~/Library""#,
         r#"children_of = "~/Desktop""#,
     ] {
-        let text = user_rule("bad-rule", target, "low", "move_to_trash");
+        let text = user_rule("bad-rule", target, "low", "remove");
         let result = load_user(&text);
         assert!(
             matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
@@ -1231,12 +1178,7 @@ fn detector_user_extra_rule_rejects_forbidden_targets() {
 
 #[test]
 fn detector_user_extra_rule_id_collision_is_an_error() {
-    let colliding = user_rule(
-        "pnpm-cache",
-        r#"path = "~/.mytool/cache""#,
-        "low",
-        "move_to_trash",
-    );
+    let colliding = user_rule("pnpm-cache", r#"path = "~/.mytool/cache""#, "low", "remove");
     assert!(
         load_user(&colliding).is_ok(),
         "load cannot know built-in ids"
@@ -1245,19 +1187,14 @@ fn detector_user_extra_rule_id_collision_is_an_error() {
         matches!(with_user(&colliding), Err(RuleError::Invalid(msg)) if msg.contains("pnpm-cache"))
     );
 
-    let twice = user_rule("mine", r#"path = "~/.a""#, "low", "move_to_trash")
-        + &user_rule("mine", r#"path = "~/.b""#, "low", "move_to_trash");
+    let twice = user_rule("mine", r#"path = "~/.a""#, "low", "remove")
+        + &user_rule("mine", r#"path = "~/.b""#, "low", "remove");
     assert!(matches!(load_user(&twice), Err(RuleError::Invalid(msg)) if msg.contains("mine")));
 }
 
 #[test]
 fn detector_user_rejects_unknown_keys_and_commands() {
-    let base = user_rule(
-        "mine",
-        r#"path = "~/.mytool/cache""#,
-        "low",
-        "move_to_trash",
-    );
+    let base = user_rule("mine", r#"path = "~/.mytool/cache""#, "low", "remove");
     assert!(load_user(&base).is_ok());
     for (section, extra) in [
         ("[rule.cleanup]", "command = \"rm -rf\""),
@@ -1275,7 +1212,7 @@ fn detector_user_rejects_unknown_keys_and_commands() {
         "command = \"rm -rf ~\"\n",
         "[[rules]]\nid = \"x\"\n",
         "[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\ncommand = \"x\"\n",
-        "[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\nstrategy = \"move_to_trash\"\n",
+        "[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\nstrategy = \"remove\"\n",
         "[[ignore]]\npath = \"~/x\"\ncommand = \"x\"\n",
     ] {
         assert!(
@@ -1512,7 +1449,7 @@ fn detector_poetry_cache_and_virtualenvs_are_separate_candidates() {
         assert_eq!(cache.rule_id, "poetry-cache");
         assert_eq!(cache.risk, RiskLevel::Low);
         assert_eq!(cache.regenerability, Regenerability::Regenerable);
-        assert_eq!(cache.cleanup_strategy, CleanupStrategy::MoveToTrash);
+        assert_eq!(cache.cleanup_strategy, CleanupStrategy::Remove);
         // Nothing that can be trashed contains the environments.
         assert!(!envs.path.starts_with(&cache.path));
         assert!(!cache.path.to_str().unwrap().contains("virtualenvs"));
@@ -1532,14 +1469,14 @@ fn detector_home_dot_directory_rules_match_only_their_target() {
             "npm-npx-cache",
             ".npm/_npx",
             RiskLevel::Medium,
-            CleanupStrategy::MoveToTrash,
+            CleanupStrategy::Remove,
             &[".npm/_logs/a.log", ".npm/_prebuilds/a", ".npmrc"],
         ),
         (
             "uv-cache",
             ".cache/uv",
             RiskLevel::Medium,
-            CleanupStrategy::MoveToTrash,
+            CleanupStrategy::Remove,
             &[
                 ".cache/uvx-other/a",
                 ".cache/some-tool/browser-profile/Cookies",
@@ -1552,7 +1489,7 @@ fn detector_home_dot_directory_rules_match_only_their_target() {
             "puppeteer-browsers",
             ".cache/puppeteer",
             RiskLevel::Medium,
-            CleanupStrategy::MoveToTrash,
+            CleanupStrategy::Remove,
             &[".cache/puppeteer-profile/a", ".cache/gh/a"],
         ),
         (
@@ -1656,7 +1593,7 @@ path = "~/Library/Caches/JetBrains"
         "mine-children",
         "children_of = \"~/.mytool\"\nexclude = [\"keep*\"]\nsubpath = \"cache\"",
         "medium",
-        "move_to_trash",
+        "remove",
     ) + &user_rule("mine-managed", r#"path = "~/.other""#, "low", "managed").replace(
         "strategy = \"managed\"",
         "strategy = \"managed\"\nmanaged_action = \"docker_prune\"",
@@ -1704,12 +1641,7 @@ fn detector_user_list_reports_default_and_effective_risk() {
     );
 
     let text = String::from("[[override]]\nrule = \"pnpm-cache\"\nrisk = \"high\"\n")
-        + &user_rule(
-            "mine",
-            r#"path = "~/.mytool/cache""#,
-            "medium",
-            "move_to_trash",
-        );
+        + &user_rule("mine", r#"path = "~/.mytool/cache""#, "medium", "remove");
     let (set, _) = with_user(&text).unwrap();
     let list = set.list();
     assert_eq!(list.len(), plain.len() + 1);
@@ -1728,6 +1660,7 @@ fn detector_user_list_reports_default_and_effective_risk() {
             category: JunkCategory::Cache,
             default_risk: RiskLevel::Medium,
             risk: RiskLevel::Medium,
+            strategy: CleanupStrategy::Remove,
             user_defined: true,
         }
     );
@@ -1764,7 +1697,7 @@ fn detector_absolute_target_in_a_forbidden_location_yields_nothing() {
         (r#"children_of = "/Users/tester""#, true),
         (r#"children_of = "/Users/tester/Library""#, true),
     ] {
-        let rules = parse(&rule("absolute", target, "low", "move_to_trash")).unwrap();
+        let rules = parse(&rule("absolute", target, "low", "remove")).unwrap();
         let written = match &rules.rules[0].target {
             Match::Path(path) => path,
             Match::ChildrenOf { dir, .. } => dir,
@@ -1797,7 +1730,7 @@ fn detector_absolute_target_in_a_forbidden_location_yields_nothing() {
 
     // A rule that reaches into home from above yields nothing at home or in a personal folder.
     let reaching = |target: &str| {
-        let rules = parse(&rule("reaching", target, "low", "move_to_trash")).unwrap();
+        let rules = parse(&rule("reaching", target, "low", "remove")).unwrap();
         run(&t, &rules)
             .into_iter()
             .map(|c| c.path)
@@ -1834,7 +1767,7 @@ fn detector_absolute_target_in_a_forbidden_location_yields_nothing() {
             "/Users/other/Documents/z",
         ),
     ] {
-        let rules = parse(&rule("fine", target, "low", "move_to_trash")).unwrap();
+        let rules = parse(&rule("fine", target, "low", "remove")).unwrap();
         assert_eq!(paths(&run(&t, &rules)), [expected], "{target}");
     }
 }
@@ -1861,7 +1794,7 @@ fn detector_forbidden_location_is_recognised_through_symlinked_spellings() {
             (&format!("{alias}/Work/x"), 5),
         ]);
         let found = |target: String| {
-            let rules = parse(&rule("absolute", &target, "low", "move_to_trash")).unwrap();
+            let rules = parse(&rule("absolute", &target, "low", "remove")).unwrap();
             let found = detect(&t, &rules, Path::new(given));
             paths(&found)
                 .into_iter()
@@ -1882,5 +1815,63 @@ fn detector_forbidden_location_is_recognised_through_symlinked_spellings() {
             found(format!(r#"path = "{written}/Library/Caches/app""#)),
             [format!("{written}/Library/Caches/app")]
         );
+    }
+}
+
+// --- strategy ids ---
+
+#[test]
+fn detector_builtin_rules_use_the_remove_strategy_id() {
+    for (path, text) in BUILTIN {
+        assert!(!text.contains("move_to_trash"), "{path}");
+        assert!(!text.contains("permanent_delete"), "{path}");
+    }
+    let rules = RuleSet::builtin().unwrap();
+    assert_eq!(rules.rules.len(), 48);
+    let removable = |rule: &&Rule| rule.strategy == CleanupStrategy::Remove;
+    assert_eq!(rules.rules.iter().filter(removable).count(), 34);
+}
+
+#[test]
+fn detector_reads_the_move_to_trash_id_as_remove_and_writes_remove() {
+    let builtin_format = rule("old", r#"path = "~/Library/A""#, "low", "move_to_trash");
+    let rules = parse(&builtin_format).unwrap();
+    assert_eq!(rules.rules[0].strategy, CleanupStrategy::Remove);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.local.toml");
+    let text = user_rule("mine", r#"path = "~/.mine""#, "low", "move_to_trash");
+    std::fs::write(&path, &text).unwrap();
+    let user = UserRules::load(&path).unwrap();
+    let (set, warnings) = RuleSet::builtin().unwrap().with_user(&user).unwrap();
+    assert!(warnings.is_empty());
+    let mine = set.rules.iter().find(|rule| rule.id == "mine").unwrap();
+    assert_eq!(mine.strategy, CleanupStrategy::Remove);
+
+    user.save(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("strategy = \"remove\""), "{saved}");
+    assert!(!saved.contains("move_to_trash"), "{saved}");
+    assert_eq!(UserRules::load(&path).unwrap(), user);
+}
+
+#[test]
+fn detector_rejects_the_permanent_delete_id_and_names_remove() {
+    let builtin_format = rule("gone", r#"path = "~/Library/A""#, "low", "permanent_delete");
+    let user_format = user_rule("gone", r#"path = "~/.gone""#, "low", "permanent_delete");
+    for result in [
+        parse(&builtin_format).map(|_| ()),
+        load_user(&user_format).map(|_| ()),
+    ] {
+        match result {
+            Err(RuleError::Invalid(message)) => {
+                assert!(
+                    message.starts_with("gone: `permanent_delete` is not"),
+                    "{message}"
+                );
+                assert!(message.contains("use `remove`"), "{message}");
+            }
+            other => panic!("expected the rule to be rejected, got {other:?}"),
+        }
     }
 }

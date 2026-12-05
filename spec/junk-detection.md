@@ -27,7 +27,7 @@
 | `assessment.risk` | `low`、`medium`、`high`、`protected` |
 | `assessment.regenerability` | `regenerable`、`conditional`、`not_regenerable`、`unknown` |
 | `assessment.reason`、`assessment.side_effect` | 顯示給使用者的理由與副作用 |
-| `cleanup.strategy` | `move_to_trash`、`managed`、`inspect_only`、`permanent_delete` |
+| `cleanup.strategy` | `remove`、`managed`、`inspect_only` |
 | `cleanup.managed_action` | 只在 `strategy = "managed"` 時出現，而且必須出現 |
 | `cleanup.requires_confirmation` | 布林值 |
 
@@ -61,7 +61,7 @@ reason = "Per-app cache folder in ~/Library/Caches"
 side_effect = "Quit the app first; it rebuilds its cache on next launch, which may be slower"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 ```
 
@@ -84,9 +84,17 @@ reason = "Cache folder inside a sandboxed app's container"
 side_effect = "Quit the app first; it rebuilds its cache on next launch"
 
 [rules.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 ```
+
+處理方式的三個 id：
+
+- `remove`：這個項目可以用移除它的檔案來清。移除是永久刪除還是移到垃圾桶，由執行清除時的 disposal 決定（見 [cleanup.md](cleanup.md)），規則不指定。
+- `managed`：要用該工具自己的指令清，程式只列出、不執行。
+- `inspect_only`：只列出給使用者看，永遠不清。
+
+內建規則檔與使用者規則檔裡寫成 `move_to_trash` 的處理方式也會被讀成 `remove`；存檔時一律寫 `remove`。`permanent_delete` 不是處理方式，是載入錯誤，訊息指出該用 `remove`。CLI 的 `junk --json` 與 `rules --json` 輸出的 `cleanup_strategy` 是 `remove`、`inspect_only` 或 `managed:<action>`。
 
 規則檔只能宣告比對條件與評估結果，不能帶 shell 指令。需要呼叫外部工具的清理只能指名程式內建的 managed action（`docker_prune`、`simctl_delete_unavailable`、`tmutil_delete_local_snapshots`、`pnpm_store_prune`、`npm_cache_clean`、`empty_trash`）。
 
@@ -128,8 +136,7 @@ pub enum Regenerability {
 }
 
 pub enum CleanupStrategy {
-    MoveToTrash,
-    PermanentDelete,
+    Remove,
     ManagedOperation(ManagedAction),
     InspectOnly,
 }
@@ -150,81 +157,81 @@ pub enum CleanupStrategy {
 
 風險之外還有兩個條件決定一個候選項目能不能被清：
 
-- **處理方式**：兩個 client 都只會選 `move_to_trash` 的項目。`managed`、`inspect_only`、`permanent_delete` 的項目會列出來，但不會被選取，Cleanup Engine 也不執行它們（見 [cleanup.md](cleanup.md)）。內建的 High 規則全部是 `inspect_only`。
+- **處理方式**：兩個 client 都只會選 `remove` 的項目。`managed`、`inspect_only` 的項目會列出來，但不會被選取，Cleanup Engine 也不執行它們（見 [cleanup.md](cleanup.md)）。內建的 High 規則全部是 `inspect_only`。
 - **可否重建**：CLI 的 `clean` 永遠不選 `not_regenerable` 的項目。Desktop 允許勾選 Low 或 Medium 的 `not_regenerable` 項目，但不會預設勾選。
 
 Protected 的項目不論從哪裡來，Cleanup Engine 一律拒絕。
 
 ## 規則衝突
 
-- **同一個節點被多條規則命中**：風險最高的規則勝出；風險相同時取較不具破壞性的處理方式（Inspect > Managed > Trash），再相同取載入順序在前的。所有命中的理由都保留。
-- **祖先與子孫同時是候選項目**：祖先勝出、子孫丟掉，容量不重複計算。例外：子孫的風險比祖先高，或子孫的處理方式不是 Trash 而祖先是 Trash，這時丟掉祖先、保留子孫。
+- **同一個節點被多條規則命中**：風險最高的規則勝出；風險相同時取較不具破壞性的處理方式（Inspect > Managed > Remove），再相同取載入順序在前的。所有命中的理由都保留。
+- **祖先與子孫同時是候選項目**：祖先勝出、子孫丟掉，容量不重複計算。例外：子孫的風險比祖先高，或子孫的處理方式不是 Remove 而祖先是 Remove，這時丟掉祖先、保留子孫。
 - 結果中每個節點最多一個候選項目，候選項目之間不互相包含。
 
-例外那條會讓祖先整筆消失，連帶它底下可以清的部分也不列出。內建規則用 `exclude` 避開這個情況，不讓可清的祖先與不可清的子孫同時成為候選項目：`app-caches` 排除 `pypoetry`，改由 `poetry-cache` 把 `~/Library/Caches/pypoetry` 底下除了 `virtualenvs` 以外的子項目（`cache`、`artifacts`）各自列為 Low 的 Trash 項目，`virtualenvs` 則是 High 的 `poetry-virtualenvs`。`pypoetry` 本身不是候選項目，所以沒有任何可以移到垃圾桶的項目包含 `virtualenvs`。
+例外那條會讓祖先整筆消失，連帶它底下可以清的部分也不列出。內建規則用 `exclude` 避開這個情況，不讓可清的祖先與不可清的子孫同時成為候選項目：`app-caches` 排除 `pypoetry`，改由 `poetry-cache` 把 `~/Library/Caches/pypoetry` 底下除了 `virtualenvs` 以外的子項目（`cache`、`artifacts`）各自列為 Low 的 Remove 項目，`virtualenvs` 則是 High 的 `poetry-virtualenvs`。`pypoetry` 本身不是候選項目，所以沒有任何可以被移除的項目包含 `virtualenvs`。
 
 ## 內建規則
 
 `rules/` 的內容：`macos.toml` 15 條、`developer.toml` 33 條，共 48 條，全部是 `enabled = true`、`requires_confirmation = true`。下表依檔案內的順序，也就是載入順序（`macos.toml` 先）。
 
-欄位說明：「風險」是規則原本的風險；「可否重建」是 `regenerability` 的值；「處理方式」的 Trash 是 `move_to_trash`，Managed 是 `managed`（括號內是 managed action），Inspect 是 `inspect_only`。
+欄位說明：「風險」是規則原本的風險；「可否重建」是 `regenerability` 的值；「處理方式」的 Remove 是 `remove`，Managed 是 `managed`（括號內是 managed action），Inspect 是 `inspect_only`。
 
 ### macOS（`rules/macos.toml`）
 
 | Rule id | 名稱 | 類別 | 位置 | 風險 | 可否重建 | 處理方式 |
 |---|---|---|---|---|---|---|
-| `app-caches` | App Caches | `cache` | `~/Library/Caches` 的每個直接子項目（排除 `com.apple.*`、`pnpm`、`Homebrew`、`go-build`、`Yarn`、`CocoaPods`、`pypoetry`） | Low | `regenerable` | Trash |
-| `user-logs` | User Logs | `logs` | `~/Library/Logs` 的每個直接子項目（排除 `com.apple.*`、`CoreSimulator`） | Medium | `not_regenerable` | Trash |
-| `system-logs` | System-wide Logs | `logs` | `/Library/Logs` 的每個直接子項目（排除 `com.apple.*`） | Medium | `not_regenerable` | Trash |
+| `app-caches` | App Caches | `cache` | `~/Library/Caches` 的每個直接子項目（排除 `com.apple.*`、`pnpm`、`Homebrew`、`go-build`、`Yarn`、`CocoaPods`、`pypoetry`） | Low | `regenerable` | Remove |
+| `user-logs` | User Logs | `logs` | `~/Library/Logs` 的每個直接子項目（排除 `com.apple.*`、`CoreSimulator`） | Medium | `not_regenerable` | Remove |
+| `system-logs` | System-wide Logs | `logs` | `/Library/Logs` 的每個直接子項目（排除 `com.apple.*`） | Medium | `not_regenerable` | Remove |
 | `user-trash` | Trash | `trash` | `~/.Trash` | Low | `not_regenerable` | Managed（`empty_trash`） |
 | `ios-device-backups` | iOS Device Backups | `backup` | `~/Library/Application Support/MobileSync/Backup` | High | `not_regenerable` | Inspect |
 | `vm-swap-sleepimage` | Swap and Sleep Image | `system` | `/private/var/vm` | Protected | `regenerable` | Inspect |
 | `system-temp-folders` | System Temporary Folders | `system` | `/private/var/folders` | Protected | `conditional` | Inspect |
-| `spotify-cache` | Spotify Cache | `cache` | `~/Library/Caches/com.spotify.client` | Medium | `conditional` | Trash |
-| `sandboxed-app-caches` | Sandboxed App Caches | `cache` | `~/Library/Containers/<子項目>/Data/Library/Caches`（排除 `com.apple.*`） | Low | `regenerable` | Trash |
-| `app-support-cache` | App Web Cache | `cache` | `~/Library/Application Support/<子項目>/Cache` | Low | `regenerable` | Trash |
-| `app-support-code-cache` | App Code Cache | `cache` | `~/Library/Application Support/<子項目>/Code Cache` | Low | `regenerable` | Trash |
-| `app-support-gpu-cache` | App GPU Cache | `cache` | `~/Library/Application Support/<子項目>/GPUCache` | Low | `regenerable` | Trash |
-| `app-support-cached-data` | App Cached Data | `cache` | `~/Library/Application Support/<子項目>/CachedData` | Low | `regenerable` | Trash |
-| `app-support-service-worker-cache` | App Service Worker Cache | `cache` | `~/Library/Application Support/<子項目>/Service Worker/CacheStorage` | Low | `regenerable` | Trash |
-| `ios-software-updates` | iOS Software Update Installers | `cache` | `~/Library/iTunes/iPhone Software Updates` | Low | `regenerable` | Trash |
+| `spotify-cache` | Spotify Cache | `cache` | `~/Library/Caches/com.spotify.client` | Medium | `conditional` | Remove |
+| `sandboxed-app-caches` | Sandboxed App Caches | `cache` | `~/Library/Containers/<子項目>/Data/Library/Caches`（排除 `com.apple.*`） | Low | `regenerable` | Remove |
+| `app-support-cache` | App Web Cache | `cache` | `~/Library/Application Support/<子項目>/Cache` | Low | `regenerable` | Remove |
+| `app-support-code-cache` | App Code Cache | `cache` | `~/Library/Application Support/<子項目>/Code Cache` | Low | `regenerable` | Remove |
+| `app-support-gpu-cache` | App GPU Cache | `cache` | `~/Library/Application Support/<子項目>/GPUCache` | Low | `regenerable` | Remove |
+| `app-support-cached-data` | App Cached Data | `cache` | `~/Library/Application Support/<子項目>/CachedData` | Low | `regenerable` | Remove |
+| `app-support-service-worker-cache` | App Service Worker Cache | `cache` | `~/Library/Application Support/<子項目>/Service Worker/CacheStorage` | Low | `regenerable` | Remove |
+| `ios-software-updates` | iOS Software Update Installers | `cache` | `~/Library/iTunes/iPhone Software Updates` | Low | `regenerable` | Remove |
 
 ### Developer（`rules/developer.toml`）
 
 | Rule id | 名稱 | 類別 | 位置 | 風險 | 可否重建 | 處理方式 |
 |---|---|---|---|---|---|---|
-| `xcode-derived-data` | Xcode Derived Data | `developer` | `~/Library/Developer/Xcode/DerivedData` | Medium | `regenerable` | Trash |
-| `xcode-ios-device-support` | Xcode iOS Device Support | `developer` | `~/Library/Developer/Xcode/iOS DeviceSupport` | Medium | `regenerable` | Trash |
+| `xcode-derived-data` | Xcode Derived Data | `developer` | `~/Library/Developer/Xcode/DerivedData` | Medium | `regenerable` | Remove |
+| `xcode-ios-device-support` | Xcode iOS Device Support | `developer` | `~/Library/Developer/Xcode/iOS DeviceSupport` | Medium | `regenerable` | Remove |
 | `xcode-archives` | Xcode Archives | `developer` | `~/Library/Developer/Xcode/Archives` | High | `not_regenerable` | Inspect |
 | `core-simulator` | Simulator Data | `developer` | `~/Library/Developer/CoreSimulator/Devices` | Medium | `conditional` | Managed（`simctl_delete_unavailable`） |
 | `docker-desktop-data` | Docker Desktop Data | `developer` | `~/Library/Containers/com.docker.docker` | Medium | `conditional` | Managed（`docker_prune`） |
 | `pnpm-store` | pnpm Store | `developer` | `~/Library/pnpm/store` | Medium | `regenerable` | Managed（`pnpm_store_prune`） |
 | `pnpm-store-xdg` | pnpm Store (XDG location) | `developer` | `~/.local/share/pnpm/store` | Medium | `regenerable` | Managed（`pnpm_store_prune`） |
 | `npm-cache` | npm Cache | `developer` | `~/.npm/_cacache` | Medium | `regenerable` | Managed（`npm_cache_clean`） |
-| `cargo-registry` | Cargo Registry Cache | `developer` | `~/.cargo/registry` | Medium | `regenerable` | Trash |
-| `pip-cache` | pip Cache | `developer` | `~/Library/Caches/pip` | Medium | `regenerable` | Trash |
-| `playwright-browsers` | Playwright Browsers | `developer` | `~/Library/Caches/ms-playwright` | Medium | `regenerable` | Trash |
-| `core-simulator-caches` | Simulator Caches | `developer` | `~/Library/Developer/CoreSimulator/Caches` | Low | `regenerable` | Trash |
-| `core-simulator-logs` | Simulator Logs | `logs` | `~/Library/Logs/CoreSimulator` | Low | `regenerable` | Trash |
-| `xcode-ios-device-logs` | Xcode iOS Device Logs | `developer` | `~/Library/Developer/Xcode/iOS Device Logs` | Medium | `not_regenerable` | Trash |
-| `pnpm-cache` | pnpm Metadata Cache | `developer` | `~/Library/Caches/pnpm` | Low | `regenerable` | Trash |
+| `cargo-registry` | Cargo Registry Cache | `developer` | `~/.cargo/registry` | Medium | `regenerable` | Remove |
+| `pip-cache` | pip Cache | `developer` | `~/Library/Caches/pip` | Medium | `regenerable` | Remove |
+| `playwright-browsers` | Playwright Browsers | `developer` | `~/Library/Caches/ms-playwright` | Medium | `regenerable` | Remove |
+| `core-simulator-caches` | Simulator Caches | `developer` | `~/Library/Developer/CoreSimulator/Caches` | Low | `regenerable` | Remove |
+| `core-simulator-logs` | Simulator Logs | `logs` | `~/Library/Logs/CoreSimulator` | Low | `regenerable` | Remove |
+| `xcode-ios-device-logs` | Xcode iOS Device Logs | `developer` | `~/Library/Developer/Xcode/iOS Device Logs` | Medium | `not_regenerable` | Remove |
+| `pnpm-cache` | pnpm Metadata Cache | `developer` | `~/Library/Caches/pnpm` | Low | `regenerable` | Remove |
 | `poetry-virtualenvs` | Poetry Virtualenvs | `developer` | `~/Library/Caches/pypoetry/virtualenvs` | High | `conditional` | Inspect |
-| `poetry-cache` | Poetry Cache | `developer` | `~/Library/Caches/pypoetry` 的每個直接子項目（排除 `virtualenvs`） | Low | `regenerable` | Trash |
-| `homebrew-cache` | Homebrew Downloads | `developer` | `~/Library/Caches/Homebrew` | Low | `regenerable` | Trash |
-| `go-build-cache` | Go Build Cache | `developer` | `~/Library/Caches/go-build` | Low | `regenerable` | Trash |
-| `yarn-cache` | Yarn Cache | `developer` | `~/Library/Caches/Yarn` | Low | `regenerable` | Trash |
-| `cocoapods-cache` | CocoaPods Cache | `developer` | `~/Library/Caches/CocoaPods` | Low | `regenerable` | Trash |
-| `go-module-cache` | Go Module Cache | `developer` | `~/go/pkg/mod` | Medium | `regenerable` | Trash |
-| `gradle-caches` | Gradle Caches | `developer` | `~/.gradle/caches` | Medium | `regenerable` | Trash |
-| `maven-repository` | Maven Local Repository | `developer` | `~/.m2/repository` | Medium | `conditional` | Trash |
-| `bun-install-cache` | Bun Install Cache | `developer` | `~/.bun/install/cache` | Medium | `regenerable` | Trash |
-| `huggingface-cache` | Hugging Face Cache | `developer` | `~/.cache/huggingface` | Medium | `regenerable` | Trash |
+| `poetry-cache` | Poetry Cache | `developer` | `~/Library/Caches/pypoetry` 的每個直接子項目（排除 `virtualenvs`） | Low | `regenerable` | Remove |
+| `homebrew-cache` | Homebrew Downloads | `developer` | `~/Library/Caches/Homebrew` | Low | `regenerable` | Remove |
+| `go-build-cache` | Go Build Cache | `developer` | `~/Library/Caches/go-build` | Low | `regenerable` | Remove |
+| `yarn-cache` | Yarn Cache | `developer` | `~/Library/Caches/Yarn` | Low | `regenerable` | Remove |
+| `cocoapods-cache` | CocoaPods Cache | `developer` | `~/Library/Caches/CocoaPods` | Low | `regenerable` | Remove |
+| `go-module-cache` | Go Module Cache | `developer` | `~/go/pkg/mod` | Medium | `regenerable` | Remove |
+| `gradle-caches` | Gradle Caches | `developer` | `~/.gradle/caches` | Medium | `regenerable` | Remove |
+| `maven-repository` | Maven Local Repository | `developer` | `~/.m2/repository` | Medium | `conditional` | Remove |
+| `bun-install-cache` | Bun Install Cache | `developer` | `~/.bun/install/cache` | Medium | `regenerable` | Remove |
+| `huggingface-cache` | Hugging Face Cache | `developer` | `~/.cache/huggingface` | Medium | `regenerable` | Remove |
 | `ollama-models` | Ollama Models | `developer` | `~/.ollama/models` | High | `conditional` | Inspect |
 | `android-avd` | Android Virtual Devices | `developer` | `~/.android/avd` | High | `not_regenerable` | Inspect |
-| `android-cache` | Android SDK Cache | `developer` | `~/.android/cache` | Low | `regenerable` | Trash |
-| `npm-npx-cache` | npx Cache | `developer` | `~/.npm/_npx` | Medium | `regenerable` | Trash |
-| `uv-cache` | uv Cache | `developer` | `~/.cache/uv` | Medium | `regenerable` | Trash |
-| `puppeteer-browsers` | Puppeteer Browsers | `developer` | `~/.cache/puppeteer` | Medium | `regenerable` | Trash |
+| `android-cache` | Android SDK Cache | `developer` | `~/.android/cache` | Low | `regenerable` | Remove |
+| `npm-npx-cache` | npx Cache | `developer` | `~/.npm/_npx` | Medium | `regenerable` | Remove |
+| `uv-cache` | uv Cache | `developer` | `~/.cache/uv` | Medium | `regenerable` | Remove |
+| `puppeteer-browsers` | Puppeteer Browsers | `developer` | `~/.cache/puppeteer` | Medium | `regenerable` | Remove |
 | `lmstudio-models` | LM Studio Models | `developer` | `~/.lmstudio/models` | High | `conditional` | Inspect |
 
 ## 使用者規則檔（`rules.local.toml`）
@@ -260,7 +267,7 @@ reason = "Cache of my own tool"
 side_effect = "Rebuilt on next run"
 
 [rule.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 ```
 

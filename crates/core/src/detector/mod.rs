@@ -43,6 +43,7 @@ pub struct RuleInfo {
     pub category: JunkCategory,
     pub default_risk: RiskLevel,
     pub risk: RiskLevel,
+    pub strategy: CleanupStrategy,
     pub user_defined: bool,
 }
 
@@ -160,7 +161,11 @@ struct RawCleanup {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RawStrategy {
-    MoveToTrash,
+    /// `move_to_trash` is the id rule files use when they predate the choice of disposal per
+    /// run. It is read and never written.
+    #[serde(alias = "move_to_trash")]
+    Remove,
+    /// Read only to be rejected with a message that names `remove`.
     PermanentDelete,
     Managed,
     InspectOnly,
@@ -240,6 +245,7 @@ impl RuleSet {
                 category: rule.category,
                 default_risk: rule.default_risk,
                 risk: rule.risk,
+                strategy: rule.strategy,
                 user_defined: rule.user_defined,
             })
             .collect()
@@ -272,8 +278,14 @@ fn convert(raw: RawRule) -> Result<Rule, RuleError> {
                 "`managed_action` is only valid with strategy `managed`",
             ));
         }
-        (RawStrategy::MoveToTrash, None) => CleanupStrategy::MoveToTrash,
-        (RawStrategy::PermanentDelete, None) => CleanupStrategy::PermanentDelete,
+        (RawStrategy::Remove, None) => CleanupStrategy::Remove,
+        (RawStrategy::PermanentDelete, None) => {
+            return Err(invalid(
+                "`permanent_delete` is not a cleanup strategy; use `remove`: whether removed \
+                 items are deleted permanently or moved to the Trash is chosen when cleaning, \
+                 not by the rule",
+            ));
+        }
         (RawStrategy::InspectOnly, None) => CleanupStrategy::InspectOnly,
     };
 
@@ -406,7 +418,7 @@ fn caution(strategy: CleanupStrategy) -> u8 {
     match strategy {
         CleanupStrategy::InspectOnly => 2,
         CleanupStrategy::ManagedOperation(_) => 1,
-        CleanupStrategy::MoveToTrash | CleanupStrategy::PermanentDelete => 0,
+        CleanupStrategy::Remove => 0,
     }
 }
 

@@ -6,12 +6,12 @@
 
 <p align="center"><a href="README.md">English</a> | <a href="README.zh-TW.md">繁體中文</a></p>
 
-找出並清掉佔滿 macOS System Data 的東西。shift-out 掃描你的 home 目錄，列出可以重新產生的快取、紀錄檔與開發工具資料，動手前會先告訴你每一項的理由、風險與副作用。它有 CLI（`shift-out`）與桌面版（`Shift Out.app`）兩個介面，共用同一套引擎。
+找出並清掉佔滿 macOS System Data 的東西。shift-out 掃描你的 home 目錄，列出可以重新產生的快取、紀錄檔與開發工具資料，移除任何東西前會先告訴你每一項的理由、風險與副作用。它有 CLI（`shift-out`）與桌面版（`Shift Out.app`）兩個介面，共用同一套引擎。
 
 ## 重點
 
 - 預設是 dry run，在你確認前什麼都不會變。
-- 清除是把項目移到垃圾桶，清空垃圾桶之後空間才會釋放。
+- CLI 的清除是永久刪除，空間立即釋放。加上 `--trash` 則移到垃圾桶，清空垃圾桶後空間才會釋放。桌面版的清除是移到垃圾桶。
 - 不碰專案資料夾（`node_modules`、`target`、build output），也不碰 `~/Documents`、`~/Desktop`、`~/Downloads`、`~/Pictures`、`~/Movies`、`~/Music`。
 - 需要用工具自己的指令清理的項目（Docker、pnpm store、模擬器）只會列出來並附上該執行的指令，不會被清除。
 - 全部在本機執行，路徑與掃描結果都不會離開你的 Mac。
@@ -36,11 +36,12 @@ shift-out scan ~/Library --top 10                                      # where t
 shift-out scan --exclude-category documents --top 5                    # the home folder, not counting Documents
 shift-out junk ~/Library --risk low,medium --min-size 500MB            # list candidates
 shift-out clean ~/Library --risk low,medium --min-size 1GB             # dry run
-shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and clean, asks for `yes`
+shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and delete for good, asks for `yes`
+shift-out clean ~/Library --execute --trash                            # move to the Trash instead of deleting
 shift-out history                                                      # past cleanup runs
 ```
 
-`scan` 與 `junk` 是唯讀的，`clean` 沒有 `--execute` 就是 dry run。路徑預設是 home 目錄，`clean` 不會動到它以外的任何東西。完整清單請看 `shift-out --help` 與 `shift-out <COMMAND> --help`，裡面也有全域旗標 `--home`、`--db`、`--rules`。
+`scan` 與 `junk` 是唯讀的，`clean` 沒有 `--execute` 就是 dry run。`clean --execute` 是永久刪除：項目不會進垃圾桶，也無法復原，要你輸入 `yes` 的提示會寫明這一點。加上 `--trash` 則是移到垃圾桶，清空垃圾桶前空間不會釋放。`history` 會顯示每次執行用的是哪一種。路徑預設是 home 目錄，`clean` 不會動到它以外的任何東西。完整清單請看 `shift-out --help` 與 `shift-out <COMMAND> --help`，裡面也有全域旗標 `--home`、`--db`、`--rules`。
 
 | 旗標 | 適用指令 | 意思 | 預設 |
 |---|---|---|---|
@@ -51,7 +52,8 @@ shift-out history                                                      # past cl
 | `--risk <LEVELS>` | `junk`、`clean` | 逗號分隔：`low`、`medium`、`high` | `junk`：全部等級；`clean`：`low` |
 | `--min-size <SIZE>` | `junk`、`clean` | bytes，或數字加 `KB`、`MB`、`GB`、`TB`（十進位，例如 `1.5GB`） | 不限 |
 | `--rule <ID>` | `junk`、`clean` | 只要這個規則 id，可重複指定 | 全部規則 |
-| `--execute` | `clean` | 輸入 `yes` 之後把項目移到垃圾桶 | dry run |
+| `--execute` | `clean` | 輸入 `yes` 之後把項目永久刪除 | dry run |
+| `--trash` | `clean` | 把項目移到垃圾桶，不刪除；清空垃圾桶前空間不會釋放 | 永久刪除 |
 | `--yes` | `clean` | 搭配 `--execute`：跳過確認，給 script 用 | 關 |
 
 ## 規則檔
@@ -82,7 +84,7 @@ regenerability = "regenerable"
 reason = "Cache of my own tool"
 side_effect = "Rebuilt on next run"
 [rule.cleanup]
-strategy = "move_to_trash"
+strategy = "remove"
 requires_confirmation = true
 ```
 
@@ -111,10 +113,11 @@ Sidebar 有四個畫面：Disk Analyzer、Junk Inspector、History、Settings。
 
 ## 安全
 
-- 每個項目在移動前都會再檢查一次：還存在、是同一個檔案、仍在掃描的資料夾內、不是 symlink。任何一項不符就跳過並回報。
+- 每個項目在被移除前都會再檢查一次，不論是永久刪除還是移到垃圾桶：還存在、是同一個檔案、仍在掃描的資料夾內、不是 symlink。任何一項不符就跳過並回報。
 - 寫死的 denylist 不能被任何規則覆蓋：`/`、`/Users`、`/System`、`/usr`、`/bin`、`/sbin`、`/Applications`、home 目錄本身、`~/Library` 本身，以及「重點」列出的六個使用者資料夾。
 - 規則是宣告式的。規則檔不能執行指令，shift-out 也不會要求 root。
-- `clean` 不會選到 protected 的項目、無法重新產生的項目，以及清除方式不是移到垃圾桶的項目。
+- `clean` 不會選到 protected 的項目、無法重新產生的項目，以及清除方式不是移除檔案的項目（由工具自己管理的，以及只列出供檢視的）。
+- 刪除不會跟隨 symlink，也不會離開項目所在的 volume：快取資料夾裡的 link 被刪掉的是 link 本身，它指向的東西不動。被鎖定的檔案（`uchg` 或 `schg` flag）不會被動，並會回報。
 
 ## 架構
 

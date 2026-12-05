@@ -2,7 +2,7 @@
 //! into the core, output formatting. What may be selected, how the rules file is loaded and
 //! edited and when a scan is saved are decided in the core, never here. Everything takes the
 //! platform, stdin and stdout as parameters so tests can run it against a fake home with a
-//! fake Trash.
+//! fake platform.
 
 use std::error::Error;
 use std::io::{BufRead, IsTerminal, Write};
@@ -15,10 +15,10 @@ use shift_out_core::app::{
     self, CategorySet, DataPaths, EditOutcome, Exclusion, Filter, FilteredView, MAX_FOLDERS, RiskFilter,
     RuleEdit, RuleEditError, Rules, Scan, ScanSource,
 };
-use shift_out_core::cleaner;
+use shift_out_core::cleaner::{self, RunMode};
 use shift_out_core::model::{
-    CleanupReport, CleanupStrategy, ItemOutcome, JunkCandidate, JunkCategory, ManagedAction,
-    Regenerability, RiskLevel, ScanProgress,
+    CleanupProgress, CleanupStrategy, Disposal, ItemOutcome, JunkCandidate, JunkCategory,
+    ManagedAction, Regenerability, RiskLevel, ScanProgress,
 };
 use shift_out_core::platform::Platform;
 use shift_out_core::scanner::ScanOptions;
@@ -37,11 +37,15 @@ EXAMPLES:
   shift-out junk --saved-scan
       List candidates from the saved scan of the home directory instead of scanning again
   shift-out clean ~/Library --risk low,medium --min-size 1GB
-      Dry run: show what would be moved to the Trash, change nothing
+      Dry run: show what would be deleted permanently, change nothing
   shift-out clean ~/Library --risk low,medium --min-size 1GB --execute
-      Scan and clean in one command; asks you to type `yes` first
+      Scan and delete in one command; asks you to type `yes` first. Deleted items are gone
+      for good and their space is freed at once
   shift-out clean --rule app-caches --rule homebrew-cache --execute --yes
-      Clean two rules without the prompt (for scripts)
+      Delete what two rules find without the prompt (for scripts)
+  shift-out clean ~/Library --execute --trash
+      Move the items to the Trash instead of deleting them; no space is freed until you
+      empty the Trash
   shift-out clean ~/Library --risk low,medium --include-not-regenerable
       Dry run that also selects items that cannot be recreated, such as logs
   shift-out rules set-risk pnpm-cache high
@@ -115,7 +119,7 @@ pub enum Command {
     /// List junk candidates with the reason, risk and side effect of each (read-only)
     #[command(mut_arg("include_not_regenerable", |arg| arg.help(
         "Count items that cannot be recreated (e.g. logs) in the closing line about what \
-         `shift-out clean` would move; the list itself always shows them [default: not counted]"
+         `shift-out clean` would delete; the list itself always shows them [default: not counted]"
     )))]
     Junk {
         /// Directory to scan [default: the home directory]
@@ -128,10 +132,12 @@ pub enum Command {
         #[arg(long, help = SAVED_SCAN_HELP)]
         saved_scan: bool,
     },
-    /// Move junk to the Trash, chosen by risk, size and rule. Dry run unless --execute is given
+    /// Delete junk permanently, chosen by risk, size and rule, which frees its space at once.
+    /// Dry run unless --execute is given; --trash moves it to the Trash instead
     #[command(mut_arg("risk", |arg| arg.help(
         "Risk levels to select, comma-separated: low, medium, high (e.g. low,medium). \
-         Protected items and items not cleaned by moving to the Trash are never selected; \
+         Protected items and items not cleaned by removing their files (managed, inspect \
+         only) are never selected; \
          items that cannot be recreated only with --include-not-regenerable [default: low]"
     )))]
     Clean {
@@ -144,10 +150,15 @@ pub enum Command {
         include_medium: bool,
         #[arg(long, help = SAVED_SCAN_HELP)]
         saved_scan: bool,
-        /// Really move the selected items to the Trash, after you type `yes`
-        /// [default: dry run, nothing is changed]
+        /// Really delete the selected items, PERMANENTLY, after you type `yes`: they do not go
+        /// to the Trash and cannot be restored. With --trash they are moved to the Trash
+        /// instead [default: dry run, nothing is changed]
         #[arg(long)]
         execute: bool,
+        /// Move the selected items to the Trash instead of deleting them permanently. No
+        /// space is freed until you empty the Trash [default: delete permanently]
+        #[arg(long)]
+        trash: bool,
         /// With --execute: skip the confirmation prompt (for scripts)
         #[arg(long, requires = "execute")]
         yes: bool,
@@ -225,7 +236,7 @@ pub struct Filters {
     #[arg(long, value_name = "ID")]
     pub rule: Vec<String>,
 
-    /// Also select items that cannot be recreated once the Trash is emptied (e.g. logs), when
+    /// Also select items that cannot be recreated once they are removed (e.g. logs), when
     /// they match the other filters. The output warns about them and lists each one
     /// [default: such items are never selected]
     #[arg(long)]
@@ -336,6 +347,7 @@ pub fn run(
             include_medium,
             saved_scan,
             execute,
+            trash,
             yes,
         } => {
             let rules = load_rules(&paths.rules_file)?;
@@ -376,6 +388,10 @@ pub fn run(
                 filter,
                 risk_defaulted: filters.risk.is_none() && !*include_medium,
                 rules,
+                disposal: match trash {
+                    true => Disposal::Trash,
+                    false => Disposal::default(),
+                },
                 execute: *execute,
                 yes: *yes,
             };
@@ -764,13 +780,13 @@ fn cmd_junk(
     if filter.include_not_regenerable {
         writeln!(
             out,
-            "\n`shift-out clean --include-not-regenerable` would move {count} item(s), {bytes}, \
-             to the Trash (low risk, including items that cannot be recreated)."
+            "\n`shift-out clean --include-not-regenerable` would delete {count} item(s), \
+             {bytes}, permanently (low risk, including items that cannot be recreated)."
         )?;
     } else {
         writeln!(
             out,
-            "\n`shift-out clean` would move {count} item(s), {bytes}, to the Trash by default \
+            "\n`shift-out clean` would delete {count} item(s), {bytes}, permanently by default \
              (low risk, regenerable)."
         )?;
     }
@@ -828,11 +844,17 @@ fn json_str(s: &str) -> String {
 const HIGH_RISK_WARNING: &str = "WARNING: HIGH RISK items are included (--risk high). They may \
 hold data you cannot get back; check every line.";
 
+const PERMANENT_WARNING: &str = "WARNING: THIS IS PERMANENT AND CANNOT BE UNDONE. The items \
+above are deleted for good; they do NOT go to the Trash. Use --trash to move them to the Trash \
+instead.";
+
 struct CleanOptions {
     filter: Filter,
     /// Neither `--risk` nor `--include-medium` was given.
     risk_defaulted: bool,
     rules: Rules,
+    /// Delete permanently unless `--trash` was given.
+    disposal: Disposal,
     execute: bool,
     yes: bool,
 }
@@ -842,8 +864,8 @@ fn excluded_note(excluded: &[(usize, Exclusion)]) -> Option<String> {
     let parts: Vec<String> = [
         (Exclusion::Protected, "protected"),
         (
-            Exclusion::NotMovedToTrash,
-            "not moved to the Trash (managed / inspect only)",
+            Exclusion::NotRemovable,
+            "not removable (managed / inspect only)",
         ),
         (
             Exclusion::NotRegenerable,
@@ -876,7 +898,12 @@ fn cmd_clean(
     out: &mut dyn Write,
 ) -> CliResult<bool> {
     let root = &scan.tree.root_path;
-    let db = &paths.history_db;
+    let disposal = opts.disposal;
+    // What a run does to an item, for the middle of a sentence.
+    let (action, would) = match disposal {
+        Disposal::Delete => ("delete permanently", "deleted permanently"),
+        Disposal::Trash => ("move to the Trash", "moved to the Trash"),
+    };
     note_saved(scan, out)?;
     warn_incomplete(scan, out)?;
     let candidates = opts.rules.detect(&scan.tree, home);
@@ -932,8 +959,12 @@ fn cmd_clean(
     if !irreplaceable.is_empty() {
         warnings += &format!(
             "WARNING: {} selected item(s) CANNOT BE RECREATED (--include-not-regenerable). \
-             Once the Trash is emptied they are gone for good:\n",
-            irreplaceable.len()
+             Once {} they are gone for good:\n",
+            irreplaceable.len(),
+            match disposal {
+                Disposal::Delete => "deleted",
+                Disposal::Trash => "the Trash is emptied",
+            }
         );
         for c in &irreplaceable {
             warnings += &format!(
@@ -945,29 +976,27 @@ fn cmd_clean(
     }
 
     if !opts.execute {
-        let report = cleaner::execute(&plan, platform, root, home, true);
-        print_outcomes(&report.results, Some(&selected), home, out)?;
-        let would: Vec<_> = report
-            .results
-            .iter()
-            .filter(|(_, outcome)| *outcome == ItemOutcome::WouldTrash)
-            .collect();
+        let mode = RunMode::DryRun(disposal);
+        let run = app::run_cleanup(&plan, platform, paths, root, home, mode, &mut |_| {});
+        print_outcomes(&run.report.results, Some(&selected), home, out)?;
+        let passed = removed(&run.summary, disposal);
         writeln!(
             out,
-            "\nDRY RUN: nothing was changed. {} of {} item(s), {}, would be moved to the Trash.",
-            would.len(),
-            report.results.len(),
-            human(would.iter().map(|(item, _)| item.bytes).sum())
+            "\nDRY RUN: nothing was changed. {} of {} item(s), {}, would be {would}.",
+            passed.items,
+            run.summary.selected.items,
+            human(passed.bytes)
         )?;
         note_excluded(out)?;
         write!(out, "{warnings}")?;
         writeln!(out, "Re-run with --execute to do it.")?;
-        History::open(db)?.record(&report)?;
-        forget_saved_scan(&report, paths, root);
+        if let Some(error) = run.history_error {
+            return Err(error.into());
+        }
         return Ok(true);
     }
 
-    writeln!(out, "Plan: move to the Trash")?;
+    writeln!(out, "Plan: {action}")?;
     for item in &plan.items {
         writeln!(
             out,
@@ -982,10 +1011,20 @@ fn cmd_clean(
     note_excluded(out)?;
 
     if !opts.yes && !plan.items.is_empty() {
-        if !warnings.is_empty() {
-            write!(out, "\n{warnings}")?;
-        }
-        write!(out, "\nType `yes` to move these items to the Trash: ")?;
+        let question = match disposal {
+            Disposal::Delete => {
+                writeln!(out, "\n{PERMANENT_WARNING}")?;
+                write!(out, "{warnings}")?;
+                "delete these items permanently"
+            }
+            Disposal::Trash => {
+                if !warnings.is_empty() {
+                    write!(out, "\n{warnings}")?;
+                }
+                "move these items to the Trash"
+            }
+        };
+        write!(out, "\nType `yes` to {question}: ")?;
         out.flush()?;
         let mut answer = String::new();
         input.read_line(&mut answer)?;
@@ -995,47 +1034,54 @@ fn cmd_clean(
         }
     }
 
-    let before = platform.disk_usage(root).ok();
-    let report = cleaner::execute(&plan, platform, root, home, false);
-    let after = platform.disk_usage(root).ok();
-    // Recorded before anything else can fail: the files have already moved.
-    let recorded = History::open(db).and_then(|history| history.record(&report));
-    forget_saved_scan(&report, paths, root);
+    // One line on a terminal, nothing when stderr is piped or captured.
+    let tty = std::io::stderr().is_terminal();
+    let mut on_progress = |progress: CleanupProgress| {
+        if !tty {
+            return;
+        }
+        match progress.current {
+            Some(_) => eprint!("\r\x1b[KRemoving {}/{} …", progress.done + 1, progress.total),
+            None => eprint!("\r\x1b[K"),
+        }
+    };
+    // The core forgets the saved scan, executes and records the run.
+    let mode = RunMode::Real(disposal);
+    let run = app::run_cleanup(&plan, platform, paths, root, home, mode, &mut on_progress);
+    if let Some(error) = &run.saved_scan_error {
+        eprintln!("warning: {error}");
+    }
 
     writeln!(out, "\nResult:")?;
-    print_outcomes(&report.results, None, home, out)?;
+    print_outcomes(&run.report.results, None, home, out)?;
 
-    let count = |pred: fn(&ItemOutcome) -> bool| {
-        report.results.iter().filter(|(_, o)| pred(o)).count()
-    };
-    let trashed_bytes: u64 = report
-        .results
-        .iter()
-        .filter(|(_, outcome)| *outcome == ItemOutcome::Trashed)
-        .map(|(item, _)| item.bytes)
-        .sum();
-    let failed = count(|o| matches!(o, ItemOutcome::Failed(_)));
+    let summary = &run.summary;
+    let gone = removed(summary, disposal);
     writeln!(out, "\nSummary:")?;
-    writeln!(out, "{:>10}  selected, {} item(s)", human(planned_bytes), plan.items.len())?;
     writeln!(
         out,
-        "{:>10}  moved to the Trash, {} item(s)",
-        human(trashed_bytes),
-        count(|o| *o == ItemOutcome::Trashed)
+        "{:>10}  selected, {} item(s)",
+        human(summary.selected.bytes),
+        summary.selected.items
     )?;
+    writeln!(out, "{:>10}  {would}, {} item(s)", human(gone.bytes), gone.items)?;
     writeln!(
         out,
-        "{:>10}  skipped: {}, failed: {failed}, not executed: {}",
-        "",
-        count(|o| matches!(o, ItemOutcome::Skipped(_))),
-        count(|o| matches!(o, ItemOutcome::NotExecuted(_)))
+        "{:>10}  skipped: {}, failed: {}, not executed: {}",
+        "", summary.skipped, summary.failed, summary.not_executed
     )?;
-    writeln!(
-        out,
-        "\nNo space is freed yet: the items stay in the Trash until you empty it."
-    )?;
-    if let (Some(before), Some(after)) = (before, after) {
-        let delta = after.available_bytes as i128 - before.available_bytes as i128;
+    match disposal {
+        Disposal::Delete => writeln!(
+            out,
+            "\nFreed: {} (the size of the deleted items as scanned). They cannot be restored.",
+            human(run.freed_bytes())
+        )?,
+        Disposal::Trash => writeln!(
+            out,
+            "\nNo space is freed yet: the items stay in the Trash until you empty it."
+        )?,
+    }
+    if let Some(delta) = run.available_change {
         writeln!(
             out,
             "Observed change in available space: {}{} (an observation, not a guarantee: other \
@@ -1044,14 +1090,17 @@ fn cmd_clean(
             human(delta.unsigned_abs() as u64)
         )?;
     }
-    recorded?;
-    Ok(failed == 0)
+    if let Some(error) = run.history_error {
+        return Err(error.into());
+    }
+    Ok(summary.failed == 0)
 }
 
-/// After every cleanup: the core removes the saved scan of `root` when the run was real.
-fn forget_saved_scan(report: &CleanupReport, paths: &DataPaths, root: &Path) {
-    if let Some(error) = app::forget_saved_scan_after(report, paths, root) {
-        eprintln!("warning: {error}");
+/// What the run removed, or in a dry run would remove, in the way it was asked to.
+fn removed(summary: &app::Summary, disposal: Disposal) -> app::Tally {
+    match disposal {
+        Disposal::Delete => summary.deleted,
+        Disposal::Trash => summary.trashed,
     }
 }
 
@@ -1194,12 +1243,14 @@ fn list_rules(rules: &Rules, json: bool, out: &mut dyn Write) -> std::io::Result
             writeln!(
                 out,
                 "    {{\"id\": {}, \"name\": {}, \"category\": {}, \"default_risk\": {}, \
-                 \"risk\": {}, \"overridden\": {}, \"user_defined\": {}}}{}",
+                 \"risk\": {}, \"cleanup_strategy\": {}, \"overridden\": {}, \
+                 \"user_defined\": {}}}{}",
                 json_str(&rule.id),
                 json_str(&rule.name),
                 json_str(category_label(rule.category)),
                 json_str(risk_label(rule.default_risk)),
                 json_str(risk_label(rule.risk)),
+                json_str(&strategy_id(rule.strategy)),
                 overridden(&rule.id),
                 rule.user_defined,
                 if i + 1 < rules.len() { "," } else { "" }
@@ -1255,16 +1306,20 @@ fn cmd_history(home: &Path, db: &Path, out: &mut dyn Write) -> CliResult<()> {
     }
     writeln!(
         out,
-        "{:<20}  {:<7}  {:<12}  {:>10}  PATH",
-        "TIME (UTC)", "MODE", "OUTCOME", "SIZE"
+        "{:<20}  {:<7}  {:<8}  {:<12}  {:>10}  PATH",
+        "TIME (UTC)", "MODE", "DISPOSAL", "OUTCOME", "SIZE"
     )?;
     for entry in entries {
         let (label, reason) = outcome_parts(&entry.outcome);
         writeln!(
             out,
-            "{:<20}  {:<7}  {:<12}  {:>10}  {}{}",
+            "{:<20}  {:<7}  {:<8}  {:<12}  {:>10}  {}{}",
             utc(entry.started_at),
             if entry.dry_run { "dry-run" } else { "execute" },
+            match entry.disposal {
+                Disposal::Delete => "delete",
+                Disposal::Trash => "trash",
+            },
             label,
             human(entry.bytes),
             tilde(&entry.path, home),
@@ -1336,6 +1391,8 @@ fn utc(time: SystemTime) -> String {
 
 fn outcome_parts(outcome: &ItemOutcome) -> (&'static str, Option<&str>) {
     match outcome {
+        ItemOutcome::Deleted => ("deleted", None),
+        ItemOutcome::WouldDelete => ("would delete", None),
         ItemOutcome::Trashed => ("trashed", None),
         ItemOutcome::WouldTrash => ("would trash", None),
         ItemOutcome::Skipped(reason) => ("skipped", Some(reason)),
@@ -1389,8 +1446,7 @@ fn managed_id(action: ManagedAction) -> &'static str {
 
 fn strategy_id(strategy: CleanupStrategy) -> String {
     match strategy {
-        CleanupStrategy::MoveToTrash => "move_to_trash".into(),
-        CleanupStrategy::PermanentDelete => "permanent_delete".into(),
+        CleanupStrategy::Remove => "remove".into(),
         CleanupStrategy::InspectOnly => "inspect_only".into(),
         CleanupStrategy::ManagedOperation(action) => format!("managed:{}", managed_id(action)),
     }
@@ -1398,10 +1454,7 @@ fn strategy_id(strategy: CleanupStrategy) -> String {
 
 fn strategy_text(strategy: CleanupStrategy) -> String {
     match strategy {
-        CleanupStrategy::MoveToTrash => "move to Trash".into(),
-        CleanupStrategy::PermanentDelete => {
-            "permanent delete (not run by this version)".into()
-        }
+        CleanupStrategy::Remove => "remove its files".into(),
         CleanupStrategy::InspectOnly => "inspect only, never cleaned by this tool".into(),
         CleanupStrategy::ManagedOperation(action) => format!(
             "managed by `{}` (not run by this version)",
@@ -1431,14 +1484,14 @@ mod tests {
     fn excluded_note_counts_each_reason_and_names_the_flag() {
         assert_eq!(excluded_note(&[]), None);
         let note = excluded_note(&[
-            (0, Exclusion::NotMovedToTrash),
+            (0, Exclusion::NotRemovable),
             (3, Exclusion::NotRegenerable),
-            (4, Exclusion::NotMovedToTrash),
+            (4, Exclusion::NotRemovable),
         ])
         .unwrap();
         assert_eq!(
             note,
-            "3 matching item(s) are not cleaned automatically: 2 not moved to the Trash \
+            "3 matching item(s) are not cleaned automatically: 2 not removable \
              (managed / inspect only), 1 cannot be recreated (add --include-not-regenerable to \
              select them); see `shift-out junk`."
         );
