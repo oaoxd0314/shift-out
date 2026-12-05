@@ -1,0 +1,539 @@
+# Built-in rules: developer tools. Global locations only, never anything inside a project folder.
+# Schema: spec/junk-detection.md. Unknown fields are a load error.
+
+[[rules]]
+id = "xcode-derived-data"
+name = "Xcode Derived Data"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Developer/Xcode/DerivedData"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Xcode build intermediates and indexes"
+side_effect = "Next build and indexing will be slower"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "xcode-ios-device-support"
+name = "Xcode iOS Device Support"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Developer/Xcode/iOS DeviceSupport"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Debug symbols Xcode copied from connected iOS devices"
+side_effect = "Xcode copies the symbols again the next time each device is connected"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "xcode-archives"
+name = "Xcode Archives"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Developer/Xcode/Archives"
+
+[rules.assessment]
+risk = "high"
+regenerability = "not_regenerable"
+reason = "Archived app builds with the dSYMs needed to symbolicate released versions"
+side_effect = "Crash logs of shipped builds can no longer be symbolicated; manage in Xcode Organizer"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "core-simulator"
+name = "Simulator Data"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Developer/CoreSimulator/Devices"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "conditional"
+reason = "Simulator devices and their app data created by Xcode"
+side_effect = "Only simulators for runtimes that are no longer installed are deleted, with their app data"
+
+[rules.cleanup]
+strategy = "managed"
+managed_action = "simctl_delete_unavailable"
+requires_confirmation = true
+
+[[rules]]
+id = "docker-desktop-data"
+name = "Docker Desktop Data"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Containers/com.docker.docker"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "conditional"
+reason = "Docker Desktop disk image holding images, containers and build cache"
+side_effect = "Unused images, stopped containers and build cache are removed; volumes are kept"
+
+[rules.cleanup]
+strategy = "managed"
+managed_action = "docker_prune"
+requires_confirmation = true
+
+[[rules]]
+id = "pnpm-store"
+name = "pnpm Store"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/pnpm/store"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "pnpm content-addressable package store (macOS default location)"
+side_effect = "Packages no project references are removed and re-downloaded on next install"
+
+[rules.cleanup]
+strategy = "managed"
+managed_action = "pnpm_store_prune"
+requires_confirmation = true
+
+[[rules]]
+id = "pnpm-store-xdg"
+name = "pnpm Store (XDG location)"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.local/share/pnpm/store"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "pnpm content-addressable package store (XDG data location)"
+side_effect = "Packages no project references are removed and re-downloaded on next install"
+
+[rules.cleanup]
+strategy = "managed"
+managed_action = "pnpm_store_prune"
+requires_confirmation = true
+
+[[rules]]
+id = "npm-cache"
+name = "npm Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.npm/_cacache"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "npm global download cache"
+side_effect = "Packages are downloaded again on next install"
+
+[rules.cleanup]
+strategy = "managed"
+managed_action = "npm_cache_clean"
+requires_confirmation = true
+
+[[rules]]
+id = "cargo-registry"
+name = "Cargo Registry Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.cargo/registry"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Cargo registry index, downloaded crate archives and extracted sources"
+side_effect = "Crates are downloaded again on next build; offline builds fail until then"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "pip-cache"
+name = "pip Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/pip"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "pip global cache of downloaded and locally built wheels"
+side_effect = "Packages are downloaded and rebuilt on next install"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "playwright-browsers"
+name = "Playwright Browsers"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/ms-playwright"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Browser binaries downloaded by Playwright"
+side_effect = "Playwright tests fail until `playwright install` downloads the browsers again"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "core-simulator-caches"
+name = "Simulator Caches"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Developer/CoreSimulator/Caches"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Simulator dyld shared caches"
+side_effect = "Quit Simulator first; the next simulator boot is slower while caches are rebuilt"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "core-simulator-logs"
+name = "Simulator Logs"
+category = "logs"
+enabled = true
+
+[rules.match]
+path = "~/Library/Logs/CoreSimulator"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Per-device simulator and test run logs"
+side_effect = "Logs of past simulator sessions are no longer available"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "xcode-ios-device-logs"
+name = "Xcode iOS Device Logs"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Developer/Xcode/iOS Device Logs"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "not_regenerable"
+reason = "Crash and diagnostic logs Xcode pulled from connected devices"
+side_effect = "Past device crash logs can no longer be viewed in Xcode"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "pnpm-cache"
+name = "pnpm Metadata Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/pnpm"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "pnpm registry metadata and dlx cache"
+side_effect = "Metadata is fetched again on next install; `pnpm dlx` re-downloads its packages"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "poetry-virtualenvs"
+name = "Poetry Virtualenvs"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/pypoetry/virtualenvs"
+
+[rules.assessment]
+risk = "high"
+regenerability = "conditional"
+reason = "Python virtual environments Poetry created for projects (environments, not cache)"
+side_effect = "Projects lose their environment until `poetry install` is run again; remove with `poetry env remove`"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "homebrew-cache"
+name = "Homebrew Downloads"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/Homebrew"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Bottles and source archives downloaded by Homebrew"
+side_effect = "Packages are downloaded again on reinstall"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "go-build-cache"
+name = "Go Build Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/go-build"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Go compiler build and test result cache"
+side_effect = "Next Go build recompiles everything"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "yarn-cache"
+name = "Yarn Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/Yarn"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Yarn global package download cache"
+side_effect = "Packages are downloaded again on next install"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "cocoapods-cache"
+name = "CocoaPods Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/CocoaPods"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "CocoaPods downloaded pod sources"
+side_effect = "Pods are downloaded again on next `pod install`"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "go-module-cache"
+name = "Go Module Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/go/pkg/mod"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Go module download cache (default GOMODCACHE)"
+side_effect = "All modules are downloaded again on next build; offline builds fail until then"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "gradle-caches"
+name = "Gradle Caches"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.gradle/caches"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Gradle dependency and build caches"
+side_effect = "Stop Gradle daemons first; dependencies are downloaded again on next build"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "maven-repository"
+name = "Maven Local Repository"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.m2/repository"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "conditional"
+reason = "Maven local repository of downloaded artifacts"
+side_effect = "Dependencies are downloaded again; locally installed artifacts must be rebuilt"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "bun-install-cache"
+name = "Bun Install Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.bun/install/cache"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Bun global package cache"
+side_effect = "Packages are downloaded again on next install"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "huggingface-cache"
+name = "Hugging Face Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.cache/huggingface"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "regenerable"
+reason = "Models and datasets downloaded by Hugging Face libraries"
+side_effect = "Models and datasets, often several GB each, are downloaded again on next use"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "ollama-models"
+name = "Ollama Models"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.ollama/models"
+
+[rules.assessment]
+risk = "high"
+regenerability = "conditional"
+reason = "Models pulled by the user with Ollama"
+side_effect = "Removed models must be pulled again; remove individual ones with `ollama rm`"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "android-avd"
+name = "Android Virtual Devices"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.android/avd"
+
+[rules.assessment]
+risk = "high"
+regenerability = "not_regenerable"
+reason = "Android emulator devices with their disk images and app data"
+side_effect = "Emulator devices and their data are lost; manage them in Android Studio Device Manager"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "android-cache"
+name = "Android SDK Cache"
+category = "developer"
+enabled = true
+
+[rules.match]
+path = "~/.android/cache"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Android SDK manager download cache"
+side_effect = "SDK metadata is fetched again on next use"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true

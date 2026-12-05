@@ -1,0 +1,430 @@
+//! Declarative junk rules: load TOML rule files and turn a scanned tree into candidates.
+//! See `spec/junk-detection.md`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::model::{
+    CleanupStrategy, FileTree, JunkCandidate, JunkCategory, ManagedAction, NodeId, Regenerability,
+    RiskLevel, RuleId,
+};
+
+#[cfg(test)]
+mod tests;
+
+const BUILTIN: &[(&str, &str)] = &[
+    (
+        "rules/macos.toml",
+        include_str!("../../../../rules/macos.toml"),
+    ),
+    (
+        "rules/developer.toml",
+        include_str!("../../../../rules/developer.toml"),
+    ),
+];
+
+#[derive(Debug, Clone)]
+pub struct RuleSet {
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub id: RuleId,
+    pub name: String,
+    pub category: JunkCategory,
+    pub enabled: bool,
+    pub target: Match,
+    pub risk: RiskLevel,
+    pub regenerability: Regenerability,
+    pub reason: String,
+    pub side_effect: String,
+    pub strategy: CleanupStrategy,
+    pub requires_confirmation: bool,
+}
+
+/// The two match kinds. Paths start with `~/` or `/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Match {
+    /// One fixed path.
+    Path(String),
+    /// Every direct child of `dir`.
+    ChildrenOf {
+        dir: String,
+        /// Child names that produce no candidate: exact, or a prefix when ending in `*`.
+        exclude: Vec<String>,
+        /// When set, the candidate is `<child>/<subpath>` (only if it exists), not the child.
+        subpath: Option<String>,
+    },
+}
+
+/// Personal folders directly under home that no rule may target.
+const FORBIDDEN_HOME_DIRS: &[&str] = &[
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuleError {
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("invalid rule: {0}")]
+    Invalid(String),
+}
+
+// --- on-disk schema; unknown fields are rejected so a rule can never carry a command ---
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    rules: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    id: RuleId,
+    name: String,
+    category: JunkCategory,
+    enabled: bool,
+    #[serde(rename = "match")]
+    target: RawMatch,
+    assessment: RawAssessment,
+    cleanup: RawCleanup,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMatch {
+    path: Option<String>,
+    children_of: Option<String>,
+    exclude: Option<Vec<String>>,
+    subpath: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAssessment {
+    risk: RiskLevel,
+    regenerability: Regenerability,
+    reason: String,
+    side_effect: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCleanup {
+    strategy: RawStrategy,
+    managed_action: Option<ManagedAction>,
+    requires_confirmation: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawStrategy {
+    MoveToTrash,
+    PermanentDelete,
+    Managed,
+    InspectOnly,
+}
+
+impl RuleSet {
+    /// Rules shipped with the binary (`rules/*.toml`).
+    pub fn builtin() -> Result<RuleSet, RuleError> {
+        let mut rules = Vec::new();
+        for (path, text) in BUILTIN {
+            parse_into(&mut rules, Path::new(path), text)?;
+        }
+        check_unique(rules)
+    }
+
+    /// Load every `*.toml` file in `dir`, in file-name order.
+    pub fn load_dir(dir: &Path) -> Result<RuleSet, RuleError> {
+        let io = |path: &Path, source| RuleError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
+            let path = entry.map_err(|e| io(dir, e))?.path();
+            if path.extension().is_some_and(|ext| ext == "toml") {
+                files.push(path);
+            }
+        }
+        files.sort();
+
+        let mut rules = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).map_err(|e| io(&path, e))?;
+            parse_into(&mut rules, &path, &text)?;
+        }
+        check_unique(rules)
+    }
+}
+
+fn parse_into(rules: &mut Vec<Rule>, path: &Path, text: &str) -> Result<(), RuleError> {
+    let file: RawFile = toml::from_str(text).map_err(|source| RuleError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    for raw in file.rules {
+        rules.push(convert(raw)?);
+    }
+    Ok(())
+}
+
+fn convert(raw: RawRule) -> Result<Rule, RuleError> {
+    let invalid = |msg: &str| RuleError::Invalid(format!("{}: {msg}", raw.id));
+
+    let target = convert_match(raw.target).map_err(|msg| invalid(&msg))?;
+
+    let strategy = match (raw.cleanup.strategy, raw.cleanup.managed_action) {
+        (RawStrategy::Managed, Some(action)) => CleanupStrategy::ManagedOperation(action),
+        (RawStrategy::Managed, None) => {
+            return Err(invalid("strategy `managed` requires `managed_action`"));
+        }
+        (_, Some(_)) => {
+            return Err(invalid(
+                "`managed_action` is only valid with strategy `managed`",
+            ));
+        }
+        (RawStrategy::MoveToTrash, None) => CleanupStrategy::MoveToTrash,
+        (RawStrategy::PermanentDelete, None) => CleanupStrategy::PermanentDelete,
+        (RawStrategy::InspectOnly, None) => CleanupStrategy::InspectOnly,
+    };
+
+    Ok(Rule {
+        id: raw.id,
+        name: raw.name,
+        category: raw.category,
+        enabled: raw.enabled,
+        target,
+        risk: raw.assessment.risk,
+        regenerability: raw.assessment.regenerability,
+        reason: raw.assessment.reason,
+        side_effect: raw.assessment.side_effect,
+        strategy,
+        requires_confirmation: raw.cleanup.requires_confirmation,
+    })
+}
+
+fn convert_match(raw: RawMatch) -> Result<Match, String> {
+    let (target, is_children_of) = match (&raw.path, &raw.children_of) {
+        (Some(path), None) => (path, false),
+        (None, Some(dir)) => (dir, true),
+        _ => return Err("match needs exactly one of `path` or `children_of`".into()),
+    };
+    if !(target == "~" || target.starts_with("~/") || target.starts_with('/')) {
+        return Err("match path must start with `~/` or `/`".into());
+    }
+
+    // Validated on the unexpanded form: `home` is only known at detect time.
+    let mut parts = Vec::new();
+    for component in Path::new(target).components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => parts.push(name.to_string_lossy()),
+            _ => return Err(format!("match path `{target}` must not contain `..`")),
+        }
+    }
+    let in_home = target.starts_with('~');
+    let forbidden = match parts.as_slice() {
+        [] => true,             // `/`
+        [_] if in_home => true, // home itself
+        [_, top, ..] if in_home => FORBIDDEN_HOME_DIRS.contains(&top.as_ref()),
+        _ => false,
+    };
+    if forbidden {
+        return Err(format!("match path `{target}` is not an allowed target"));
+    }
+    if is_children_of && in_home && parts.len() == 2 && parts[1] == "Library" {
+        return Err("`children_of = \"~/Library\"` is too broad".into());
+    }
+
+    if !is_children_of {
+        if raw.exclude.is_some() || raw.subpath.is_some() {
+            return Err("`exclude` and `subpath` are only valid with `children_of`".into());
+        }
+        return Ok(Match::Path(target.clone()));
+    }
+
+    let exclude = raw.exclude.unwrap_or_default();
+    for entry in &exclude {
+        let prefix = entry.strip_suffix('*').unwrap_or(entry);
+        if prefix.is_empty() || prefix.contains('*') || prefix.contains('/') {
+            return Err(format!(
+                "exclude entry `{entry}` must be a name, optionally ending in one `*`"
+            ));
+        }
+    }
+    if let Some(subpath) = &raw.subpath {
+        let relative = Path::new(subpath)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+        if subpath.is_empty() || !relative {
+            return Err(format!("subpath `{subpath}` must be relative without `..`"));
+        }
+    }
+    Ok(Match::ChildrenOf {
+        dir: target.clone(),
+        exclude,
+        subpath: raw.subpath,
+    })
+}
+
+fn is_excluded(name: &str, exclude: &[String]) -> bool {
+    exclude.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == entry,
+    })
+}
+
+/// Higher = less destructive. Used to break ties and to protect nested candidates.
+fn caution(strategy: CleanupStrategy) -> u8 {
+    match strategy {
+        CleanupStrategy::InspectOnly => 2,
+        CleanupStrategy::ManagedOperation(_) => 1,
+        CleanupStrategy::MoveToTrash | CleanupStrategy::PermanentDelete => 0,
+    }
+}
+
+fn check_unique(rules: Vec<Rule>) -> Result<RuleSet, RuleError> {
+    let mut seen = HashSet::new();
+    for rule in &rules {
+        if !seen.insert(rule.id.as_str()) {
+            return Err(RuleError::Invalid(format!(
+                "duplicate rule id: {}",
+                rule.id
+            )));
+        }
+    }
+    Ok(RuleSet { rules })
+}
+
+fn expand(path: &str, home: &Path) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// Apply `rules` to `tree`. `~` in rule paths expands to `home`.
+/// Returns at most one candidate per node, never a candidate nested in another,
+/// sorted by estimated bytes descending.
+pub fn detect(tree: &FileTree, rules: &RuleSet, home: &Path) -> Vec<JunkCandidate> {
+    // Every rule that hit each node, in rule order.
+    let mut hits: BTreeMap<NodeId, Vec<&Rule>> = BTreeMap::new();
+    for rule in rules.rules.iter().filter(|rule| rule.enabled) {
+        match &rule.target {
+            Match::Path(path) => {
+                if let Some(id) = tree.find(&expand(path, home)) {
+                    hits.entry(id).or_default().push(rule);
+                }
+            }
+            Match::ChildrenOf {
+                dir,
+                exclude,
+                subpath,
+            } => {
+                let Some(dir) = tree.find(&expand(dir, home)) else {
+                    continue;
+                };
+                for &child in tree.children(dir) {
+                    if is_excluded(&tree.node(child).name.to_string_lossy(), exclude) {
+                        continue;
+                    }
+                    let target = match subpath {
+                        Some(subpath) => tree.find(&tree.path_of(child).join(subpath)),
+                        None => Some(child),
+                    };
+                    if let Some(id) = target {
+                        hits.entry(id).or_default().push(rule);
+                    }
+                }
+            }
+        }
+    }
+
+    // Same node: the most conservative rule wins; on equal risk the least destructive
+    // strategy, then load order. All reasons are kept.
+    let mut by_node: BTreeMap<NodeId, JunkCandidate> = BTreeMap::new();
+    for (id, matched) in hits {
+        let mut winner = matched[0];
+        for &rule in &matched[1..] {
+            if (rule.risk, caution(rule.strategy)) > (winner.risk, caution(winner.strategy)) {
+                winner = rule;
+            }
+        }
+        by_node.insert(
+            id,
+            JunkCandidate {
+                node_id: id,
+                path: tree.path_of(id),
+                rule_id: winner.id.clone(),
+                rule_name: winner.name.clone(),
+                category: winner.category,
+                risk: winner.risk,
+                reasons: matched.iter().map(|rule| rule.reason.clone()).collect(),
+                side_effect: winner.side_effect.clone(),
+                regenerability: winner.regenerability,
+                estimated_reclaimable_bytes: Some(tree.node(id).allocated_size),
+                cleanup_strategy: winner.strategy,
+            },
+        );
+    }
+
+    let ancestors = |id: NodeId| {
+        std::iter::successors(tree.node(id).parent_id, |&parent| {
+            tree.node(parent).parent_id
+        })
+    };
+
+    // A nested candidate that is riskier than its ancestor, or that must not be trashed
+    // while the ancestor would be, survives and removes that ancestor.
+    let mut dropped: HashSet<NodeId> = HashSet::new();
+    for (&id, candidate) in &by_node {
+        dropped.extend(ancestors(id).filter(|ancestor| {
+            by_node.get(ancestor).is_some_and(|outer| {
+                candidate.risk > outer.risk
+                    || (caution(candidate.cleanup_strategy) > 0
+                        && caution(outer.cleanup_strategy) == 0)
+            })
+        }));
+    }
+    by_node.retain(|id, _| !dropped.contains(id));
+
+    // Otherwise the ancestor wins and its descendants are dropped (no double counting).
+    let nested: Vec<NodeId> = by_node
+        .keys()
+        .copied()
+        .filter(|&id| ancestors(id).any(|ancestor| by_node.contains_key(&ancestor)))
+        .collect();
+    for id in nested {
+        by_node.remove(&id);
+    }
+
+    let mut candidates: Vec<JunkCandidate> = by_node.into_values().collect();
+    candidates.sort_by(|a, b| {
+        b.estimated_reclaimable_bytes
+            .cmp(&a.estimated_reclaimable_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    candidates
+}

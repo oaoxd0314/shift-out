@@ -1,0 +1,907 @@
+use std::path::{Component, Path, PathBuf};
+
+use super::*;
+use crate::model::{FileKind, FileNode, ScanStatus};
+
+const HOME: &str = "/Users/tester";
+
+/// Build a tree rooted at `/` from `(absolute path, allocated size)` leaf entries.
+/// Missing parents are created; sizes are added to every ancestor.
+fn tree(entries: &[(&str, u64)]) -> FileTree {
+    let mut tree = FileTree {
+        nodes: vec![new_node(0, None, "")],
+        root_id: 0,
+        root_path: PathBuf::from("/"),
+        children_index: vec![Vec::new()],
+    };
+    for &(path, size) in entries {
+        let mut cur = 0;
+        tree.nodes[0].allocated_size += size;
+        for component in Path::new(path).components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            let existing = tree
+                .children(cur)
+                .iter()
+                .copied()
+                .find(|&child| tree.node(child).name == name);
+            cur = existing.unwrap_or_else(|| {
+                let id = tree.nodes.len() as NodeId;
+                tree.nodes
+                    .push(new_node(id, Some(cur), name.to_str().unwrap()));
+                tree.children_index.push(Vec::new());
+                tree.children_index[cur as usize].push(id);
+                id
+            });
+            tree.nodes[cur as usize].allocated_size += size;
+        }
+    }
+    tree
+}
+
+fn new_node(id: NodeId, parent_id: Option<NodeId>, name: &str) -> FileNode {
+    FileNode {
+        id,
+        parent_id,
+        name: name.into(),
+        kind: FileKind::Directory,
+        logical_size: 0,
+        allocated_size: 0,
+        modified_at: None,
+        identity: None,
+        scan_status: ScanStatus::Ok,
+    }
+}
+
+fn rule(id: &str, target: &str, risk: &str, strategy: &str) -> String {
+    format!(
+        r#"
+[[rules]]
+id = "{id}"
+name = "Rule {id}"
+category = "cache"
+enabled = true
+
+[rules.match]
+{target}
+
+[rules.assessment]
+risk = "{risk}"
+regenerability = "regenerable"
+reason = "reason {id}"
+side_effect = "side effect {id}"
+
+[rules.cleanup]
+strategy = "{strategy}"
+requires_confirmation = true
+"#
+    )
+}
+
+fn parse(text: &str) -> Result<RuleSet, RuleError> {
+    let mut rules = Vec::new();
+    parse_into(&mut rules, Path::new("test.toml"), text)?;
+    check_unique(rules)
+}
+
+fn run(tree: &FileTree, rules: &RuleSet) -> Vec<JunkCandidate> {
+    detect(tree, rules, Path::new(HOME))
+}
+
+fn paths(candidates: &[JunkCandidate]) -> Vec<&str> {
+    candidates
+        .iter()
+        .map(|c| c.path.to_str().unwrap())
+        .collect()
+}
+
+/// A fake machine holding every built-in target plus things rules must never touch.
+fn fake_machine() -> FileTree {
+    tree(&[
+        ("/Users/tester/Library/Caches/com.example.app/data", 100),
+        (
+            "/Users/tester/Library/Caches/ms-playwright/chromium-1/chrome",
+            900,
+        ),
+        ("/Users/tester/Library/Caches/pip/http/a", 50),
+        ("/Users/tester/Library/Logs/Example/app.log", 10),
+        ("/Library/Logs/DiagnosticReports/x.diag", 20),
+        ("/Users/tester/.Trash/old.zip", 30),
+        (
+            "/Users/tester/Library/Developer/Xcode/DerivedData/App-abc/Build",
+            800,
+        ),
+        (
+            "/Users/tester/Library/Developer/Xcode/iOS DeviceSupport/17.0/Symbols",
+            700,
+        ),
+        (
+            "/Users/tester/Library/Developer/Xcode/Archives/2026-01-01/App.xcarchive",
+            600,
+        ),
+        (
+            "/Users/tester/Library/Developer/CoreSimulator/Devices/UUID/data",
+            500,
+        ),
+        (
+            "/Users/tester/Library/Containers/com.docker.docker/Data/vms/0/Docker.raw",
+            5000,
+        ),
+        ("/Users/tester/Library/pnpm/store/v10/files/00", 400),
+        ("/Users/tester/.local/share/pnpm/store/v11/files/00", 410),
+        ("/Users/tester/.npm/_cacache/content-v2/a", 300),
+        (
+            "/Users/tester/.cargo/registry/cache/index.crates.io/a.crate",
+            200,
+        ),
+        (
+            "/Users/tester/Library/Application Support/MobileSync/Backup/UDID/Manifest.db",
+            4000,
+        ),
+        ("/private/var/vm/sleepimage", 2000),
+        ("/private/var/folders/ab/xyz/T/tmp", 1000),
+        (
+            "/Users/tester/Library/Caches/com.apple.Safari/Cache.db",
+            7000,
+        ),
+        ("/Users/tester/Library/Caches/com.apple.bird/x", 7000),
+        ("/Users/tester/Library/Logs/com.apple.x/a.log", 7000),
+        ("/Library/Logs/com.apple.y/a.log", 7000),
+        ("/Users/tester/Library/Caches/com.spotify.client/Data/a", 60),
+        ("/Users/tester/Library/Caches/pnpm/metadata/a", 61),
+        (
+            "/Users/tester/Library/Caches/pypoetry/virtualenvs/proj-py3.12/bin/python",
+            62,
+        ),
+        ("/Users/tester/Library/Caches/pypoetry/cache/a", 5),
+        ("/Users/tester/Library/Caches/Homebrew/downloads/a", 63),
+        ("/Users/tester/Library/Caches/go-build/00/a", 64),
+        ("/Users/tester/Library/Caches/Yarn/v6/a", 65),
+        ("/Users/tester/Library/Caches/CocoaPods/Pods/a", 66),
+        ("/Users/tester/go/pkg/mod/cache/download/a", 67),
+        ("/Users/tester/go/src/mine/main.go", 9000),
+        ("/Users/tester/.gradle/caches/modules-2/a", 68),
+        ("/Users/tester/.m2/repository/org/a.jar", 69),
+        ("/Users/tester/.bun/install/cache/a", 70),
+        ("/Users/tester/.cache/huggingface/hub/model/a", 71),
+        ("/Users/tester/.ollama/models/blobs/sha256-a", 72),
+        ("/Users/tester/.android/avd/Pixel.avd/userdata.img", 73),
+        ("/Users/tester/.android/cache/a", 74),
+        (
+            "/Users/tester/Library/Developer/CoreSimulator/Caches/dyld/a",
+            75,
+        ),
+        (
+            "/Users/tester/Library/Logs/CoreSimulator/UUID/system.log",
+            76,
+        ),
+        (
+            "/Users/tester/Library/Developer/Xcode/iOS Device Logs/a.crash",
+            77,
+        ),
+        (
+            "/Users/tester/Library/iTunes/iPhone Software Updates/a.ipsw",
+            78,
+        ),
+        (
+            "/Users/tester/Library/Containers/com.example.boxed/Data/Library/Caches/a",
+            79,
+        ),
+        (
+            "/Users/tester/Library/Containers/com.example.boxed/Data/Documents/keep",
+            9000,
+        ),
+        (
+            "/Users/tester/Library/Containers/com.apple.mail/Data/Library/Caches/a",
+            7000,
+        ),
+        (
+            "/Users/tester/Library/Application Support/Example/Cache/a",
+            80,
+        ),
+        (
+            "/Users/tester/Library/Application Support/Example/Code Cache/a",
+            81,
+        ),
+        (
+            "/Users/tester/Library/Application Support/Example/GPUCache/a",
+            82,
+        ),
+        (
+            "/Users/tester/Library/Application Support/Example/CachedData/a",
+            83,
+        ),
+        (
+            "/Users/tester/Library/Application Support/Example/Service Worker/CacheStorage/a",
+            84,
+        ),
+        (
+            "/Users/tester/Library/Application Support/Example/settings.json",
+            9000,
+        ),
+        // Out of scope: project folders and user documents.
+        ("/Users/tester/Downloads/z", 9000),
+        ("/Users/tester/code/proj/node_modules/pkg/index.js", 9000),
+        ("/Users/tester/code/proj/target/debug/app", 9000),
+        ("/Users/tester/code/proj/.next/cache/x", 9000),
+        ("/Users/tester/Documents/x", 9000),
+        ("/Users/tester/Desktop/y", 9000),
+    ])
+}
+
+#[test]
+fn detector_builtin_loads() {
+    let rules = RuleSet::builtin().unwrap();
+    assert!(!rules.rules.is_empty());
+    for rule in &rules.rules {
+        assert!(!rule.reason.is_empty(), "{} has no reason", rule.id);
+        assert!(
+            !rule.side_effect.is_empty(),
+            "{} has no side effect",
+            rule.id
+        );
+    }
+}
+
+#[test]
+fn detector_load_dir_matches_builtin() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+    let mut from_dir: Vec<RuleId> = RuleSet::load_dir(&dir)
+        .unwrap()
+        .rules
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect();
+    let mut builtin: Vec<RuleId> = RuleSet::builtin()
+        .unwrap()
+        .rules
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect();
+    from_dir.sort();
+    builtin.sort();
+    assert_eq!(from_dir, builtin);
+}
+
+#[test]
+fn detector_every_builtin_rule_matches_its_target() {
+    let machine = fake_machine();
+    for rule in RuleSet::builtin().unwrap().rules {
+        let id = rule.id.clone();
+        let alone = RuleSet { rules: vec![rule] };
+        let found = run(&machine, &alone);
+        assert!(!found.is_empty(), "rule {id} matched nothing");
+        assert!(found.iter().all(|c| c.rule_id == id));
+    }
+}
+
+#[test]
+fn detector_builtin_strategies_follow_spec() {
+    let found = run(&fake_machine(), &RuleSet::builtin().unwrap());
+    let by_rule = |id: &str| {
+        found
+            .iter()
+            .find(|c| c.rule_id == id)
+            .unwrap_or_else(|| panic!("no candidate from {id}"))
+    };
+    let managed = |id: &str, action| {
+        assert_eq!(
+            by_rule(id).cleanup_strategy,
+            CleanupStrategy::ManagedOperation(action),
+            "{id}"
+        );
+    };
+    managed("user-trash", ManagedAction::EmptyTrash);
+    managed("core-simulator", ManagedAction::SimctlDeleteUnavailable);
+    managed("docker-desktop-data", ManagedAction::DockerPrune);
+    managed("pnpm-store", ManagedAction::PnpmStorePrune);
+    managed("pnpm-store-xdg", ManagedAction::PnpmStorePrune);
+    managed("npm-cache", ManagedAction::NpmCacheClean);
+
+    for id in ["ios-device-backups", "xcode-archives"] {
+        assert_eq!(by_rule(id).risk, RiskLevel::High, "{id}");
+        assert_eq!(by_rule(id).cleanup_strategy, CleanupStrategy::InspectOnly);
+    }
+    for id in ["vm-swap-sleepimage", "system-temp-folders"] {
+        assert_eq!(by_rule(id).risk, RiskLevel::Protected, "{id}");
+        assert_eq!(by_rule(id).cleanup_strategy, CleanupStrategy::InspectOnly);
+    }
+}
+
+#[test]
+fn detector_builtin_overlap_in_caches_yields_single_candidate() {
+    let found = run(&fake_machine(), &RuleSet::builtin().unwrap());
+    let playwright: Vec<_> = found
+        .iter()
+        .filter(|c| {
+            c.path
+                .starts_with("/Users/tester/Library/Caches/ms-playwright")
+        })
+        .collect();
+    assert_eq!(playwright.len(), 1);
+    assert_eq!(playwright[0].rule_id, "playwright-browsers");
+    assert_eq!(playwright[0].risk, RiskLevel::Medium);
+    assert_eq!(playwright[0].reasons.len(), 2);
+    assert_eq!(playwright[0].estimated_reclaimable_bytes, Some(900));
+}
+
+/// Non-`Library`, non-dot locations under home that rules may target, spelled out.
+const EXPLICIT_HOME_TARGETS: &[&str] = &["/Users/tester/go/pkg/mod"];
+
+#[test]
+fn detector_never_targets_project_or_user_folders() {
+    let found = run(&fake_machine(), &RuleSet::builtin().unwrap());
+    assert!(!found.is_empty());
+    for candidate in &found {
+        let Ok(rel) = candidate.path.strip_prefix(HOME) else {
+            continue; // system path, not under home
+        };
+        let top = rel
+            .components()
+            .next()
+            .unwrap()
+            .as_os_str()
+            .to_str()
+            .unwrap();
+        assert!(
+            top == "Library"
+                || top.starts_with('.')
+                || EXPLICIT_HOME_TARGETS.contains(&candidate.path.to_str().unwrap()),
+            "candidate outside allowed scope: {}",
+            candidate.path.display()
+        );
+        for forbidden in ["code", "Documents", "Desktop", "Downloads"] {
+            assert_ne!(top, forbidden, "{}", candidate.path.display());
+        }
+    }
+    println!("candidate paths: {:#?}", paths(&found));
+}
+
+#[test]
+fn detector_builtin_rule_targets_stay_in_scope() {
+    for rule in RuleSet::builtin().unwrap().rules {
+        let (Match::Path(target) | Match::ChildrenOf { dir: target, .. }) = &rule.target;
+        let ok = match target.strip_prefix("~/") {
+            Some(rest) => {
+                rest.starts_with("Library/")
+                    || rest.starts_with('.')
+                    || EXPLICIT_HOME_TARGETS
+                        .contains(&expand(target, Path::new(HOME)).to_str().unwrap())
+            }
+            None => target.starts_with("/Library/") || target.starts_with("/private/var/"),
+        };
+        assert!(ok, "rule {} targets {target}", rule.id);
+    }
+}
+
+#[test]
+fn detector_builtin_skips_apple_caches() {
+    let found = run(&fake_machine(), &RuleSet::builtin().unwrap());
+    let apple: Vec<_> = paths(&found)
+        .into_iter()
+        .filter(|path| path.contains("com.apple."))
+        .collect();
+    assert!(apple.is_empty(), "{apple:?}");
+}
+
+#[test]
+fn detector_builtin_nested_candidates_resolve_sensibly() {
+    let found = run(&fake_machine(), &RuleSet::builtin().unwrap());
+    let at = |path: &str| found.iter().find(|c| c.path == Path::new(path));
+
+    // Simulator devices (managed) and simulator caches (trash) are siblings: both listed.
+    let sim = "/Users/tester/Library/Developer/CoreSimulator";
+    assert!(at(sim).is_none());
+    assert_eq!(
+        at(&format!("{sim}/Devices")).unwrap().rule_id,
+        "core-simulator"
+    );
+    assert_eq!(
+        at(&format!("{sim}/Caches")).unwrap().rule_id,
+        "core-simulator-caches"
+    );
+
+    // Poetry environments (High, inspect only) displace the generic cache-folder candidate.
+    let poetry = "/Users/tester/Library/Caches/pypoetry";
+    assert!(at(poetry).is_none());
+    assert_eq!(
+        at(&format!("{poetry}/virtualenvs")).unwrap().risk,
+        RiskLevel::High
+    );
+
+    // Specific Low rules name their folder; the generic rule excludes them.
+    assert_eq!(
+        at("/Users/tester/Library/Caches/Homebrew").unwrap().rule_id,
+        "homebrew-cache"
+    );
+    assert_eq!(
+        at("/Users/tester/Library/Logs/CoreSimulator").unwrap().risk,
+        RiskLevel::Low
+    );
+    assert_eq!(
+        at("/Users/tester/Library/Logs/Example").unwrap().risk,
+        RiskLevel::Medium
+    );
+    assert_eq!(
+        at("/Users/tester/Library/Caches/com.spotify.client")
+            .unwrap()
+            .risk,
+        RiskLevel::Medium
+    );
+
+    // No candidate is nested inside another one.
+    for outer in &found {
+        for inner in &found {
+            assert!(
+                inner.path == outer.path || !inner.path.starts_with(&outer.path),
+                "{} is inside {}",
+                inner.path.display(),
+                outer.path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn detector_path_rule_yields_one_candidate_with_subtree_size() {
+    let rules = parse(&rule(
+        "a",
+        r#"path = "~/Library/A""#,
+        "low",
+        "move_to_trash",
+    ))
+    .unwrap();
+    let t = tree(&[
+        ("/Users/tester/Library/A/x", 3),
+        ("/Users/tester/Library/A/y", 4),
+    ]);
+    let found = run(&t, &rules);
+    assert_eq!(paths(&found), ["/Users/tester/Library/A"]);
+    assert_eq!(found[0].estimated_reclaimable_bytes, Some(7));
+    assert_eq!(found[0].rule_id, "a");
+    assert_eq!(found[0].rule_name, "Rule a");
+    assert_eq!(found[0].side_effect, "side effect a");
+    assert_eq!(found[0].cleanup_strategy, CleanupStrategy::MoveToTrash);
+    assert_eq!(t.path_of(found[0].node_id), found[0].path);
+}
+
+#[test]
+fn detector_children_of_yields_one_candidate_per_child_sorted_by_size() {
+    let rules = parse(&rule(
+        "c",
+        r#"children_of = "~/Library/Caches""#,
+        "low",
+        "move_to_trash",
+    ))
+    .unwrap();
+    let t = tree(&[
+        ("/Users/tester/Library/Caches/small/f", 1),
+        ("/Users/tester/Library/Caches/big/f", 30),
+        ("/Users/tester/Library/Caches/big/g", 30),
+        ("/Users/tester/Library/Caches/mid/f", 5),
+    ]);
+    let found = run(&t, &rules);
+    assert_eq!(
+        paths(&found),
+        [
+            "/Users/tester/Library/Caches/big",
+            "/Users/tester/Library/Caches/mid",
+            "/Users/tester/Library/Caches/small",
+        ]
+    );
+}
+
+#[test]
+fn detector_missing_or_out_of_tree_paths_do_not_match() {
+    let text = rule("a", r#"path = "~/Library/Missing""#, "low", "move_to_trash")
+        + &rule(
+            "b",
+            r#"children_of = "/Volumes/Other""#,
+            "low",
+            "move_to_trash",
+        );
+    let rules = parse(&text).unwrap();
+    let mut t = tree(&[("/Users/tester/Library/A/x", 3)]);
+    assert!(run(&t, &rules).is_empty());
+    // Tree rooted somewhere that does not contain the rule paths at all.
+    t.root_path = PathBuf::from("/Volumes/Data");
+    assert!(run(&t, &rules).is_empty());
+}
+
+#[test]
+fn detector_multi_rule_hit_keeps_all_reasons_and_most_conservative_risk() {
+    let text = rule(
+        "generic",
+        r#"children_of = "~/Library/Caches""#,
+        "low",
+        "move_to_trash",
+    ) + &rule(
+        "specific",
+        r#"path = "~/Library/Caches/tool""#,
+        "high",
+        "inspect_only",
+    );
+    let rules = parse(&text).unwrap();
+    let t = tree(&[("/Users/tester/Library/Caches/tool/f", 8)]);
+    let found = run(&t, &rules);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule_id, "specific");
+    assert_eq!(found[0].rule_name, "Rule specific");
+    assert_eq!(found[0].risk, RiskLevel::High);
+    assert_eq!(found[0].cleanup_strategy, CleanupStrategy::InspectOnly);
+    assert_eq!(found[0].reasons, ["reason generic", "reason specific"]);
+    assert_eq!(found[0].estimated_reclaimable_bytes, Some(8));
+}
+
+#[test]
+fn detector_descendant_of_candidate_is_dropped() {
+    let text = rule("parent", r#"path = "~/Library/A""#, "low", "move_to_trash")
+        + &rule(
+            "child",
+            r#"path = "~/Library/A/B/C""#,
+            "low",
+            "move_to_trash",
+        );
+    let rules = parse(&text).unwrap();
+    let t = tree(&[("/Users/tester/Library/A/B/C/f", 8)]);
+    let found = run(&t, &rules);
+    assert_eq!(paths(&found), ["/Users/tester/Library/A"]);
+    assert_eq!(found[0].rule_id, "parent");
+
+    // A managed or inspect-only ancestor also keeps a lower-risk trashable descendant out.
+    for strategy in ["inspect_only", "managed\"\nmanaged_action = \"docker_prune"] {
+        let text = rule("parent", r#"path = "~/Library/A""#, "medium", strategy)
+            + &rule(
+                "child",
+                r#"path = "~/Library/A/B/C""#,
+                "low",
+                "move_to_trash",
+            );
+        let found = run(&t, &parse(&text).unwrap());
+        assert_eq!(paths(&found), ["/Users/tester/Library/A"], "{strategy}");
+    }
+}
+
+#[test]
+fn detector_riskier_descendant_survives_and_ancestor_is_dropped() {
+    let text = rule("parent", r#"path = "~/Library/A""#, "low", "move_to_trash")
+        + &rule(
+            "child",
+            r#"path = "~/Library/A/B/C""#,
+            "medium",
+            "move_to_trash",
+        )
+        + &rule(
+            "sibling",
+            r#"path = "~/Library/A/other""#,
+            "low",
+            "move_to_trash",
+        );
+    let t = tree(&[
+        ("/Users/tester/Library/A/B/C/f", 8),
+        ("/Users/tester/Library/A/other/f", 2),
+    ]);
+    let found = run(&t, &parse(&text).unwrap());
+    assert_eq!(
+        paths(&found),
+        [
+            "/Users/tester/Library/A/B/C",
+            "/Users/tester/Library/A/other"
+        ]
+    );
+    assert_eq!(found[0].rule_id, "child");
+}
+
+#[test]
+fn detector_non_trashable_descendant_survives_trashable_ancestor() {
+    let t = tree(&[("/Users/tester/Library/A/B/C/f", 8)]);
+    for strategy in ["inspect_only", "managed\"\nmanaged_action = \"docker_prune"] {
+        // Same risk: only the strategy protects the descendant.
+        let text = rule(
+            "parent",
+            r#"path = "~/Library/A""#,
+            "medium",
+            "move_to_trash",
+        ) + &rule("child", r#"path = "~/Library/A/B/C""#, "medium", strategy);
+        let found = run(&t, &parse(&text).unwrap());
+        assert_eq!(paths(&found), ["/Users/tester/Library/A/B/C"], "{strategy}");
+        assert_eq!(found[0].rule_id, "child");
+    }
+}
+
+#[test]
+fn detector_equal_risk_tie_prefers_non_destructive_strategy() {
+    let trash = rule(
+        "trash",
+        r#"path = "~/Library/A""#,
+        "medium",
+        "move_to_trash",
+    );
+    let trash2 = rule(
+        "trash2",
+        r#"path = "~/Library/A""#,
+        "medium",
+        "move_to_trash",
+    );
+    let managed = rule("managed", r#"path = "~/Library/A""#, "medium", "managed").replace(
+        "strategy = \"managed\"",
+        "strategy = \"managed\"\nmanaged_action = \"docker_prune\"",
+    );
+    let inspect = rule(
+        "inspect",
+        r#"path = "~/Library/A""#,
+        "medium",
+        "inspect_only",
+    );
+    let low_inspect = rule(
+        "low-inspect",
+        r#"path = "~/Library/A""#,
+        "low",
+        "inspect_only",
+    );
+    let t = tree(&[("/Users/tester/Library/A/f", 8)]);
+    let winner = |text: String| {
+        let found = run(&t, &parse(&text).unwrap());
+        assert_eq!(found.len(), 1);
+        found[0].rule_id.clone()
+    };
+    assert_eq!(winner(trash.clone() + &managed + &inspect), "inspect");
+    assert_eq!(winner(trash.clone() + &managed), "managed");
+    assert_eq!(winner(managed.clone() + &trash), "managed");
+    // Equal risk and strategy: load order.
+    assert_eq!(winner(trash.clone() + &trash2), "trash");
+    assert_eq!(winner(trash2 + &trash), "trash2");
+    // Risk still comes first.
+    assert_eq!(winner(low_inspect + &trash), "trash");
+}
+
+#[test]
+fn detector_rejects_forbidden_targets_at_load() {
+    for target in [
+        r#"path = "/""#,
+        r#"children_of = "/""#,
+        r#"path = "~""#,
+        r#"path = "~/""#,
+        r#"children_of = "~""#,
+        r#"children_of = "~/""#,
+        r#"children_of = "~/Library""#,
+        r#"children_of = "~/Library/""#,
+        r#"path = "~/Documents""#,
+        r#"children_of = "~/Documents""#,
+        r#"path = "~/Documents/Work/cache""#,
+        r#"path = "~/Desktop/x""#,
+        r#"children_of = "~/Downloads""#,
+        r#"path = "~/Pictures/Photos Library.photoslibrary""#,
+        r#"path = "~/Movies""#,
+        r#"path = "~/Music/Music""#,
+        r#"path = "~/Library/../Documents""#,
+    ] {
+        let result = parse(&rule("bad-rule", target, "low", "move_to_trash"));
+        assert!(
+            matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
+            "{target} was not rejected: {result:?}"
+        );
+    }
+    // Still allowed.
+    for target in [
+        r#"path = "~/Library""#,
+        r#"path = "~/go/pkg/mod""#,
+        r#"children_of = "~/Library/Caches""#,
+        r#"path = "/private/var/vm""#,
+        r#"path = "~/Library/Application Support/Documents""#,
+    ] {
+        assert!(
+            parse(&rule("ok", target, "low", "move_to_trash")).is_ok(),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn detector_children_of_exclude_skips_exact_names_and_prefixes() {
+    let rules = parse(&rule(
+        "c",
+        "children_of = \"~/Library/Caches\"\nexclude = [\"com.apple.*\", \"pnpm\"]",
+        "low",
+        "move_to_trash",
+    ))
+    .unwrap();
+    let t = tree(&[
+        ("/Users/tester/Library/Caches/com.apple.Safari/f", 1),
+        ("/Users/tester/Library/Caches/com.apple.bird/f", 1),
+        ("/Users/tester/Library/Caches/pnpm/f", 1),
+        ("/Users/tester/Library/Caches/pnpm-other/f", 3),
+        ("/Users/tester/Library/Caches/com.applesauce/f", 2),
+    ]);
+    assert_eq!(
+        paths(&run(&t, &rules)),
+        [
+            "/Users/tester/Library/Caches/pnpm-other",
+            "/Users/tester/Library/Caches/com.applesauce",
+        ]
+    );
+}
+
+#[test]
+fn detector_children_of_subpath_targets_nested_node_when_present() {
+    let rules = parse(&rule(
+        "c",
+        "children_of = \"~/Library/Containers\"\nsubpath = \"Data/Library/Caches\"\nexclude = [\"skip.*\"]",
+        "low",
+        "move_to_trash",
+    ))
+    .unwrap();
+    let t = tree(&[
+        (
+            "/Users/tester/Library/Containers/a/Data/Library/Caches/f",
+            4,
+        ),
+        ("/Users/tester/Library/Containers/a/Data/Documents/f", 100),
+        ("/Users/tester/Library/Containers/b/Data/Documents/f", 100),
+        (
+            "/Users/tester/Library/Containers/skip.me/Data/Library/Caches/f",
+            9,
+        ),
+    ]);
+    let found = run(&t, &rules);
+    assert_eq!(
+        paths(&found),
+        ["/Users/tester/Library/Containers/a/Data/Library/Caches"]
+    );
+    assert_eq!(found[0].estimated_reclaimable_bytes, Some(4));
+}
+
+#[test]
+fn detector_rejects_bad_exclude_and_subpath() {
+    let with = |extra: &str| {
+        parse(&rule(
+            "bad-rule",
+            &format!("children_of = \"~/Library/Caches\"\n{extra}"),
+            "low",
+            "move_to_trash",
+        ))
+    };
+    for extra in [
+        r#"exclude = ["*.apple"]"#,
+        r#"exclude = ["com.*.apple"]"#,
+        r#"exclude = ["com.**"]"#,
+        r#"exclude = ["*"]"#,
+        r#"exclude = [""]"#,
+        r#"exclude = ["a/b"]"#,
+        r#"subpath = "/Data/Caches""#,
+        r#"subpath = "../Documents""#,
+        r#"subpath = "Data/../../x""#,
+        r#"subpath = """#,
+    ] {
+        let result = with(extra);
+        assert!(
+            matches!(&result, Err(RuleError::Invalid(msg)) if msg.contains("bad-rule")),
+            "{extra} was not rejected: {result:?}"
+        );
+    }
+    assert!(with(r#"exclude = ["com.apple.*", "pnpm"]"#).is_ok());
+    assert!(with(r#"subpath = "Service Worker/CacheStorage""#).is_ok());
+
+    // Modifiers are not allowed on `path` rules.
+    for extra in [r#"exclude = ["a"]"#, r#"subpath = "a""#] {
+        let text = rule(
+            "bad-rule",
+            &format!("path = \"~/Library/A\"\n{extra}"),
+            "low",
+            "move_to_trash",
+        );
+        assert!(
+            matches!(parse(&text), Err(RuleError::Invalid(_))),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn detector_protected_descendant_survives_and_ancestor_is_dropped() {
+    let text = rule(
+        "parent",
+        r#"path = "~/Library/A""#,
+        "medium",
+        "move_to_trash",
+    ) + &rule(
+        "vault",
+        r#"path = "~/Library/A/B/vault""#,
+        "protected",
+        "inspect_only",
+    ) + &rule(
+        "sibling",
+        r#"path = "~/Library/A/other""#,
+        "low",
+        "move_to_trash",
+    );
+    let rules = parse(&text).unwrap();
+    let t = tree(&[
+        ("/Users/tester/Library/A/B/vault/f", 8),
+        ("/Users/tester/Library/A/other/f", 2),
+    ]);
+    let found = run(&t, &rules);
+    assert_eq!(
+        paths(&found),
+        [
+            "/Users/tester/Library/A/B/vault",
+            "/Users/tester/Library/A/other",
+        ]
+    );
+    assert_eq!(found[0].risk, RiskLevel::Protected);
+}
+
+#[test]
+fn detector_disabled_rule_is_ignored() {
+    let text = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash")
+        .replace("enabled = true", "enabled = false");
+    let rules = parse(&text).unwrap();
+    assert_eq!(rules.rules.len(), 1);
+    let t = tree(&[("/Users/tester/Library/A/x", 3)]);
+    assert!(run(&t, &rules).is_empty());
+}
+
+#[test]
+fn detector_rejects_unknown_field_such_as_command() {
+    let base = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash");
+    assert!(parse(&base).is_ok());
+    for (section, extra) in [
+        ("[rules.cleanup]", "command = \"rm -rf\""),
+        ("[rules.match]", "command = \"rm -rf\""),
+        ("[rules.assessment]", "script = \"x\""),
+        ("enabled = true", "command = \"rm -rf\""),
+    ] {
+        let text = base.replace(section, &format!("{section}\n{extra}"));
+        assert!(
+            matches!(parse(&text), Err(RuleError::Parse { .. })),
+            "extra field after {section} was accepted"
+        );
+    }
+}
+
+#[test]
+fn detector_rejects_duplicate_rule_id() {
+    let text = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash")
+        + &rule("a", r#"path = "~/Library/B""#, "low", "move_to_trash");
+    assert!(matches!(parse(&text), Err(RuleError::Invalid(msg)) if msg.contains("duplicate")));
+}
+
+#[test]
+fn detector_rejects_match_with_both_or_neither_key() {
+    let both = rule(
+        "a",
+        "path = \"~/Library/A\"\nchildren_of = \"~/Library/B\"",
+        "low",
+        "move_to_trash",
+    );
+    assert!(matches!(parse(&both), Err(RuleError::Invalid(_))));
+    let neither = rule("a", "", "low", "move_to_trash");
+    assert!(matches!(parse(&neither), Err(RuleError::Invalid(_))));
+    let relative = rule("a", r#"path = "Library/A""#, "low", "move_to_trash");
+    assert!(matches!(parse(&relative), Err(RuleError::Invalid(_))));
+}
+
+#[test]
+fn detector_managed_strategy_requires_matching_action() {
+    let missing = rule("a", r#"path = "~/Library/A""#, "low", "managed");
+    assert!(matches!(parse(&missing), Err(RuleError::Invalid(_))));
+
+    let ok = missing.replace(
+        "strategy = \"managed\"",
+        "strategy = \"managed\"\nmanaged_action = \"docker_prune\"",
+    );
+    assert_eq!(
+        parse(&ok).unwrap().rules[0].strategy,
+        CleanupStrategy::ManagedOperation(ManagedAction::DockerPrune)
+    );
+
+    let stray = rule("a", r#"path = "~/Library/A""#, "low", "move_to_trash").replace(
+        "strategy = \"move_to_trash\"",
+        "strategy = \"move_to_trash\"\nmanaged_action = \"docker_prune\"",
+    );
+    assert!(matches!(parse(&stray), Err(RuleError::Invalid(_))));
+
+    let unknown = ok.replace("docker_prune", "run_shell");
+    assert!(matches!(parse(&unknown), Err(RuleError::Parse { .. })));
+}

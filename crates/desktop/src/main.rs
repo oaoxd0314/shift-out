@@ -1,0 +1,470 @@
+//! shift-out desktop: scan, inspect junk, review and run a cleanup, show history.
+//! Rendering only lives in this file and the `*_view` modules; the logic is in
+//! `session`, `explore` and `sunburst`.
+
+mod analyzer_view;
+mod explore;
+mod format;
+mod history_view;
+mod junk_view;
+mod session;
+mod sunburst;
+mod ui;
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, App, Application, Bounds, Context, PathPromptOptions, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size,
+};
+use shift_out_core::model::{NodeId, ScanProgress};
+use shift_out_core::platform::macos::MacOs;
+use shift_out_core::platform::{DiskUsage, Platform};
+use shift_out_core::scanner::{self, ScanOptions};
+use shift_out_core::storage::HistoryEntry;
+
+use explore::DirView;
+use format::human;
+use session::Session;
+use ui::Button;
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Analyzer,
+    Junk,
+    History,
+}
+
+struct Running {
+    generation: u64,
+    root: PathBuf,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<ScanProgress>>>,
+}
+
+struct ShiftOut {
+    home: PathBuf,
+    db: PathBuf,
+    view: View,
+    /// Scan root shown in the header; the next Scan/Rescan uses it.
+    root: PathBuf,
+    usage: Option<DiskUsage>,
+    running: Option<Running>,
+    generation: u64,
+    session: Option<Session>,
+    /// Analyzer: directory on screen, with its cached chart layout and rows.
+    dir_view: Option<Rc<DirView>>,
+    hovered: Option<usize>,
+    /// Junk Inspector: candidate shown in the detail panel.
+    focused: Option<usize>,
+    history: Vec<HistoryEntry>,
+    message: Option<String>,
+}
+
+impl ShiftOut {
+    fn new() -> Self {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+        ShiftOut {
+            db: home.join("Library/Application Support/shift-out/history.db"),
+            usage: MacOs.disk_usage(&home).ok(),
+            root: home.clone(),
+            home,
+            view: View::Analyzer,
+            running: None,
+            generation: 0,
+            session: None,
+            dir_view: None,
+            hovered: None,
+            focused: None,
+            history: Vec::new(),
+            message: None,
+        }
+    }
+
+    fn start_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(None));
+        self.message = None;
+        self.usage = MacOs.disk_usage(&root).ok();
+        self.root = root.clone();
+        self.running = Some(Running {
+            generation,
+            root: root.clone(),
+            started: Instant::now(),
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+        });
+
+        // The scan and junk detection run on the thread pool.
+        let (home, db) = (self.home.clone(), self.db.clone());
+        let scan = cx.background_executor().spawn(async move {
+            let mut on_progress = |p: ScanProgress| *progress.lock().unwrap() = Some(p);
+            let result = scanner::scan(&root, &ScanOptions::default(), &cancel, &mut on_progress);
+            Session::new(home, root, db, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = scan.await;
+            this.update(cx, |this, cx| this.finish_scan(generation, outcome, cx))
+                .ok();
+        })
+        .detach();
+        // Progress is read from the shared slot a few times a second, not pushed per entry.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let still_running = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.running
+                        .as_ref()
+                        .is_some_and(|r| r.generation == generation)
+                });
+                if !still_running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Cancelled scans are thrown away; the previous scan, if any, stays on screen.
+    fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        if let Some(running) = self.running.take() {
+            running.cancel.store(true, Ordering::Relaxed);
+            if let Some(session) = &self.session {
+                self.root = session.root.clone();
+            }
+            cx.notify();
+        }
+    }
+
+    fn finish_scan(
+        &mut self,
+        generation: u64,
+        outcome: Result<Session, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .running
+            .as_ref()
+            .is_none_or(|r| r.generation != generation)
+        {
+            return;
+        }
+        self.running = None;
+        match outcome {
+            Ok(session) => {
+                self.usage = MacOs.disk_usage(&session.root).ok();
+                let root_id = session.tree().root_id;
+                self.session = Some(session);
+                self.focused = None;
+                self.show_dir(root_id);
+            }
+            Err(err) => self.message = Some(format!("Scan failed: {err}")),
+        }
+        cx.notify();
+    }
+
+    /// Rebuilds the cached chart and rows; called only when the directory changes.
+    fn show_dir(&mut self, dir: NodeId) {
+        if let Some(session) = &self.session {
+            self.dir_view = Some(Rc::new(explore::dir_view(session.tree(), dir)));
+            self.hovered = None;
+        }
+    }
+
+    fn open_dir(&mut self, target: NodeId, cx: &mut Context<Self>) {
+        let (Some(session), Some(view)) = (&self.session, &self.dir_view) else {
+            return;
+        };
+        let next = explore::enter(session.tree(), view.dir, target);
+        if next != view.dir {
+            self.show_dir(next);
+            cx.notify();
+        }
+    }
+
+    fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            let path = session.tree().path_of(id);
+            self.message = MacOs
+                .reveal_in_file_manager(&path)
+                .err()
+                .map(|err| format!("Could not reveal in Finder: {err}"));
+            cx.notify();
+        }
+    }
+
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Scan".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.start_scan(path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn show_history(&mut self, cx: &mut Context<Self>) {
+        self.view = View::History;
+        self.reload_history();
+        cx.notify();
+    }
+
+    fn reload_history(&mut self) {
+        let loaded = shift_out_core::storage::History::open(&self.db).and_then(|h| h.list());
+        match loaded {
+            Ok(entries) => self.history = entries,
+            Err(err) => self.message = Some(format!("Could not read the history: {err}")),
+        }
+    }
+
+    // --- rendering ---
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, label: &'static str, view: View, cx: &mut Context<Self>| {
+            let active = self.view == view;
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(rgb(if active { ui::TEXT } else { ui::MUTED }))
+                .when(active, |d| d.bg(rgb(ui::PANEL_HI)))
+                .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if view == View::History {
+                        this.show_history(cx);
+                    } else {
+                        this.view = view;
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .w(px(190.))
+            .flex_none()
+            .h_full()
+            .bg(rgb(ui::PANEL))
+            // Room for the traffic lights of the transparent title bar.
+            .pt(px(44.))
+            .px_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(ui::MUTED))
+                    .child("OVERVIEW"),
+            )
+            .child(item("nav-analyzer", "Disk Analyzer", View::Analyzer, cx))
+            .child(item("nav-junk", "Junk Inspector", View::Junk, cx))
+            .child(div().my_2().h(px(1.)).bg(rgb(ui::BORDER)))
+            .child(item("nav-history", "History", View::History, cx))
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = match self.root.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => self.root.display().to_string(),
+        };
+        let scanned = self.session.as_ref().filter(|s| s.root == self.root);
+        let (total, status) = match (&self.running, scanned) {
+            (Some(_), _) => (None, "Scanning…"),
+            (None, Some(s)) if s.result.complete => (Some(s.covered()), "Scan completed"),
+            (None, Some(s)) => (Some(s.covered()), "Scan incomplete"),
+            (None, None) => (None, "Not scanned"),
+        };
+        let total = match (total, &self.usage) {
+            (Some(covered), _) => format!("{} scanned", human(covered)),
+            (None, Some(usage)) => format!("{} volume", human(usage.total_bytes)),
+            (None, None) => "Size unknown".to_string(),
+        };
+        let scan_button = if self.running.is_some() {
+            ui::button("scan", "Cancel", Button::Secondary, true)
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx)))
+        } else {
+            let label = if scanned.is_some() { "Rescan" } else { "Scan" };
+            ui::button("scan", label, Button::Primary, true).on_click(cx.listener(
+                |this, _, _, cx| {
+                    let root = this.root.clone();
+                    this.start_scan(root, cx);
+                },
+            ))
+        };
+        let volume = self.usage.map(|usage| {
+            let used = usage.total_bytes.saturating_sub(usage.free_bytes);
+            let fraction = if usage.total_bytes == 0 {
+                0.0
+            } else {
+                used as f32 / usage.total_bytes as f32
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded_sm()
+                        .bg(rgb(ui::PANEL_HI))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_sm()
+                                .bg(rgb(ui::ACCENT)),
+                        ),
+                )
+                .child(div().text_xs().text_color(rgb(ui::MUTED)).child(format!(
+                    "Volume: {} used · {} free of {}",
+                    human(used),
+                    human(usage.free_bytes),
+                    human(usage.total_bytes)
+                )))
+        });
+        div()
+            .flex_none()
+            .px_6()
+            .pt_4()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_xl().truncate().child(name))
+                            .child(
+                                div()
+                                    .text_color(rgb(ui::MUTED))
+                                    .child(format!("{total} · {status}")),
+                            ),
+                    )
+                    .child(scan_button),
+            )
+            .children(volume)
+            .children(self.message.clone().map(ui::notice))
+    }
+
+    fn progress_panel(&self, running: &Running) -> AnyElement {
+        let progress = running.progress.lock().unwrap().clone();
+        let (entries, bytes, dir) = match progress {
+            Some(p) => (p.scanned_entries, p.scanned_bytes, p.current_dir),
+            None => (0, 0, running.root.clone()),
+        };
+        let line = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(130.))
+                        .flex_none()
+                        .text_color(rgb(ui::MUTED))
+                        .child(label),
+                )
+                .child(div().min_w(px(0.)).truncate().child(value))
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_2()
+            .px_6()
+            .child(div().text_xl().pb_2().child("Scanning…"))
+            .child(line("Entries scanned", entries.to_string()))
+            .child(line("Found so far", human(bytes)))
+            .child(line(
+                "Elapsed",
+                format::elapsed(running.started.elapsed().as_secs()),
+            ))
+            .child(line("Current folder", format::tilde(&dir, &self.home)))
+            .into_any_element()
+    }
+}
+
+impl Render for ShiftOut {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match (self.view, &self.running) {
+            (View::History, _) => self.history_view(cx),
+            (_, Some(running)) => self.progress_panel(running),
+            (View::Analyzer, None) => self.analyzer_view(cx),
+            (View::Junk, None) => self.junk_view(cx),
+        };
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(ui::BG))
+            .text_color(rgb(ui::TEXT))
+            .text_sm()
+            .child(self.sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .pt(px(20.))
+                    .flex()
+                    .flex_col()
+                    .child(self.header(cx))
+                    .child(div().flex_1().min_h(px(0.)).child(body)),
+            )
+    }
+}
+
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(980.), px(680.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Disk Inspector".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| ShiftOut::new()),
+        )
+        .unwrap();
+        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.activate(true);
+    });
+}

@@ -1,0 +1,13 @@
+[package]
+name = "shift-out-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shift-out-core = { path = "../core" }
+# `runtime_shaders` compiles the Metal shaders at app start-up, so the build does not need
+# the `metal` compiler that only ships with full Xcode.
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+
+[dev-dependencies]
+tempfile = "3"

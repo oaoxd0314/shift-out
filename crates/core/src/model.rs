@@ -1,0 +1,263 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+pub type NodeId = u32;
+pub type RuleId = String;
+pub type CleanupPlanId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub device_id: u64,
+    pub inode: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScanStatus {
+    Ok,
+    PermissionDenied,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileNode {
+    pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub name: OsString,
+    pub kind: FileKind,
+    /// For directories: aggregated total of the subtree.
+    pub logical_size: u64,
+    /// For directories: aggregated total of the subtree.
+    pub allocated_size: u64,
+    pub modified_at: Option<SystemTime>,
+    pub identity: Option<FileIdentity>,
+    pub scan_status: ScanStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTree {
+    /// Arena; `nodes[id as usize].id == id`.
+    pub nodes: Vec<FileNode>,
+    pub root_id: NodeId,
+    /// Absolute path of the root node. The root node's `name` is not used for path building.
+    pub root_path: PathBuf,
+    /// `children_index[id as usize]` = child ids of node `id`. Same length as `nodes`.
+    pub children_index: Vec<Vec<NodeId>>,
+}
+
+impl FileTree {
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        &self.children_index[id as usize]
+    }
+
+    pub fn node(&self, id: NodeId) -> &FileNode {
+        &self.nodes[id as usize]
+    }
+
+    pub fn path_of(&self, id: NodeId) -> PathBuf {
+        let mut names = Vec::new();
+        let mut cur = id;
+        while cur != self.root_id {
+            let node = self.node(cur);
+            names.push(&node.name);
+            match node.parent_id {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        let mut path = self.root_path.clone();
+        path.extend(names.into_iter().rev());
+        path
+    }
+
+    pub fn find(&self, path: &Path) -> Option<NodeId> {
+        let rel = path.strip_prefix(&self.root_path).ok()?;
+        let mut cur = self.root_id;
+        for component in rel.components() {
+            let name = component.as_os_str();
+            cur = *self
+                .children(cur)
+                .iter()
+                .find(|&&child| self.node(child).name == name)?;
+        }
+        Some(cur)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub scanned_entries: u64,
+    pub scanned_bytes: u64,
+    pub current_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanError {
+    pub path: PathBuf,
+    /// `PermissionDenied` or `Error`.
+    pub kind: ScanStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+    Protected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Regenerability {
+    Regenerable,
+    #[serde(rename = "conditional")]
+    ConditionallyRegenerable,
+    NotRegenerable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedAction {
+    DockerPrune,
+    SimctlDeleteUnavailable,
+    TmutilDeleteLocalSnapshots,
+    PnpmStorePrune,
+    NpmCacheClean,
+    EmptyTrash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupStrategy {
+    MoveToTrash,
+    PermanentDelete,
+    ManagedOperation(ManagedAction),
+    InspectOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JunkCategory {
+    Cache,
+    Logs,
+    Trash,
+    Developer,
+    AppLeftover,
+    Backup,
+    System,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JunkCandidate {
+    pub node_id: NodeId,
+    pub path: PathBuf,
+    pub rule_id: RuleId,
+    pub rule_name: String,
+    pub category: JunkCategory,
+    pub risk: RiskLevel,
+    pub reasons: Vec<String>,
+    pub side_effect: String,
+    pub regenerability: Regenerability,
+    pub estimated_reclaimable_bytes: Option<u64>,
+    pub cleanup_strategy: CleanupStrategy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupItem {
+    pub path: PathBuf,
+    pub identity: Option<FileIdentity>,
+    pub kind: FileKind,
+    pub strategy: CleanupStrategy,
+    pub risk: RiskLevel,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPlan {
+    pub id: CleanupPlanId,
+    pub items: Vec<CleanupItem>,
+    pub estimated_bytes: Option<u64>,
+    pub created_at: SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemOutcome {
+    Trashed,
+    WouldTrash,
+    Skipped(String),
+    Failed(String),
+    NotExecuted(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub plan_id: CleanupPlanId,
+    pub dry_run: bool,
+    pub results: Vec<(CleanupItem, ItemOutcome)>,
+    pub started_at: SystemTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: NodeId, parent_id: Option<NodeId>, name: &str, kind: FileKind) -> FileNode {
+        FileNode {
+            id,
+            parent_id,
+            name: name.into(),
+            kind,
+            logical_size: 0,
+            allocated_size: 0,
+            modified_at: None,
+            identity: None,
+            scan_status: ScanStatus::Ok,
+        }
+    }
+
+    #[test]
+    fn model_file_tree_accessors() {
+        // /scan/root            (0)
+        // /scan/root/sub        (1)
+        // /scan/root/sub/a.txt  (2)
+        let tree = FileTree {
+            nodes: vec![
+                node(0, None, "root", FileKind::Directory),
+                node(1, Some(0), "sub", FileKind::Directory),
+                node(2, Some(1), "a.txt", FileKind::File),
+            ],
+            root_id: 0,
+            root_path: PathBuf::from("/scan/root"),
+            children_index: vec![vec![1], vec![2], vec![]],
+        };
+
+        assert_eq!(tree.children(0), &[1]);
+        assert_eq!(tree.children(1), &[2]);
+        assert!(tree.children(2).is_empty());
+        assert_eq!(tree.node(2).name, "a.txt");
+
+        assert_eq!(tree.path_of(0), PathBuf::from("/scan/root"));
+        assert_eq!(tree.path_of(1), PathBuf::from("/scan/root/sub"));
+        assert_eq!(tree.path_of(2), PathBuf::from("/scan/root/sub/a.txt"));
+
+        assert_eq!(tree.find(Path::new("/scan/root")), Some(0));
+        assert_eq!(tree.find(Path::new("/scan/root/sub")), Some(1));
+        assert_eq!(tree.find(Path::new("/scan/root/sub/a.txt")), Some(2));
+        assert_eq!(tree.find(Path::new("/scan/root/missing")), None);
+        assert_eq!(tree.find(Path::new("/elsewhere")), None);
+    }
+}

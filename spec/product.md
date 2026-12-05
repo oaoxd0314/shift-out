@@ -1,0 +1,84 @@
+# Product
+
+## 核心訴求
+
+把 Mac 上的 System Data 盡可能減到最少。
+
+DaisyDisk 回答的是「空間去哪了」。這個工具要回答的是「哪些東西佔了空間，而且我其實不需要」，並且能安全地把它清掉。
+
+其他功能都為這件事服務。一個功能如果不能幫忙找出或清掉 System Data，就排在後面。
+
+## System Data 是什麼
+
+macOS 儲存空間設定裡的 System Data 大致是「歸不進 App、文件、照片等類別的其他所有東西」，主要來源：
+
+- `~/Library` 底下的快取、紀錄檔、Application Support、Containers、Developer 資料
+- `/Library` 與 `/private/var` 底下的系統層快取、紀錄檔、暫存檔
+- APFS local snapshot（Time Machine 產生）
+- swap 與 sleepimage
+- 垃圾桶內尚未清空的內容
+
+這代表兩件事：
+
+1. 主戰場是 `~/Library`，不是使用者的專案資料夾。專案資料夾內的內容（`node_modules`、`target`、`.next`、Nx cache、`__pycache__`、virtual environment、Git worktree）不算 System Data，這個工具不清。
+2. 有一部分 System Data 不是檔案掃描看得到的（snapshot、受限目錄）。工具必須把這塊差額標成 Unaccounted Space 顯示出來，不能假裝不存在。
+
+具體清除目標見 [junk-detection.md](junk-detection.md)。
+
+## 三個領域
+
+| 領域 | 做什麼 | 定位 |
+|---|---|---|
+| Disk Analyzer | 掃描、容量統計、旭日圖、目錄探索 | 基礎，讓使用者看得到空間分布 |
+| Junk Inspector | 辨識可清除項目，附上理由與風險 | 產品的差異所在 |
+| Cleanup Engine | 安全清除、回報實際回收的空間 | 把辨識結果變成真的空間 |
+
+Developer Inspector 是 Junk Inspector 裡針對開發工具的一組規則與一個專屬畫面，不是第四個引擎。
+
+## 兩個 client
+
+- **CLI**：headless 掃描、列出候選項目、執行清除。先做，用來驗證引擎，也可以單獨使用。
+- **GPUI Desktop**：旭日圖與檢視、勾選、確認的完整介面。
+
+兩者只透過 Application Layer 使用引擎，功能上 CLI 做得到的 Desktop 都做得到，反之不必然。
+
+CLI（binary 名稱 `shift-out`）的指令：
+
+| 指令 | 作用 | 旗標 |
+|---|---|---|
+| `scan [PATH]` | 掃描並列出最大的項目，唯讀 | |
+| `junk [PATH]` | 列出候選項目、理由、風險、副作用，唯讀 | `--json` |
+| `clean [PATH]` | 把低風險項目移到垃圾桶；預設是 dry run | `--include-medium`、`--execute`、`--yes` |
+| `history` | 列出過去的清除紀錄 | |
+
+`PATH` 預設是 home。全域旗標：`--home`（規則裡 `~` 的展開位置與預設掃描根目錄）、`--db`（清除紀錄資料庫）。`--execute` 會要求輸入 `yes` 確認，`--yes` 跳過這個確認。
+
+## UI 構想
+
+參考圖：[assets/ui-concept.png](assets/ui-concept.png)
+
+- 深色主題，單一視窗，左側 sidebar，右側主內容。
+- Sidebar：Disk Analyzer、Junk Inspector、Duplicates、Developer、Applications，分隔線下方是 History、Settings。
+- 主內容上方：磁碟名稱、容量與掃描狀態（例：`512 GB SSD · Scan completed`）、重新掃描按鈕、一條依類別分色的容量條。
+- Disk Analyzer 主體是旭日圖，中心顯示已用容量；點擊區塊往下鑽，搭配 breadcrumb 返回。
+
+這是起點，不是定稿。
+
+目前做出來的：
+
+- Sidebar 只有三項：Disk Analyzer、Junk Inspector、History。Duplicates、Developer、Applications、Settings 都還沒做。
+- Disk Analyzer：旭日圖、breadcrumb、目前目錄的子項目清單。只能看，不能刪。
+- Junk Inspector 的流程：候選清單 → Review Cleanup（dry run）→ 明確確認 → 結果 → 重新掃描。真正的清除只能從確認按鈕觸發；清除後這次掃描視為過期，必須重新掃描才能再清。
+- History：清除紀錄，dry run 也列出。
+
+## 不做
+
+- 清除專案資料夾內的任何內容（`node_modules`、`target`、`.next`、Nx cache、`__pycache__`、virtual environment、Git worktree）
+- Windows、Linux
+- 記憶體清理、系統加速
+- 防毒
+- AI 判斷垃圾檔案
+- 背景常駐、自動清除
+- 帳號、雲端同步
+- 需要 root 的操作、繞過 TCC 或 SIP
+- 精確計算 APFS 共享區塊的可回收容量

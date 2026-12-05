@@ -1,0 +1,301 @@
+# Built-in rules: macOS user and system locations.
+# Schema: spec/junk-detection.md. Unknown fields are a load error.
+
+[[rules]]
+id = "app-caches"
+name = "App Caches"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Caches"
+# com.apple.* is left to macOS; the other names have their own rule in developer.toml.
+exclude = ["com.apple.*", "pnpm", "Homebrew", "go-build", "Yarn", "CocoaPods"]
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Per-app cache folder in ~/Library/Caches"
+side_effect = "Quit the app first; it rebuilds its cache on next launch, which may be slower"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "user-logs"
+name = "User Logs"
+category = "logs"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Logs"
+# com.apple.* is left to macOS; CoreSimulator has its own rule in developer.toml.
+exclude = ["com.apple.*", "CoreSimulator"]
+
+[rules.assessment]
+risk = "medium"
+regenerability = "not_regenerable"
+reason = "Log files written by apps into ~/Library/Logs"
+side_effect = "Past logs and crash reports are no longer available for troubleshooting"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "system-logs"
+name = "System-wide Logs"
+category = "logs"
+enabled = true
+
+[rules.match]
+children_of = "/Library/Logs"
+# com.apple.* is left to macOS.
+exclude = ["com.apple.*"]
+
+[rules.assessment]
+risk = "medium"
+regenerability = "not_regenerable"
+reason = "Log files written by system services and installers into /Library/Logs"
+side_effect = "Past diagnostic reports are no longer available; removal needs admin rights"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "user-trash"
+name = "Trash"
+category = "trash"
+enabled = true
+
+[rules.match]
+path = "~/.Trash"
+
+[rules.assessment]
+risk = "low"
+regenerability = "not_regenerable"
+reason = "Items already moved to the Trash but not yet emptied"
+side_effect = "Trashed items can no longer be put back"
+
+[rules.cleanup]
+strategy = "managed"
+managed_action = "empty_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "ios-device-backups"
+name = "iOS Device Backups"
+category = "backup"
+enabled = true
+
+[rules.match]
+path = "~/Library/Application Support/MobileSync/Backup"
+
+[rules.assessment]
+risk = "high"
+regenerability = "not_regenerable"
+reason = "Local iPhone/iPad backups made by Finder"
+side_effect = "A deleted backup cannot be restored; manage backups in Finder instead"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "vm-swap-sleepimage"
+name = "Swap and Sleep Image"
+category = "system"
+enabled = true
+
+[rules.match]
+path = "/private/var/vm"
+
+[rules.assessment]
+risk = "protected"
+regenerability = "regenerable"
+reason = "Swap files and the hibernation image owned by the kernel"
+side_effect = "Must not be removed by hand; macOS resizes these itself"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "system-temp-folders"
+name = "System Temporary Folders"
+category = "system"
+enabled = true
+
+[rules.match]
+path = "/private/var/folders"
+
+[rules.assessment]
+risk = "protected"
+regenerability = "conditional"
+reason = "Per-user temporary and cache folders managed by macOS"
+side_effect = "Must not be removed by hand; running apps and system services keep live files here"
+
+[rules.cleanup]
+strategy = "inspect_only"
+requires_confirmation = true
+
+[[rules]]
+id = "spotify-cache"
+name = "Spotify Cache"
+category = "cache"
+enabled = true
+
+[rules.match]
+path = "~/Library/Caches/com.spotify.client"
+
+[rules.assessment]
+risk = "medium"
+regenerability = "conditional"
+reason = "Spotify streaming cache, which may also hold offline data"
+side_effect = "Quit Spotify first; cached and offline tracks take a long time to download again"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "sandboxed-app-caches"
+name = "Sandboxed App Caches"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Containers"
+subpath = "Data/Library/Caches"
+exclude = ["com.apple.*"]
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Cache folder inside a sandboxed app's container"
+side_effect = "Quit the app first; it rebuilds its cache on next launch"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "app-support-cache"
+name = "App Web Cache"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Application Support"
+subpath = "Cache"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Electron/Chromium HTTP cache kept inside the app's Application Support folder"
+side_effect = "Quit the app first; it rebuilds the cache on next launch"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "app-support-code-cache"
+name = "App Code Cache"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Application Support"
+subpath = "Code Cache"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Electron/Chromium compiled script cache kept inside the app's Application Support folder"
+side_effect = "Quit the app first; it rebuilds the cache on next launch"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "app-support-gpu-cache"
+name = "App GPU Cache"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Application Support"
+subpath = "GPUCache"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Electron/Chromium GPU shader cache kept inside the app's Application Support folder"
+side_effect = "Quit the app first; it rebuilds the cache on next launch"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "app-support-cached-data"
+name = "App Cached Data"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Application Support"
+subpath = "CachedData"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Electron/Chromium cached compiled code kept inside the app's Application Support folder"
+side_effect = "Quit the app first; it rebuilds the cache on next launch"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "app-support-service-worker-cache"
+name = "App Service Worker Cache"
+category = "cache"
+enabled = true
+
+[rules.match]
+children_of = "~/Library/Application Support"
+subpath = "Service Worker/CacheStorage"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "Electron/Chromium service worker cache storage kept inside the app's Application Support folder"
+side_effect = "Quit the app first; it rebuilds the cache on next launch"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true
+
+[[rules]]
+id = "ios-software-updates"
+name = "iOS Software Update Installers"
+category = "cache"
+enabled = true
+
+[rules.match]
+path = "~/Library/iTunes/iPhone Software Updates"
+
+[rules.assessment]
+risk = "low"
+regenerability = "regenerable"
+reason = "iOS firmware installers downloaded by Finder for device updates and restores"
+side_effect = "The installer is downloaded again the next time a device is updated or restored"
+
+[rules.cleanup]
+strategy = "move_to_trash"
+requires_confirmation = true

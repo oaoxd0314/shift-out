@@ -1,0 +1,56 @@
+# Spec
+
+這個資料夾是專案的 single source of truth。設計改了、決策定了、進度推進了，都改這裡；其他地方（README、程式碼註解）只引用，不另外維護一份。
+
+## 文件
+
+| 文件 | 內容 |
+|---|---|
+| [product.md](product.md) | 核心訴求、範圍、UI 構想 |
+| [architecture.md](architecture.md) | 分層、模組、資料模型、技術選型 |
+| [junk-detection.md](junk-detection.md) | System Data 清除目標、規則引擎、風險分級、Developer Inspector |
+| [cleanup.md](cleanup.md) | 清除流程與安全規則 |
+| [roadmap.md](roadmap.md) | 階段、目前進度、待決問題 |
+
+`assets/` 放參考圖；`archive/` 放最初的長版草稿，僅供回查，內容與上面文件衝突時以上面文件為準。
+
+## 目前狀態
+
+_更新於 2026-12-05_
+
+- 階段：Phase 0–3 完成，CLI 版 MVP 可用。Phase 4 桌面版有最基本的版本，邏輯有單元測試。
+- 桌面版的畫面還沒有人實際看過與操作過（開發環境沒有螢幕錄製權限），需要人工驗證。
+- 下一步：人工跑一次桌面版驗證腳本；之後是 Phase 5（見 [roadmap.md](roadmap.md)）。
+
+## 如何執行
+
+    export PATH=/opt/homebrew/opt/rustup/bin:$PATH
+
+    cargo run -p shift-out-cli -- junk ~/Library      # 列出候選項目，唯讀
+    cargo run -p shift-out-cli -- clean ~/Library     # dry run；加 --execute 才會動
+    cargo run -p shift-out-desktop
+
+注意：`cargo test -p shift-out-core platform` 每跑一次會在真的垃圾桶裡留下兩個測試檔。
+
+## 已定案的決策
+
+| 決策 | 狀態 |
+|---|---|
+| 全 Rust，UI 用 GPUI，不用 Electron / WebView / JS runtime | 定案 |
+| 兩個 client（GPUI Desktop、CLI）共用同一套 core | 定案 |
+| 只做 macOS | 定案 |
+| 核心目標是減少 System Data，不是做通用磁碟分析器 | 定案 |
+| 只清 System Data 大項目，不碰專案資料夾內的內容 | 定案 |
+| 掃描一次、共用索引；一般掃描只讀 metadata | 定案 |
+| 宣告式規則（TOML），規則不得執行任意指令 | 定案 |
+| 預設移到垃圾桶，不做 privileged helper | 定案 |
+| 全部本機執行，不外傳資料 | 定案 |
+| gpui 鎖定 `=0.2.2` 並使用 `runtime_shaders`（不需要完整 Xcode） | 定案 |
+| 桌面元件自己刻，不用 gpui-component | 定案 |
+| 桌面版只有 Disk Analyzer / Junk Inspector / History 三個畫面，Analyzer 只能看不能刪 | 定案 |
+
+## 已知問題
+
+- `.cargo/config.toml` 把 `SDKROOT` 寫死成這台機器的 CommandLineTools 26 SDK（`/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk`），因為殘留的 MacOSX27.0.sdk 讓 linker 失敗。修好 SDK 後應刪除這個設定。
+- gpui 0.2.2 的依賴會印 future-incompat 通知。
+- gpui 原始碼有打算棄用 `runtime_shaders` 的 TODO。

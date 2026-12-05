@@ -1,0 +1,173 @@
+# Architecture
+
+架構圖見 [../README.md](../README.md)，原圖在 [assets/architecture.png](assets/architecture.png)。
+
+## 分層
+
+| 層 | 內容 | 規則 |
+|---|---|---|
+| Presentation | GPUI Desktop、Rust CLI | 只依賴 Application Layer |
+| Application | Scan session、狀態、清除流程的協調 | 不含 UI 程式碼 |
+| Core Engine | Scanner、Shared Index、Disk Analyzer、Junk Detector、Cleanup Engine | 不依賴 GPUI，不直接呼叫 OS-specific API |
+| Platform | POSIX 與 macOS FFI | 透過 trait 提供給 Core |
+| Persistence | SQLite（設定、清除紀錄）、TOML（規則） | |
+
+所有東西跑在同一個 process，層與層之間用 Rust 型別、channel 與 async task 溝通，沒有 IPC。
+
+Core 內的資料流：
+
+    Scanner → Shared File System Index → Disk Analyzer ─┐
+                                       → Junk Detector ─┴→ Cleanup Engine
+
+掃描一次產生索引，分析與辨識都讀同一份。需要讀檔案內容的分析（重複檔案）另外按需執行。
+
+## Crate 劃分
+
+先用三個 crate，邊界穩定後再拆：
+
+    shift-out/
+    ├── Cargo.toml
+    ├── crates/
+    │   ├── core/       package `shift-out-core`；scanner、detector、cleaner、platform、storage 以 module 存在
+    │   ├── cli/        package `shift-out-cli`，binary 名稱 `shift-out`
+    │   └── desktop/    package `shift-out-desktop`
+    ├── rules/          TOML 規則檔
+    └── spec/
+
+Package 不直接叫 `core`，因為會與 Rust 內建的 `core` 衝突。
+
+Application Layer 一開始放在 `core` 內的一個 module。當 `core` 內某個 module 需要獨立測試或編譯時間變成問題時再拆 crate。
+
+## 資料模型
+
+檔案樹用 arena：所有節點放在一個 `Vec`，以 `NodeId` 互相參照，不用巢狀物件或共享指標。
+
+```rust
+pub type NodeId = u32;
+
+pub struct FileNode {
+    pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub name: OsString,
+    pub kind: FileKind,              // File / Directory / Symlink / Other
+    pub logical_size: u64,
+    pub allocated_size: u64,
+    pub modified_at: Option<SystemTime>,
+    pub identity: Option<FileIdentity>,  // device_id + inode
+    pub scan_status: ScanStatus,
+}
+
+pub struct FileTree {
+    pub nodes: Vec<FileNode>,                 // nodes[id].id == id
+    pub root_id: NodeId,
+    pub root_path: PathBuf,                   // root 的絕對路徑
+    pub children_index: Vec<Vec<NodeId>>,     // children_index[id] = id 的子節點
+}
+```
+
+目錄節點的 `logical_size` 與 `allocated_size` 是整棵子樹的加總。
+
+- 檔名用 `OsString`，不強制 UTF-8。
+- 節點不存完整路徑，需要時沿 `parent_id` 重建（`path_of`）；反向用 `find(path)` 逐層比對名稱。
+- UI 透過不可變 snapshot 或共享所有權讀取檔案樹，不在每次更新時複製。
+
+`JunkCandidate` 與 `CleanupPlan` 分別定義在 [junk-detection.md](junk-detection.md) 與 [cleanup.md](cleanup.md)。
+
+## Scanner
+
+- 在背景 worker 執行，不阻塞 UI thread。
+- 只讀 metadata：名稱、類型、logical size、allocated size、mtime、device ID、inode、權限狀態。不讀檔案內容。
+- 預設不跟隨 symlink，不跨越 volume。
+  - 掃描根目錄本身如果是 symlink 會被解析（它是使用者明確指定的路徑）；底下遇到的 symlink 一律不跟隨。
+  - 不跨 volume 的規則已實作（`ScanOptions.cross_volumes`，比對 device ID），但沒有測試涵蓋。
+- 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size 則包含目錄自己的 block，所以總和與 `du` 一致。
+- 目前是單執行緒走訪（`std::fs::read_dir`）。
+- 單一檔案失敗不中止掃描；權限不足的目錄明確標示，掃描結果區分完整與不完整。
+- 透過 bounded channel 批次回報進度，UI 每秒更新 5–10 次，不逐檔觸發 render。
+- 支援 cooperative cancellation。
+- 進度不顯示百分比（事前不知道總數），顯示已掃描數量、已發現容量、目前目錄、經過時間。
+
+走訪策略先用 `std::fs::read_dir` 建立正確性基準，再 benchmark `walkdir`、`jwalk`、`getattrlistbulk`。不預設平行一定比較快。
+
+## 容量的三種定義
+
+| 名稱 | 意義 |
+|---|---|
+| Logical size | 檔案內容長度 |
+| Allocated size | 檔案系統回報的配置空間 |
+| Reclaimable size | 刪除後實際可能釋放的空間 |
+
+三者不能互相代替。影響 reclaimable 的因素：
+
+- **Hard link**：用 device ID + inode 去重，避免重複計算；還有其他 link 時，刪掉一個路徑不釋放空間。
+- **APFS clone**：不同 inode 仍可能共享區塊，不承諾精確計算。
+- **Snapshot**：刪除的檔案可能仍被 snapshot 保留，刪除成功不等於空間增加。
+
+因此 reclaimable 允許是未知（`Option<u64>`）。磁碟已用量與掃描總和的差額標為 Unaccounted Space，不歸類為垃圾。
+
+## Platform
+
+```rust
+pub trait Platform {
+    fn disk_usage(&self, path: &Path) -> Result<DiskUsage, PlatformError>;
+    fn file_identity(&self, path: &Path) -> Result<FileIdentity, PlatformError>;
+    fn move_to_trash(&self, path: &Path) -> Result<(), PlatformError>;
+    fn reveal_in_file_manager(&self, path: &Path) -> Result<(), PlatformError>;
+}
+```
+
+只實作 macOS。Full Disk Access 由使用者在系統設定授權，沒有授權時以不完整掃描回報。
+
+## 技術選型
+
+| 用途 | 選擇 |
+|---|---|
+| UI | GPUI `=0.2.2` + `runtime_shaders`，不用 gpui-component |
+| 目錄走訪 | `std::fs` 起步，benchmark 後決定 |
+| 平行處理 | Rayon（尚未使用，目前單執行緒） |
+| 事件 | Bounded channel |
+| 原生整合 | libc、`trash` crate（NSFileManager） |
+| 規則 | TOML + Serde |
+| 持久化 | SQLite（rusqlite） |
+| 內容雜湊 | BLAKE3（只用於重複檔案偵測） |
+| 錯誤處理 | thiserror |
+| Logging | tracing（預設不記錄完整路徑；尚未加入） |
+| CLI | clap |
+| 測試與 benchmark | cargo test、tempfile；Criterion 尚未加入 |
+
+## 效能目標
+
+工程上的初始目標，有 benchmark baseline 後再調整。
+
+| 指標 | 目標 |
+|---|---|
+| 掃描速度 | 與相同範圍的 `du` 相當 |
+| 記憶體 | 100 萬筆節點低於 300 MiB |
+| UI | 60 FPS |
+| 取消延遲 | 低於 500 ms |
+| 一般掃描讀取檔案內容 | 0 次 |
+
+實測（2026-12-05，release build，單執行緒）：
+
+| 項目 | 結果 |
+|---|---|
+| 掃描 `~/Library/Caches`（220 萬筆、44.6 GiB） | 87 秒；allocated 總和與 `du -sk` 完全相同 |
+| `junk ~/Library` 的記憶體 | peak RSS 約 486 MB，超過「100 萬筆低於 300 MiB」的目標 |
+
+已經找到但還沒做的便宜改善：
+
+- 子節點改成一段連續的 id 範圍，取代 `Vec<Vec<NodeId>>`。
+- 檔名集中放在一個共用的 byte arena，不要每個節點一個 `OsString`。
+
+## Desktop 的大量資料處理
+
+- 檔案清單虛擬化，樹狀結構延遲展開。
+- 旭日圖設最小弧度門檻，太小的區塊合併顯示；幾何結果快取。
+- 旭日圖的 layout 計算（極座標、角度、hit testing）與 GPUI rendering 分開，可以單獨測試。
+
+實作現況：
+
+- 旭日圖 layout（`sunburst`）、目錄瀏覽與選取（`explore`）、掃描與清除的 session 邏輯（`session`）是不含 gpui 型別的純 Rust module，有單元測試。Rendering 只在 `main` 與各 `*_view` module。
+- 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`Session::confirm`），只能從 Review 畫面的確認按鈕走到。
+- 已知限制：清除目前在 main thread 執行，執行期間視窗會凍結。掃描是在背景執行。
+- 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
