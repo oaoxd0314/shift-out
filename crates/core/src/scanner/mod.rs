@@ -1,11 +1,14 @@
 //! Walks a directory tree and builds a [`FileTree`] from the metadata of every entry.
 //!
-//! The tree depends only on what is on disk, never on the order in which the file system
-//! lists a directory:
+//! Several threads read directories; one thread, the caller's, builds the tree. The tree
+//! depends only on what is on disk, never on the order in which the file system lists a
+//! directory or in which the threads finish:
 //!
 //! - The entries of a directory are sorted by name, byte by byte, before they become nodes.
-//! - Directories are read level by level: all directories of one depth, in id order, before
+//! - Directories are built level by level: all directories of one depth, in id order, before
 //!   any directory below them. A directory's children get consecutive ids.
+//! - The builder takes the directories in exactly that order. A directory that was read
+//!   early waits until the ones before it are built.
 //!
 //! So node ids ascend by depth first, then by path compared component by component. A file
 //! with several hard links is counted at its name with the smallest id, which by this order
@@ -17,7 +20,9 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::{
@@ -33,10 +38,32 @@ mod tests;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// The cancel flag is read once per this many entries, so a huge directory stops promptly.
 const CANCEL_INTERVAL: usize = 256;
+/// How long the builder waits for a directory before it looks at the cancel flag again.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+/// At most this many directories are handed to the readers and not yet built.
+const READ_AHEAD_DIRS: usize = 256;
+/// No further directory is handed out while this many entries are read and not yet built.
+const READ_AHEAD_ENTRIES: usize = 1 << 17;
+/// The default never uses more reader threads than this, however many cores there are:
+/// nothing above it has been measured.
+const MAX_DEFAULT_THREADS: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
     pub cross_volumes: bool,
+    /// How many threads read directories. 0 means [`default_threads`]. The tree is the same
+    /// for every value; only the time differs.
+    pub threads: usize,
+}
+
+/// The number of reader threads a scan uses when `ScanOptions::threads` is 0: one per
+/// available core, at most 16. On the machine the scanner was measured on (11 cores), a tree
+/// too large for the kernel's cache of file metadata, which is what a home directory is,
+/// scans faster with every thread added up to the number of cores; a small tree is fastest
+/// with 4 to 8 and only slightly slower with all of them (numbers in `spec/architecture.md`).
+pub fn default_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    cores.min(MAX_DEFAULT_THREADS)
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +127,8 @@ impl EntryMeta {
     }
 }
 
-/// Everything one directory holds, as read from the file system.
+/// Everything one directory holds, as read from the file system. Plain data, so it can be
+/// handed from the thread that read it to the thread that builds the tree.
 #[derive(Debug, Default)]
 struct DirListing {
     /// Sorted by name, byte by byte.
@@ -115,10 +143,15 @@ struct DirListing {
 }
 
 /// Reads one directory: every entry's name and metadata, without following symlinks. This is
-/// the only place that asks the file system about the entries of a directory. A directory
-/// that is gone, and entries that vanish while it is read, are left out without an error.
+/// the only place that asks the file system about the entries of a directory, and it keeps
+/// one directory open at a time. A directory that is gone, and entries that vanish while it
+/// is read, are left out without an error.
 fn read_directory(path: &Path, cancel: &AtomicBool) -> DirListing {
     let mut listing = DirListing::default();
+    if cancel.load(Ordering::Relaxed) {
+        listing.cancelled = true;
+        return listing;
+    }
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         // Vanished between lstat and read_dir.
@@ -205,14 +238,55 @@ impl LinkTable {
     }
 }
 
-struct Builder {
+/// What a test may set differently from a real scan.
+#[derive(Clone, Copy)]
+struct Tuning {
+    progress_interval: Duration,
+    /// Which device a directory is on, given its name and real device. Only used to decide
+    /// whether to enter it.
+    device_of: fn(&OsStr, u64) -> u64,
+    read_ahead_dirs: usize,
+    read_ahead_entries: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            progress_interval: PROGRESS_INTERVAL,
+            device_of: |_, device| device,
+            read_ahead_dirs: READ_AHEAD_DIRS,
+            read_ahead_entries: READ_AHEAD_ENTRIES,
+        }
+    }
+}
+
+/// How much was read ahead of the builder at most, for the tests of the bounds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReadAhead {
+    /// Directories handed to the readers and not yet built.
+    dirs: usize,
+    /// Entries read and not yet built.
+    entries: usize,
+}
+
+/// The one owner of the tree while it grows. Runs on the thread that called `scan`.
+struct Builder<'a> {
     nodes: Vec<FileNode>,
     children_index: Vec<Vec<NodeId>>,
     links: LinkTable,
     scanned_bytes: u64,
+    errors: Vec<ScanError>,
+    complete: bool,
+    /// Directories still to hand to the readers, first in first out: level by level.
+    pending: VecDeque<(NodeId, PathBuf)>,
+    root_dev: u64,
+    cross_volumes: bool,
+    tuning: Tuning,
+    cancel: &'a AtomicBool,
+    last_progress: Instant,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn push(&mut self, parent_id: Option<NodeId>, name: &OsStr, meta: &EntryMeta) -> NodeId {
         let id = self.nodes.len() as NodeId;
         // A file with several links is one set of bytes: the first name seen carries them.
@@ -247,6 +321,50 @@ impl Builder {
         }
         id
     }
+
+    fn progress(&self, current_dir: &Path) -> ScanProgress {
+        ScanProgress {
+            scanned_entries: self.nodes.len() as u64,
+            scanned_bytes: self.scanned_bytes,
+            current_dir: current_dir.to_path_buf(),
+        }
+    }
+
+    /// Adds what was read of the directory `dir_id` to the tree. False when the scan was
+    /// cancelled; the entries added until then stay.
+    fn build(
+        &mut self,
+        dir_id: NodeId,
+        dir_path: &Path,
+        listing: DirListing,
+        on_progress: &mut dyn FnMut(ScanProgress),
+    ) -> bool {
+        if let Some(err) = &listing.failure {
+            self.nodes[dir_id as usize].scan_status = status_of(err);
+            self.errors.push(scan_error(dir_path.to_path_buf(), err));
+            self.complete = false;
+        }
+        self.complete &= listing.entry_errors.is_empty();
+        self.errors.extend(listing.entry_errors);
+        for (seen, (name, meta)) in listing.entries.iter().enumerate() {
+            if seen % CANCEL_INTERVAL == CANCEL_INTERVAL - 1 && self.cancel.load(Ordering::Relaxed)
+            {
+                return false;
+            }
+            let id = self.push(Some(dir_id), name, meta);
+            if meta.kind == FileKind::Directory
+                && (self.cross_volumes
+                    || (self.tuning.device_of)(name, meta.device) == self.root_dev)
+            {
+                self.pending.push_back((id, dir_path.join(name)));
+            }
+            if self.last_progress.elapsed() >= self.tuning.progress_interval {
+                self.last_progress = Instant::now();
+                on_progress(self.progress(dir_path));
+            }
+        }
+        !listing.cancelled
+    }
 }
 
 pub fn scan(
@@ -255,38 +373,31 @@ pub fn scan(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ScanProgress),
 ) -> ScanResult {
-    scan_with(
-        root,
-        opts,
-        cancel,
-        on_progress,
-        PROGRESS_INTERVAL,
-        |_, device| device,
-    )
+    scan_with(root, opts, cancel, on_progress, Tuning::default()).0
 }
 
-/// `scan` with the two things a test needs to control: how often progress is reported, and
-/// which device a directory is on, given its name and real device (only used to decide
-/// whether to enter it).
+/// `scan` with the things a test needs to control, and with how far the readers got ahead.
 fn scan_with(
     root: &Path,
     opts: &ScanOptions,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ScanProgress),
-    progress_interval: Duration,
-    device_of: fn(&OsStr, u64) -> u64,
-) -> ScanResult {
+    tuning: Tuning,
+) -> (ScanResult, ReadAhead) {
     let mut b = Builder {
         nodes: Vec::new(),
         children_index: Vec::new(),
         links: LinkTable::default(),
         scanned_bytes: 0,
+        errors: Vec::new(),
+        complete: true,
+        pending: VecDeque::new(),
+        root_dev: 0,
+        cross_volumes: opts.cross_volumes,
+        tuning,
+        cancel,
+        last_progress: Instant::now(),
     };
-    let mut errors = Vec::new();
-    let mut complete = true;
-    // Directories still to read, first in first out: level by level.
-    let mut pending: VecDeque<(NodeId, PathBuf)> = VecDeque::new();
-    let mut root_dev = 0;
     let root_name = root.file_name().unwrap_or_default();
 
     // The root is the one path the caller named explicitly, so a symlink there is resolved
@@ -294,10 +405,10 @@ fn scan_with(
     match fs::metadata(root) {
         Ok(meta) => {
             let meta = EntryMeta::of(&meta);
-            root_dev = meta.device;
+            b.root_dev = meta.device;
             let id = b.push(None, root_name, &meta);
             if meta.kind == FileKind::Directory {
-                pending.push_back((id, root.to_path_buf()));
+                b.pending.push_back((id, root.to_path_buf()));
             }
         }
         Err(err) => {
@@ -313,53 +424,113 @@ fn scan_with(
                 scan_status: status_of(&err),
             });
             b.children_index.push(Vec::new());
-            errors.push(scan_error(root.to_path_buf(), &err));
-            complete = false;
+            b.errors.push(scan_error(root.to_path_buf(), &err));
+            b.complete = false;
         }
     }
 
-    let mut last_progress = Instant::now();
+    let threads = match opts.threads {
+        0 => default_threads(),
+        threads => threads,
+    };
     let mut current_dir = root.to_path_buf();
+    let mut read_ahead = ReadAhead::default();
 
-    'dirs: while let Some((dir_id, dir_path)) = pending.pop_front() {
-        if cancel.load(Ordering::Relaxed) {
-            complete = false;
-            break;
+    // The readers end with the scope: when this closure returns, the job channel closes and
+    // every reader leaves its loop; a reader in the middle of a directory sees the cancel
+    // flag within `CANCEL_INTERVAL` entries. `scan` returns only after all of them are gone.
+    // Jobs and results carry the position of the directory in the build order.
+    let (job_tx, job_rx) = mpsc::channel::<(u64, PathBuf)>();
+    let job_rx = Mutex::new(job_rx);
+    let (done_tx, done_rx) = mpsc::channel::<(u64, DirListing)>();
+    std::thread::scope(|scope| {
+        // Owned by this closure, so that leaving it closes the job channel.
+        let (job_tx, done_tx) = (job_tx, done_tx);
+        if b.pending.is_empty() {
+            return;
         }
-        let listing = read_directory(&dir_path, cancel);
-        if let Some(err) = &listing.failure {
-            b.nodes[dir_id as usize].scan_status = status_of(err);
-            errors.push(scan_error(dir_path.clone(), err));
-            complete = false;
+        for _ in 0..threads {
+            let (job_rx, done_tx) = (&job_rx, done_tx.clone());
+            scope.spawn(move || {
+                loop {
+                    // The lock is held while waiting for a job: one reader waits on the
+                    // channel, the others on the lock.
+                    let job = match job_rx.lock() {
+                        Ok(jobs) => jobs.recv(),
+                        Err(_) => break,
+                    };
+                    let Ok((position, path)) = job else { break };
+                    let listing = read_directory(&path, cancel);
+                    if done_tx.send((position, listing)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        complete &= listing.entry_errors.is_empty();
-        errors.extend(listing.entry_errors);
-        for (seen, (name, meta)) in listing.entries.iter().enumerate() {
-            if seen % CANCEL_INTERVAL == CANCEL_INTERVAL - 1 && cancel.load(Ordering::Relaxed) {
-                complete = false;
-                break 'dirs;
-            }
-            let id = b.push(Some(dir_id), name, meta);
-            if meta.kind == FileKind::Directory
-                && (opts.cross_volumes || device_of(name, meta.device) == root_dev)
+        drop(done_tx);
+
+        // Handed to the readers and not yet built, in build order.
+        let mut handed_out: VecDeque<(NodeId, PathBuf)> = VecDeque::new();
+        // Read, and waiting for the directories before them to be built.
+        let mut read: HashMap<u64, DirListing> = HashMap::new();
+        let mut read_entries = 0;
+        let (mut next_job, mut next_built) = (0u64, 0u64);
+        loop {
+            // Backpressure: the readers get no further directory while enough is waiting.
+            while handed_out.len() < tuning.read_ahead_dirs
+                && read_entries < tuning.read_ahead_entries
+                && let Some((dir_id, dir_path)) = b.pending.pop_front()
             {
-                pending.push_back((id, dir_path.join(name)));
+                if job_tx.send((next_job, dir_path.clone())).is_err() {
+                    break;
+                }
+                next_job += 1;
+                handed_out.push_back((dir_id, dir_path));
             }
-            if last_progress.elapsed() >= progress_interval {
-                last_progress = Instant::now();
-                on_progress(ScanProgress {
-                    scanned_entries: b.nodes.len() as u64,
-                    scanned_bytes: b.scanned_bytes,
-                    current_dir: dir_path.clone(),
-                });
+            read_ahead.dirs = read_ahead.dirs.max(handed_out.len());
+            let Some((dir_id, dir_path)) = handed_out.pop_front() else {
+                break;
+            };
+
+            // Wait for exactly the next directory in build order.
+            let listing = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if let Some(listing) = read.remove(&next_built) {
+                    break Some(listing);
+                }
+                match done_rx.recv_timeout(CANCEL_POLL) {
+                    Ok((position, listing)) => {
+                        read_entries += listing.entries.len();
+                        read_ahead.entries = read_ahead.entries.max(read_entries);
+                        read.insert(position, listing);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        // A slow directory: keep the caller informed while waiting.
+                        if b.last_progress.elapsed() >= tuning.progress_interval {
+                            b.last_progress = Instant::now();
+                            on_progress(b.progress(&dir_path));
+                        }
+                    }
+                    // Every reader is gone, which only a panic in one of them does; the
+                    // scope passes the panic on.
+                    Err(RecvTimeoutError::Disconnected) => break None,
+                }
+            };
+            let Some(listing) = listing else {
+                b.complete = false;
+                break;
+            };
+            next_built += 1;
+            read_entries -= listing.entries.len();
+            if !b.build(dir_id, &dir_path, listing, on_progress) {
+                b.complete = false;
+                break;
             }
+            current_dir = dir_path;
         }
-        if listing.cancelled {
-            complete = false;
-            break;
-        }
-        current_dir = dir_path;
-    }
+    });
 
     // Children are always pushed after their parent, so a reverse pass sees every child
     // fully aggregated before adding it to its parent.
@@ -372,13 +543,9 @@ fn scan_with(
         }
     }
 
-    on_progress(ScanProgress {
-        scanned_entries: b.nodes.len() as u64,
-        scanned_bytes: b.scanned_bytes,
-        current_dir,
-    });
+    on_progress(b.progress(&current_dir));
 
-    ScanResult {
+    let result = ScanResult {
         tree: FileTree {
             nodes: b.nodes,
             root_id: 0,
@@ -386,7 +553,8 @@ fn scan_with(
             children_index: b.children_index,
             hard_links: b.links.finish(),
         },
-        errors,
-        complete,
-    }
+        errors: b.errors,
+        complete: b.complete,
+    };
+    (result, read_ahead)
 }

@@ -8,6 +8,11 @@
 //! cargo test -p shift-out-core --release -- --ignored --nocapture --test-threads=1 scanner_bench
 //! ```
 //!
+//! `SCANNER_BENCH_THREADS` chooses the reader thread counts to measure, as a comma-separated
+//! list in which 0 stands for the default (`default_threads`); without it only the default
+//! is measured. For example `SCANNER_BENCH_THREADS=1,2,4,8,11`. A shape is generated once
+//! and scanned with each count in turn.
+//!
 //! Each shape prints min / median / max over its runs, entries per second at the median, and
 //! the peak resident memory of the process so far. The peak is a high-water mark of the whole
 //! test process: for a figure that belongs to one shape, run that shape alone
@@ -96,16 +101,33 @@ fn peak_rss_bytes() -> Option<u64> {
     })
 }
 
+/// The reader thread counts to measure: `SCANNER_BENCH_THREADS`, or the default alone.
+fn thread_counts() -> Vec<usize> {
+    let list = std::env::var("SCANNER_BENCH_THREADS").unwrap_or_else(|_| "0".to_string());
+    list.split(',')
+        .map(|count| count.trim().parse().expect("SCANNER_BENCH_THREADS"))
+        .collect()
+}
+
 fn measure(shape: &str, root: &Path, entries: usize, runs: usize) {
+    for threads in thread_counts() {
+        measure_with(shape, root, entries, runs, threads);
+    }
+}
+
+fn measure_with(shape: &str, root: &Path, entries: usize, runs: usize, threads: usize) {
+    let opts = ScanOptions {
+        threads,
+        ..ScanOptions::default()
+    };
+    let threads = match threads {
+        0 => default_threads(),
+        threads => threads,
+    };
     let mut times: Vec<Duration> = Vec::new();
     for _ in 0..runs {
         let started = Instant::now();
-        let result = scan(
-            root,
-            &ScanOptions::default(),
-            &AtomicBool::new(false),
-            &mut |_| {},
-        );
+        let result = scan(root, &opts, &AtomicBool::new(false), &mut |_| {});
         times.push(started.elapsed());
         assert!(result.complete);
         assert_eq!(result.tree.nodes.len(), entries);
@@ -117,8 +139,9 @@ fn measure(shape: &str, root: &Path, entries: usize, runs: usize) {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     });
     eprintln!(
-        "scanner_bench {shape}: {entries} entries, {runs} runs: min {:.1} ms, median {:.1} ms, \
-         max {:.1} ms; {:.0} entries/s at the median; peak RSS so far {peak}; {cores} cores",
+        "scanner_bench {shape}: {threads} threads: {entries} entries, {runs} runs: min {:.1} ms, \
+         median {:.1} ms, max {:.1} ms; {:.0} entries/s at the median; peak RSS so far {peak}; \
+         {cores} cores",
         times[0].as_secs_f64() * 1000.0,
         median.as_secs_f64() * 1000.0,
         times[runs - 1].as_secs_f64() * 1000.0,

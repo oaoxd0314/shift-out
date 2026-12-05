@@ -465,13 +465,20 @@ fn scanner_cancel_inside_a_large_directory_stops_before_the_rest() {
     // With a zero interval progress is reported after the first entry; cancelling from
     // there raises the flag while the directory is being read.
     let cancel = AtomicBool::new(false);
-    let result = scan_with(
+    // (Progress while the builder still waits for the directory reports the root alone.)
+    let (result, _) = scan_with(
         root,
         &ScanOptions::default(),
         &cancel,
-        &mut |_| cancel.store(true, Ordering::Relaxed),
-        Duration::ZERO,
-        |_, device| device,
+        &mut |progress| {
+            if progress.scanned_entries > 1 {
+                cancel.store(true, Ordering::Relaxed)
+            }
+        },
+        Tuning {
+            progress_interval: Duration::ZERO,
+            ..Tuning::default()
+        },
     );
 
     assert!(!result.complete);
@@ -510,14 +517,15 @@ fn scanner_directory_on_another_device_is_listed_but_not_entered() {
         if name == "mount" { device + 1 } else { device }
     }
     let scan_as = |cross_volumes| {
-        scan_with(
-            root,
-            &ScanOptions { cross_volumes },
-            &AtomicBool::new(false),
-            &mut |_| {},
-            PROGRESS_INTERVAL,
-            fake_device,
-        )
+        let opts = ScanOptions {
+            cross_volumes,
+            ..ScanOptions::default()
+        };
+        let tuning = Tuning {
+            device_of: fake_device,
+            ..Tuning::default()
+        };
+        scan_with(root, &opts, &AtomicBool::new(false), &mut |_| {}, tuning).0
     };
 
     let stay = scan_as(false);
@@ -596,4 +604,404 @@ fn scanner_allocated_matches_du() {
     assert_eq!(root_node.allocated_size.div_ceil(1024), du_kib);
     assert!(root_node.logical_size > 16 * 1024 * 1024);
     assert!(root_node.allocated_size < 16 * 1024 * 1024);
+}
+
+// --- several reader threads ---
+
+fn run_threads(root: &Path, threads: usize) -> ScanResult {
+    let opts = ScanOptions {
+        threads,
+        ..ScanOptions::default()
+    };
+    scan(root, &opts, &AtomicBool::new(false), &mut |_| {})
+}
+
+/// A tree with every kind of thing the scanner treats differently: wide and deep
+/// directories, empty ones, one large directory, hard links across directories and to
+/// outside the root, symlinks, and directories that cannot be read. Returns the directories
+/// whose permissions `unlock` has to restore.
+fn varied_tree(root: &Path) -> Vec<PathBuf> {
+    for a in 0..12 {
+        for b in 0..6 {
+            let dir = root.join(format!("wide-{a:02}/sub-{b}"));
+            fs::create_dir_all(&dir).unwrap();
+            for file in 0..(a + b) % 7 {
+                write(&dir.join(format!("f{file}")), 100 * (file + 1));
+            }
+        }
+    }
+    let mut deep = root.join("deep");
+    for level in 0..14 {
+        deep.push(format!("level-{level}"));
+        fs::create_dir_all(&deep).unwrap();
+        write(&deep.join("file"), 3000 + level);
+        fs::create_dir(deep.join("empty")).unwrap();
+    }
+    let large = root.join("large");
+    fs::create_dir(&large).unwrap();
+    for file in 0..1500 {
+        File::create(large.join(format!("entry-{file:04}"))).unwrap();
+    }
+    // Hard links: across directories, within one, and to a name the scan does not see.
+    write(&root.join("wide-03/sub-1/linked"), 12_000);
+    fs::hard_link(
+        root.join("wide-03/sub-1/linked"),
+        root.join("wide-09/sub-4/linked-too"),
+    )
+    .unwrap();
+    fs::hard_link(root.join("wide-03/sub-1/linked"), deep.join("linked-deep")).unwrap();
+    fs::hard_link(large.join("entry-0007"), large.join("entry-0007-again")).unwrap();
+    std::os::unix::fs::symlink(root.join("large"), root.join("wide-00/to-large")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
+
+    let locked = vec![
+        root.join("wide-02/sub-3"),
+        root.join("wide-07"),
+        root.join("deep/level-0/level-1/level-2/empty"),
+        root.join("locked-top"),
+    ];
+    fs::create_dir(root.join("locked-top")).unwrap();
+    write(&root.join("locked-top/hidden"), 10);
+    for dir in &locked {
+        fs::set_permissions(dir, Permissions::from_mode(0o000)).unwrap();
+    }
+    locked
+}
+
+fn unlock(locked: &[PathBuf]) {
+    for dir in locked {
+        fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn scanner_tree_is_identical_for_every_thread_count_and_every_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let locked = varied_tree(root);
+    fs::hard_link(root.join("large/entry-0100"), outside.path().join("kept")).unwrap();
+
+    let reference = run_threads(root, 1);
+    let mut scans = 1;
+    let mut different = Vec::new();
+    for round in 0..6 {
+        for threads in [1, 2, 3, 4, 8, 16] {
+            let result = run_threads(root, threads);
+            scans += 1;
+            if result.tree != reference.tree
+                || result.errors != reference.errors
+                || result.complete != reference.complete
+            {
+                different.push((round, threads));
+            }
+        }
+    }
+    // Also with the readers kept on a short leash, which changes who waits for whom.
+    for (read_ahead_dirs, read_ahead_entries) in [(1, 1), (2, 10), (3, 1 << 20), (64, 1)] {
+        let tuning = Tuning {
+            read_ahead_dirs,
+            read_ahead_entries,
+            ..Tuning::default()
+        };
+        let opts = ScanOptions {
+            threads: 8,
+            ..ScanOptions::default()
+        };
+        let (result, _) = scan_with(root, &opts, &AtomicBool::new(false), &mut |_| {}, tuning);
+        scans += 1;
+        if result.tree != reference.tree || result.errors != reference.errors {
+            different.push((read_ahead_dirs, read_ahead_entries));
+        }
+    }
+    unlock(&locked);
+
+    assert_eq!(different, [], "scans that differ from the first one");
+    assert_eq!(scans, 41);
+    assert_invariants(&reference.tree);
+    assert_canonical_order(&reference.tree);
+    // The tree has what was put there.
+    assert!(!reference.complete);
+    assert!(reference.tree.nodes.len() > 1500 + 72 + 28);
+    assert_eq!(
+        links_by_path(&reference.tree),
+        [
+            (
+                2,
+                vec![PathBuf::from("large/entry-0007"), {
+                    PathBuf::from("large/entry-0007-again")
+                }]
+            ),
+            (2, vec![PathBuf::from("large/entry-0100")]),
+            (
+                3,
+                vec![
+                    PathBuf::from("wide-03/sub-1/linked"),
+                    PathBuf::from("wide-09/sub-4/linked-too"),
+                    PathBuf::from(
+                        "deep/level-0/level-1/level-2/level-3/level-4/level-5/level-6/level-7/\
+                     level-8/level-9/level-10/level-11/level-12/level-13/linked-deep"
+                    ),
+                ]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn scanner_unreadable_directories_are_reported_the_same_with_any_number_of_threads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let locked = varied_tree(root);
+    let results: Vec<ScanResult> = [1, 4, 8]
+        .iter()
+        .map(|&threads| run_threads(root, threads))
+        .collect();
+    unlock(&locked);
+
+    let mut expected = locked.clone();
+    expected.sort();
+    for result in &results {
+        assert!(!result.complete);
+        let mut reported: Vec<_> = result.errors.iter().map(|e| e.path.clone()).collect();
+        reported.sort();
+        assert_eq!(reported, expected);
+        for error in &result.errors {
+            assert_eq!(error.kind, ScanStatus::PermissionDenied);
+            let dir = node(result, &error.path);
+            assert_eq!(dir.scan_status, ScanStatus::PermissionDenied);
+            assert!(result.tree.children(dir.id).is_empty());
+        }
+        // Everything else was read: siblings of the locked directories and what is below
+        // their parents.
+        assert_eq!(
+            node(result, &root.join("wide-02/sub-4")).scan_status,
+            ScanStatus::Ok
+        );
+        assert!(result.tree.find(&root.join("wide-02/sub-4/f0")).is_some());
+        assert!(
+            result
+                .tree
+                .find(&root.join("deep/level-0/level-1/level-2/level-3/file"))
+                .is_some()
+        );
+        assert_eq!(
+            result.errors, results[0].errors,
+            "the same order every time"
+        );
+        assert_invariants(&result.tree);
+    }
+}
+
+#[test]
+fn scanner_directories_that_vanish_during_the_scan_are_left_out_without_an_error() {
+    // Read on its own: a directory that is gone is an empty listing, not a failure.
+    let gone = tempfile::tempdir().unwrap().path().join("gone");
+    let listing = read_directory(&gone, &AtomicBool::new(false));
+    assert!(listing.entries.is_empty() && listing.failure.is_none());
+    assert!(listing.entry_errors.is_empty() && !listing.cancelled);
+
+    // And while eight readers are at work: half of the directories are deleted under them.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in 0..300 {
+        let path = root.join(format!("dir-{dir:03}/inner"));
+        fs::create_dir_all(&path).unwrap();
+        for file in 0..20 {
+            File::create(path.join(format!("f{file:02}"))).unwrap();
+        }
+    }
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for dir in (0..300).step_by(2) {
+                fs::remove_dir_all(root.join(format!("dir-{dir:03}"))).unwrap();
+            }
+        });
+        run_threads(root, 8)
+    });
+    // Whatever was seen of the deleted half, nothing is an error and the tree holds up.
+    assert_eq!(result.errors, []);
+    assert!(result.complete);
+    assert_invariants(&result.tree);
+    assert_canonical_order(&result.tree);
+    for dir in (1..300).step_by(2) {
+        let inner = node(&result, &root.join(format!("dir-{dir:03}/inner")));
+        assert_eq!(result.tree.children(inner.id).len(), 20);
+    }
+    let total: u64 = result.tree.nodes[1..]
+        .iter()
+        .filter(|n| n.kind != FileKind::Directory)
+        .map(|n| n.allocated_size)
+        .sum();
+    assert_eq!(total, 0, "only empty files");
+}
+
+/// `dirs` directories of `files` empty files each.
+fn many_small_dirs(root: &Path, dirs: usize, files: usize) {
+    for dir in 0..dirs {
+        let path = root.join(format!("dir-{dir:04}"));
+        fs::create_dir(&path).unwrap();
+        for file in 0..files {
+            File::create(path.join(format!("f{file:03}"))).unwrap();
+        }
+    }
+}
+
+#[test]
+fn scanner_cancel_from_another_thread_returns_promptly_with_a_consistent_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    many_small_dirs(root, 400, 150);
+    let total = 1 + 400 + 400 * 150;
+    let uncancelled = Instant::now();
+    assert_eq!(run_threads(root, 8).tree.nodes.len(), total);
+    let full_scan = uncancelled.elapsed();
+
+    for threads in [1, 2, 8] {
+        let cancel = AtomicBool::new(false);
+        let opts = ScanOptions {
+            threads,
+            ..ScanOptions::default()
+        };
+        let mut progress_threads = Vec::new();
+        let (result, cancelled_at) = std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                // Long enough for the scan to be under way, far shorter than a whole scan.
+                std::thread::sleep(full_scan / 8);
+                cancel.store(true, Ordering::Relaxed);
+                Instant::now()
+            });
+            let result = scan(root, &opts, &cancel, &mut |_| {
+                progress_threads.push(std::thread::current().id())
+            });
+            (result, canceller.join().unwrap())
+        });
+        // `scan` has returned, so its scope has ended: every reader thread is joined. The
+        // time between the flag and the return covers the readers' last entries as well.
+        let after_cancel = cancelled_at.elapsed();
+        assert!(!result.complete, "{threads} threads");
+        assert!(
+            after_cancel < Duration::from_millis(500),
+            "{threads} threads: returned {after_cancel:?} after the cancel"
+        );
+        let visited = result.tree.nodes.len();
+        assert!(visited < total, "{threads} threads: {visited} of {total}");
+        // What was built is a whole tree: every node hangs off the root, totals add up.
+        assert_invariants(&result.tree);
+        assert_canonical_order(&result.tree);
+        assert!(result.errors.is_empty());
+        let root_node = result.tree.node(result.tree.root_id);
+        assert_eq!(root_node.logical_size, 0);
+        assert_eq!(
+            root_node.allocated_size,
+            result
+                .tree
+                .nodes
+                .iter()
+                .filter(|n| n.kind == FileKind::Directory)
+                .map(|n| fs::metadata(result.tree.path_of(n.id)).unwrap().blocks() * 512)
+                .sum::<u64>()
+        );
+        // Progress is only ever reported on the thread that called `scan`.
+        assert!(!progress_threads.is_empty());
+        assert!(
+            progress_threads
+                .iter()
+                .all(|&id| id == std::thread::current().id())
+        );
+    }
+}
+
+#[test]
+fn scanner_cancel_inside_a_large_directory_with_any_number_of_threads() {
+    const FILES: usize = 6000;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for i in 0..FILES {
+        File::create(root.join(format!("f{i:05}"))).unwrap();
+    }
+    for threads in [1, 4, 16] {
+        let cancel = AtomicBool::new(false);
+        let opts = ScanOptions {
+            threads,
+            ..ScanOptions::default()
+        };
+        let tuning = Tuning {
+            progress_interval: Duration::ZERO,
+            ..Tuning::default()
+        };
+        let mut on_progress = |progress: ScanProgress| {
+            if progress.scanned_entries > 1 {
+                cancel.store(true, Ordering::Relaxed)
+            }
+        };
+        let (result, _) = scan_with(root, &opts, &cancel, &mut on_progress, tuning);
+        assert!(!result.complete);
+        let visited = result.tree.nodes.len() - 1;
+        assert!(
+            (1..=CANCEL_INTERVAL).contains(&visited),
+            "{threads} threads: visited {visited} of {FILES}"
+        );
+        assert_invariants(&result.tree);
+        // The part that was built is the start of the sorted directory.
+        let first = result.tree.children(result.tree.root_id)[0];
+        assert_eq!(result.tree.node(first).name, "f00000");
+    }
+}
+
+#[test]
+fn scanner_reads_ahead_of_the_builder_only_within_its_bounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    const FILES: usize = 30;
+    many_small_dirs(root, 300, FILES);
+    let opts = ScanOptions {
+        threads: 8,
+        ..ScanOptions::default()
+    };
+    let scan_tuned = |tuning| scan_with(root, &opts, &AtomicBool::new(false), &mut |_| {}, tuning);
+
+    let (reference, ahead) = scan_tuned(Tuning::default());
+    assert!(reference.complete);
+    assert_eq!(reference.tree.nodes.len(), 1 + 300 + 300 * FILES);
+    assert!(ahead.dirs <= READ_AHEAD_DIRS, "{ahead:?}");
+    assert!(
+        ahead.dirs > 1,
+        "several directories are read ahead: {ahead:?}"
+    );
+
+    for (dirs, entries) in [(1, 1 << 20), (4, 1 << 20), (4, 64), (300, 100)] {
+        let (result, ahead) = scan_tuned(Tuning {
+            read_ahead_dirs: dirs,
+            read_ahead_entries: entries,
+            ..Tuning::default()
+        });
+        assert_eq!(result.tree, reference.tree);
+        // Never more directories out than allowed. Entries: none is handed out at or above
+        // the limit, so what waits is below the limit plus the directories then on their
+        // way, the root's 300 entries being the largest of them.
+        assert!(ahead.dirs <= dirs, "limit {dirs}: {ahead:?}");
+        let most = (entries - 1) + dirs.min(300) * FILES;
+        assert!(
+            ahead.entries <= most.max(300),
+            "limit {entries} entries, {dirs} dirs: {ahead:?}"
+        );
+    }
+}
+
+#[test]
+fn scanner_default_thread_count_is_the_number_of_cores_up_to_sixteen() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(default_threads(), cores.min(16));
+    // 0 means the default, and a count far above the number of cores is still a scan.
+    let tmp = tempfile::tempdir().unwrap();
+    many_small_dirs(tmp.path(), 20, 5);
+    let reference = run_threads(tmp.path(), 0);
+    assert_eq!(reference.tree.nodes.len(), 1 + 20 + 100);
+    assert_eq!(run_threads(tmp.path(), 64).tree, reference.tree);
+    // A root that is a file has nothing to read.
+    let file = tmp.path().join("dir-0000/f000");
+    let single = run_threads(&file, 4);
+    assert!(single.complete);
+    assert_eq!(single.tree.nodes.len(), 1);
 }

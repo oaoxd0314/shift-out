@@ -103,22 +103,24 @@ pub struct FileTree {
 ```rust
 pub fn scan(
     root: &Path,
-    opts: &ScanOptions,                       // cross_volumes: bool，預設 false
+    opts: &ScanOptions,                       // cross_volumes: bool，預設 false；threads: usize，預設 0
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ScanProgress),
 ) -> ScanResult;                              // tree、errors、complete
 ```
 
 - 只讀 metadata：名稱、類型、logical size、allocated size、mtime、device ID、inode。不讀檔案內容。
-- 單執行緒走訪：每個目錄一次 `std::fs::read_dir`，每個項目一次 `symlink_metadata`。
+- 多個 reader thread 讀目錄，一個 builder 建樹。Reader 各自從同一個佇列取目錄，讀完一個目錄（一次 `std::fs::read_dir`，每個項目一次 `symlink_metadata`）就把整個目錄的項目與 metadata 當成一批資料送回；builder 在呼叫 `scan` 的那個 thread 上，是唯一接觸檔案樹的 thread。用 `std::thread::scope` 與標準函式庫的 channel，沒有額外的 crate。「讀一個目錄」是單獨的函式 `read_directory(path, cancel) -> DirListing`，回傳的是純資料（名稱與 metadata、目錄層級的錯誤、個別項目的錯誤、是否被取消），整個 scanner 只有這裡向檔案系統詢問目錄內容。
+- `ScanOptions.threads` 是 reader thread 的數量，0 表示預設值 `scanner::default_threads()`：可用的核心數，最多 16。兩個 client 都用預設值。不論幾個 thread，得到的樹都相同。
 - 不跟隨 symlink。掃描根目錄本身如果是 symlink 會被解析（它是呼叫端明確指定的路徑）；底下遇到的 symlink 只記錄成一個節點。
 - 預設不跨越 volume：device ID 與根目錄不同的目錄只記錄成一個節點，不往下走。`ScanOptions.cross_volumes` 設為 true 才會進去；兩個 client 都用預設值。
 - 目錄的 logical size 是子孫檔案內容長度的加總，目錄自己的 `st_size` 不計；allocated size（`st_blocks × 512`）包含目錄自己的 block，所以總和與 `du` 一致。
-- 走訪順序固定，與檔案系統列出目錄內容的順序無關：每個目錄的項目先依名稱排序（逐 byte 比較）才成為節點；目錄一層一層讀，同一層的目錄依 id 順序，全部讀完才讀下一層。所以 id 先依深度、再依路徑（逐個 component 比較）遞增，同一棵檔案樹每次掃描得到的節點 id、子節點順序與容量都相同。
+- 走訪順序固定，與檔案系統列出目錄內容的順序、thread 完成的先後都無關：每個目錄的項目先依名稱排序（逐 byte 比較，由 reader 做）才成為節點；目錄一層一層建，同一層的目錄依 id 順序，全部建完才建下一層；builder 嚴格照這個順序取用各目錄的結果，先讀完的目錄要等排在它前面的目錄建完。所以 id 先依深度、再依路徑（逐個 component 比較）遞增，同一棵檔案樹每次掃描得到的節點 id、子節點順序與容量都相同，同一個目錄的子節點 id 連續。代價有三個：每個目錄一次排序；隊首的目錄讀得慢時，其他 reader 最多只能超前到下面的上限就要等它；逐層走訪的待讀佇列是樹最寬的一層，而不是深度。
+- Reader 超前 builder 的量有上限（backpressure）：交給 reader 而還沒建進樹裡的目錄最多 256 個；已讀完、還在等的項目達到 131,072 個時不發出下一個目錄。所以等待中的資料最多是 131,071 個項目加上當時已交出去的目錄（最多 256 個）的內容，不隨樹的大小成長。每個 reader 同一時間只開啟一個目錄，所以同時開啟的目錄數不超過 thread 數。
 - Hard link：link 數大於 1 的檔案（目錄除外）以 device ID + inode 辨認，整棵樹只算一次，算在 id 最小的那個名稱：最淺的名稱；深度相同時取路徑排序在前的。其餘名稱的容量是 0。這條規則只看檔案樹的內容，所以容量算在哪個名稱不會因為掃描而改變，總和仍與 `du` 一致。每個這樣的檔案記在 `FileTree::hard_links`：檔案系統回報的 link 數，以及掃描看到的名稱。link 數比看到的名稱多，表示還有名稱在掃描範圍之外。
 - 單一項目或目錄讀取失敗不中止掃描：錯誤記在 `errors`（路徑、是權限不足還是其他錯誤、訊息），讀不到的目錄的 `scan_status` 標成 `PermissionDenied` 或 `Error`，`complete` 變成 false。掃描途中消失的項目直接略過。
-- 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。
-- Cooperative cancellation：每開始處理一個目錄前檢查一次 `cancel`，在同一個目錄內每讀 256 個項目再檢查一次，所以項目很多的目錄也會很快停下。被取消的掃描回傳到目前為止的樹（已讀到的節點都掛在樹上，容量照常往上加總），`complete` 是 false。
+- 進度透過 `on_progress` callback 回報，最多每 100 ms 一次，結束時再回報一次。內容是已掃描的項目數、已發現的容量與目前的目錄。事前不知道總數，所以沒有百分比。Callback 只在呼叫 `scan` 的 thread 上被呼叫；builder 在等一個讀得慢的目錄時也照同樣的間隔回報。
+- Cooperative cancellation：builder 每開始處理一個目錄前檢查一次 `cancel`，建一個目錄時每 256 個項目再檢查一次，等待 reader 時每 20 ms 檢查一次；reader 開始讀一個目錄前檢查一次，讀的途中每 256 個項目再檢查一次。所以項目很多的目錄也會很快停下。被取消的掃描回傳到目前為止的樹（已建的節點都掛在樹上，容量照常往上加總），`complete` 是 false。`scan` 回傳時所有 reader thread 都已結束（`std::thread::scope` 會等它們）。
 - 程式不檢查也不要求 Full Disk Access；沒有授權而讀不到的目錄就是上面的不完整掃描。
 
 實測（2026-12-05，release build，一台機器）：掃描 `~/Library/Caches`（220 萬筆、44.6 GiB）87 秒，allocated 總和與 `du -sk` 完全相同；`junk ~/Library` 的 peak RSS 約 486 MB。
@@ -147,7 +149,22 @@ Baseline（2026-12-05，release build，Apple M3 Pro 11 核心、macOS，機器�
 | deep | 204,601 | 3 × 7 | 2,427–2,497 ms | 2,375–2,744 ms | 約 82,000–84,000 | 54–69 MiB |
 | large | 1,002,541 | 2 × 5 | 49.6–52.8 s | 49.2–55.2 s | 約 19,000–20,000 | 148 MiB |
 
+`SCANNER_BENCH_THREADS` 指定要量測的 reader thread 數（逗號分隔，0 代表預設值），例如 `SCANNER_BENCH_THREADS=1,2,4,8,11`；沒有設定時只量預設值。同一棵產生出來的樹依序用每個數量掃描。
+
 三個形狀的每秒項目數相差 20 倍。flat 的 20 萬個項目都在 kernel 的 vnode cache 裡（這台機器的 `kern.maxvnodes` 是 263,168）；deep 的路徑較長、目錄較多；large 的項目數超過 vnode cache 的上限，每個項目的 metadata 都要重新從檔案系統讀出來，速度與上面真實資料夾的實測（每秒約 25,000 個項目）相近。
+
+多個 reader thread（同一台機器、同一天、release build；每格是一次執行的中位數，flat 與 deep 各 7 次掃描，large 5 次；1 個 thread 是一個 reader 加上 builder）：
+
+| 形狀 | Baseline（單執行緒） | 1 | 2 | 4 | 8 | 11 |
+|---|---|---|---|---|---|---|
+| flat（200,201） | 487–518 ms | 489 ms | 316 ms | 175 ms | 200 ms | 201 ms |
+| deep（204,601） | 2,427–2,497 ms | 2,710 ms | 1,453 ms | 886 ms | 825 ms | 845 ms |
+| large（1,002,541） | 49.6–52.8 s | 58.5 s | 31.1 s | 16.8 s | 10.3 s | 8.9 s |
+
+- 預設的 thread 數是可用的核心數（這台機器 11），最多 16。依據是 large：項目數超過 vnode cache 的樹（home 目錄就是這種）每加一個 thread 都變快，11 個 thread 是 baseline 的 5.6 倍；16 以上沒有量過，所以設上限。
+- 項目都在 cache 裡的小樹（flat、deep）在 4 到 8 個 thread 最快，用全部核心只慢一點（flat 201 ms 對 175 ms），而這種掃描本來就不到一秒。
+- 1 個 reader 比 baseline 慢（deep 約 10%、large 約 15%）：逐層走訪讓連續讀到的目錄彼此不相鄰，加上排序與 thread 之間的傳遞。
+- Peak RSS 隨 thread 數增加：large 在同一個 process 依序量 1、2、4、8、11 個 thread 時，最高值從 186 MiB 升到 223 MiB（baseline 148 MiB）。
 
 ## 容量的三種定義
 
