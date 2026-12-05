@@ -75,8 +75,8 @@ macOS 儲存空間設定裡的 System Data 大致是「歸不進 App、文件、
 
 | 指令 | 作用 | 旗標 |
 |---|---|---|
-| `scan [PATH]` | 掃描並列出最大的直接子項目，以及磁碟已用量、掃描涵蓋量與差額，唯讀 | `--top <N>`（預設 20）、`--saved-scan` |
-| `junk [PATH]` | 列出候選項目、理由、風險、副作用與處理方式，唯讀 | `--json`、`--risk`、`--min-size`、`--rule`、`--saved-scan` |
+| `scan [PATH]` | 掃描並列出類別容量、最大的直接子項目，以及磁碟已用量、掃描涵蓋量與差額，唯讀 | `--top <N>`（預設 20）、`--json`、`--saved-scan` |
+| `junk [PATH]` | 列出候選項目、理由、風險、副作用與處理方式，唯讀 | `--json`、`--risk`、`--min-size`、`--rule`、`--include-not-regenerable`、`--saved-scan` |
 | `clean [PATH]` | 依風險、大小、規則選出項目並移到垃圾桶；預設是 dry run | `--risk`、`--min-size`、`--rule`、`--include-medium`、`--include-not-regenerable`、`--saved-scan`、`--execute`、`--yes` |
 | `rules`、`rules list` | 列出所有規則（id、類別、原本風險、有效風險、是否被 override、是否為使用者自訂）、ignore 清單與規則檔路徑，唯讀 | `--json` |
 | `rules set-risk <ID> <RISK>` | 在使用者規則檔裡改一條規則的風險（`low`、`medium`、`high`、`protected`） | |
@@ -92,10 +92,22 @@ macOS 儲存空間設定裡的 System Data 大致是「歸不進 App、文件、
 | `--home <DIR>` | 規則裡 `~` 的展開位置，也是預設的掃描根目錄 | `$HOME` |
 | `--db <FILE>` | 清除紀錄資料庫 | `<home>/Library/Application Support/shift-out/history.db` |
 | `--rules <FILE>` | 使用者規則檔 | `<home>/Library/Application Support/shift-out/rules.local.toml` |
+| `--cache-dir <DIR>` | 掃描結果存檔的目錄，每個掃描根目錄一個檔案 | `<home>/Library/Application Support/shift-out/scan-cache` |
 
 `shift-out --help` 列出所有指令、全域旗標與範例；每個指令的 `--help` 列出各旗標可接受的值與預設值。
 
-CLI 預設每次執行都重新掃描；掃描完成（沒有被中斷）就存檔，與 Desktop 共用同一批存檔。`scan`、`junk`、`clean` 加 `--saved-scan` 時，該根目錄有存檔就直接用存檔、不掃描，沒有存檔才掃描；輸出會標明資料來自存檔與掃描時間。`clean --execute` 真正清除後刪除該根目錄的存檔。
+CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 core 的 `shift_out_core::app`，CLI 本身只做參數解析與輸出格式。
+
+### 掃描與存檔
+
+- `scan`、`junk`、`clean` 預設每次執行都重新掃描。掃描完成就存檔到 `--cache-dir`，覆蓋同一個根目錄先前的存檔；存檔與 Desktop 共用。存檔寫入失敗只在 stderr 印一行警告，這次的結果照常輸出。
+- 加 `--saved-scan` 時，該根目錄有存檔就直接用存檔、不掃描，並印一行 `Using the scan saved 3 hours ago (2026-12-05 10:11:12 UTC); run without --saved-scan to rescan`；沒有存檔就照常掃描並存檔，不印這一行。這一行在 `scan` 與 `junk` 是輸出的第一行，在 `clean` 接在篩選條件那一段之後；`--json` 時印到 stderr。
+- `clean --execute` 真正執行清除後刪除該根目錄的存檔；dry run 與在確認提示取消的執行都保留存檔。用存檔清除時，每個項目在執行前仍逐項重新驗證（見 [cleanup.md](cleanup.md)）。
+
+### `scan` 的輸出
+
+- `Storage categories:` 區塊在最大項目清單之前：每個非空類別一列，列出大小、佔掃描總量的百分比與類別名稱（Applications、Documents、Developer、System Data、Trash、Other）。掃描根目錄在 home 底下時只會出現適用的類別，例如掃 `~/Library/Caches` 只有 System Data。分類規則見 [architecture.md](architecture.md)。
+- `--json` 輸出一個物件：`root`、`from_saved_scan`、`scanned_at`（UTC）、`complete`、`entries`、`bytes`、`categories`（六個類別都列出，各有 `category`、`bytes`、`share_percent` 與最大的資料夾 `folders`）、`largest`（最大的直接子項目，數量由 `--top` 決定）、`volume`（`used_bytes`、`not_covered_bytes`）。掃描不完整的警告印到 stderr。
 
 ### 篩選
 
@@ -103,7 +115,7 @@ CLI 預設每次執行都重新掃描；掃描完成（沒有被中斷）就存�
 
 | 旗標 | 作用 | 預設 |
 |---|---|---|
-| `--risk <LEVELS>` | 逗號分隔的風險等級：`low`、`medium`、`high`（例：`--risk low,medium`）。不接受 `protected` | `clean`：`low`；`junk`：不篩選 |
+| `--risk <LEVELS>` | 逗號分隔的風險等級：`low`、`medium`、`high`（例：`--risk low,medium`）。不接受 `protected`。只能給一次，多個等級用逗號 | `clean`：`low`；`junk`：不篩選 |
 | `--min-size <SIZE>` | 預估可回收容量至少這麼大（剛好相等也算）。純數字是 bytes，或加上單位 `KB`、`MB`、`GB`、`TB`，不分大小寫，十進位（1 GB = 1,000,000,000 bytes，與顯示的容量一致），可用小數（`1.5GB`） | 不限 |
 | `--rule <ID>` | 只要這個規則 id 的項目，可重複指定。有效規則集（內建加上使用者自訂）裡沒有的 id 直接報錯並以非零結束，不掃描也不清除 | 全部規則 |
 
@@ -111,11 +123,14 @@ CLI 預設每次執行都重新掃描；掃描完成（沒有被中斷）就存�
 
 選取規則就是上面「選取規則」那一套，這裡只列 CLI 的呈現方式：
 
-- 不論旗標怎麼給，只會選處理方式是移到垃圾桶、而且不是 Protected 的項目。`not_regenerable` 的項目（例如紀錄檔）要加 `--include-not-regenerable` 才會被選。符合篩選條件但因此被排除的項目在輸出裡用一行註記數量。
+- 不論旗標怎麼給，只會選處理方式是移到垃圾桶、而且不是 Protected 的項目。
+- `not_regenerable` 的項目（例如紀錄檔）要加 `--include-not-regenerable` 才會被選。加了之後，篩選條件那一行的下一行註明包含無法重新產生的項目；有選到這類項目時，dry run 的摘要與 `--execute` 的確認提示上方都顯示 `WARNING: N selected item(s) CANNOT BE RECREATED` 並逐一列出這些項目的大小與路徑。
+- `junk` 的 `--include-not-regenerable` 不影響列出的項目，只影響最後一行「`shift-out clean` 會移動多少」的統計：加了就把 Low 的 `not_regenerable` 項目算進去，並在那一行寫出對應的 `clean` 指令。
+- 符合篩選條件但被排除的項目用一行註記，依原因分別列出數量：`protected`、`not moved to the Trash (managed / inspect only)`、`cannot be recreated`；最後一種同時寫出 `--include-not-regenerable`。例：`2 matching item(s) are not cleaned automatically: 1 not moved to the Trash (managed / inspect only), 1 cannot be recreated (add --include-not-regenerable to select them); see `shift-out junk`.`
 - 內建的 High 規則全部是 inspect-only，所以只用內建規則時 `--risk high` 選不到任何項目；它只對使用者調成 High 的規則或自訂規則有作用。
 - `--include-medium` 是 `--risk low,medium` 的簡寫，兩者不能同時使用。
-- 輸出的第一行列出這次套用的篩選條件（風險、最小容量、規則），dry run 與 `--execute` 都一樣。
-- `--risk` 包含 `high` 時，dry run 的輸出與 `--execute` 的確認提示都顯示明顯的警告。
+- 輸出的第一行列出這次套用的篩選條件（風險、最小容量、規則），dry run 與 `--execute` 都一樣。這一段（篩選條件、使用者規則檔、High 警告）在掃描開始前就印出。
+- `--risk` 包含 `high` 時，篩選條件下方顯示明顯的警告；選取結果裡真的有 High 項目時，dry run 的摘要與 `--execute` 的確認提示上方再顯示一次。
 - 有給 `--rule` 但沒給 `--risk` 或 `--include-medium`，而且這些規則的候選項目只因為預設的 `low` 而一個都沒選到時，會印一行提示該加哪個 `--risk`。
 - `--execute` 要求輸入 `yes` 確認，`--yes` 跳過這個確認。
 - dry run 與真正的執行都寫入清除紀錄。

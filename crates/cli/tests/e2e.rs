@@ -115,7 +115,8 @@ impl Env {
         self.home_dir.path().canonicalize().unwrap()
     }
 
-    /// Runs `shift-out --home <fake home> --db <side dir>/history.db <args>` with `stdin`.
+    /// Runs `shift-out --home <fake home> --db .. --rules .. --cache-dir .. <args>` with `stdin`;
+    /// the three data locations are in the side dir.
     fn run(&self, args: &[&str], stdin: &str) -> (bool, String) {
         self.run_with_home(&self.home(), args, stdin).unwrap()
     }
@@ -126,6 +127,8 @@ impl Env {
         argv.extend(["--db", db.to_str().unwrap()]);
         let rules = self.rules_file();
         argv.extend(["--rules", rules.to_str().unwrap()]);
+        let cache = self.cache_dir();
+        argv.extend(["--cache-dir", cache.to_str().unwrap()]);
         argv.extend(args);
         let cli = Cli::try_parse_from(argv).unwrap();
         let mut out = Vec::new();
@@ -137,6 +140,15 @@ impl Env {
     /// The user rules file every run is pointed at; outside the fake home, absent by default.
     fn rules_file(&self) -> PathBuf {
         self.side_dir.path().join("rules.local.toml")
+    }
+
+    /// Where every run saves its scans; outside the fake home, absent until the first scan.
+    fn cache_dir(&self) -> PathBuf {
+        self.side_dir.path().join("scan-cache")
+    }
+
+    fn saved_scans(&self) -> usize {
+        fs::read_dir(self.cache_dir()).map_or(0, |entries| entries.count())
     }
 
     fn write_rules(&self, text: &str) {
@@ -548,6 +560,10 @@ fn help_lists_every_command_the_globals_and_examples() {
         "--db <FILE>",
         "rules ",
         "--rules <FILE>",
+        "--cache-dir <DIR>",
+        "Application Support/shift-out/scan-cache]",
+        "shift-out junk --saved-scan\n",
+        "shift-out clean ~/Library --risk low,medium --include-not-regenerable\n",
         "shift-out rules set-risk ",
         "shift-out rules ignore ",
         "EXAMPLES:",
@@ -566,15 +582,23 @@ fn help_lists_every_command_the_globals_and_examples() {
 
     for command in ["clean", "junk"] {
         let help = parse_error(&[command, "--help"]);
-        for expected in ["--risk <LEVELS>", "--min-size <SIZE>", "--rule <ID>", "low, medium, high", "KB, MB, GB or TB", "[default:", "--home <DIR>", "--db <FILE>"] {
+        for expected in ["--risk <LEVELS>", "--min-size <SIZE>", "--rule <ID>", "low, medium, high", "KB, MB, GB or TB", "[default:", "--home <DIR>", "--db <FILE>", "--cache-dir <DIR>", "--include-not-regenerable", "cannot be recreated", "--saved-scan", "[default: always scan]"] {
             assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
         }
     }
     let clean = parse_error(&["clean", "--help"]);
-    for expected in ["--include-medium", "--execute", "--yes", "[default: low]"] {
+    for expected in [
+        "--include-medium",
+        "--execute",
+        "--yes",
+        "[default: low]",
+        "only with --include-not-regenerable",
+        "[default: such items are never selected]",
+    ] {
         assert!(clean.contains(expected), "missing {expected:?} in:\n{clean}");
     }
-    assert!(parse_error(&["junk", "--help"]).contains("--json"));
+    let junk = parse_error(&["junk", "--help"]);
+    assert!(junk.contains("--json") && junk.contains("[default: not counted]"), "{junk}");
     let rules = parse_error(&["rules", "--help"]);
     for expected in [
         "list ",
@@ -593,7 +617,9 @@ fn help_lists_every_command_the_globals_and_examples() {
     let set_risk = parse_error(&["rules", "set-risk", "--help"]);
     assert!(set_risk.contains("low, medium, high or protected"), "{set_risk}");
     let scan = parse_error(&["scan", "--help"]);
-    assert!(scan.contains("--top <N>") && scan.contains("[default: 20]"), "{scan}");
+    for expected in ["--top <N>", "[default: 20]", "--json", "--saved-scan", "[default: always scan]", "--cache-dir <DIR>"] {
+        assert!(scan.contains(expected), "missing {expected:?} in:\n{scan}");
+    }
 }
 
 #[test]
@@ -640,7 +666,11 @@ fn clean_risk_selects_exactly_those_levels() {
         "{out}"
     );
     assert!(
-        out.contains("2 matching item(s) are not cleaned automatically (managed / inspect only / not regenerable)"),
+        out.contains(
+            "2 matching item(s) are not cleaned automatically: 1 not moved to the Trash \
+             (managed / inspect only), 1 cannot be recreated (add --include-not-regenerable to \
+             select them); see `shift-out junk`."
+        ),
         "{out}"
     );
     assert!(!out.contains("HIGH"), "{out}");
@@ -660,18 +690,20 @@ fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
     assert!(high.iter().all(|c| c.risk == "high" && c.strategy == "inspect_only"));
 
     assert!(env.dry_run(&["--risk", "high"]).is_empty());
+    // Asked for, so it is announced under the filters; no High item is selected, so it is not
+    // repeated in the summary or above the prompt.
+    const WARNING: &str = "WARNING: HIGH RISK items are included (--risk high)";
     let (_, out) = env.run(&["clean", "--risk", "high"], "");
-    assert_eq!(out.matches("WARNING: HIGH RISK items are included (--risk high)").count(), 2, "{out}");
+    assert_eq!(out.matches(WARNING).count(), 1, "{out}");
+    assert!(out.lines().nth(1).unwrap().starts_with(WARNING), "{out}");
     assert!(out.contains("Filters: risk = high;"), "{out}");
     assert!(out.contains("2 matching item(s) are not cleaned automatically"), "{out}");
 
-    // With something to confirm, the warning is right above the prompt.
     let before = env.listing();
     let (ok, out) = env.run(&["clean", "--risk", "low,high", "--execute"], "no\n");
     assert!(ok);
-    let prompt = out.find("Type `yes`").expect("prompt shown");
-    let warning = out.rfind("WARNING: HIGH RISK items are included").unwrap();
-    assert!(warning < prompt && out[warning..prompt].lines().count() <= 3, "{out}");
+    assert!(out.contains("Type `yes`"), "{out}");
+    assert_eq!(out.matches(WARNING).count(), 1, "{out}");
     assert!(out.starts_with("Filters: risk = low,high;"), "{out}");
     assert_eq!(env.listing(), before);
 
@@ -683,6 +715,23 @@ fn clean_risk_high_warns_and_never_takes_inspect_only_or_irreplaceable_items() {
     assert!(env.exists("Library/Application Support/MobileSync/Backup/device/Manifest.db"));
     assert!(env.exists("Library/Developer/Xcode/Archives/2026/App.xcarchive/Info.plist"));
     assert!(env.exists("Library/Logs/x/app.log"));
+
+    // With a High item selected the warning is repeated in the dry run summary and right
+    // above the prompt.
+    env.write_rules(&fixture_rule("fx-high", "high", "regenerable", "strategy = \"move_to_trash\""));
+    env.write(".fixture/fx-high/blob");
+    let (_, out) = env.run(&["clean", "--risk", "high"], "");
+    assert!(out.contains("\nwould trash ") && out.contains("  ~/.fixture/fx-high\n"), "{out}");
+    assert_eq!(out.matches(WARNING).count(), 2, "{out}");
+    let summary = out.find("DRY RUN").unwrap();
+    assert!(out.rfind(WARNING).unwrap() > summary, "{out}");
+    let (ok, out) = env.run(&["clean", "--risk", "high", "--execute"], "no\n");
+    assert!(ok);
+    let prompt = out.find("Type `yes`").expect("prompt shown");
+    let warning = out.rfind(WARNING).unwrap();
+    assert!(warning < prompt && out[warning..prompt].lines().count() <= 3, "{out}");
+    assert!(out.contains("Aborted: nothing was changed."), "{out}");
+    assert!(env.exists(".fixture/fx-high/blob"));
 }
 
 #[test]
@@ -961,6 +1010,8 @@ fn binary(env: &Env, args: &[&str]) -> std::process::Output {
         .arg(env.side_dir.path().join("history.db"))
         .arg("--rules")
         .arg(env.rules_file())
+        .arg("--cache-dir")
+        .arg(env.cache_dir())
         .args(args)
         .output()
         .unwrap()
@@ -1208,5 +1259,325 @@ fn clean_hints_at_the_risk_level_when_rule_alone_selects_nothing() {
     ] {
         let (_, out) = env.run(args, "");
         assert!(!out.contains("Hint:"), "{args:?}:\n{out}");
+    }
+}
+
+// --- application-layer parity: not-regenerable opt-in, saved scans, categories ---
+
+/// A user rule matching `~/.fixture/<id>`, so these tests do not depend on built-in rules.
+fn fixture_rule(id: &str, risk: &str, regenerability: &str, cleanup: &str) -> String {
+    format!(
+        "\n[[rule]]\nid = \"{id}\"\nname = \"Fixture {id}\"\ncategory = \"other\"\nenabled = true\n\n\
+         [rule.match]\npath = \"~/.fixture/{id}\"\n\n\
+         [rule.assessment]\nrisk = \"{risk}\"\nregenerability = \"{regenerability}\"\n\
+         reason = \"Fixture\"\nside_effect = \"None\"\n\n\
+         [rule.cleanup]\n{cleanup}\nrequires_confirmation = true\n"
+    )
+}
+
+const TRASH: &str = "strategy = \"move_to_trash\"";
+
+#[test]
+fn not_regenerable_items_need_the_opt_in_and_are_listed_with_a_warning() {
+    let env = Env::new();
+    env.write_rules(&format!(
+        "{}{}",
+        fixture_rule("fx-cache", "low", "regenerable", TRASH),
+        fixture_rule("fx-logs", "low", "not_regenerable", TRASH)
+    ));
+    env.write(".fixture/fx-cache/blob");
+    env.write(".fixture/fx-logs/app.log");
+    let rules = ["--rule", "fx-cache", "--rule", "fx-logs"];
+    let with = [&rules[..], &["--include-not-regenerable"]].concat();
+
+    // Without the flag: left alone, with the reason and the flag that would include it.
+    assert_eq!(env.dry_run(&rules), [".fixture/fx-cache"]);
+    let (_, out) = env.run(&[&["clean"], &rules[..]].concat(), "");
+    assert!(
+        out.contains(
+            "1 matching item(s) are not cleaned automatically: 1 cannot be recreated (add \
+             --include-not-regenerable to select them); see `shift-out junk`."
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("CANNOT BE RECREATED") && !out.contains("are included"), "{out}");
+
+    // With it: selected, announced under the filters, and listed under a warning.
+    assert_eq!(sorted(env.dry_run(&with)), [".fixture/fx-cache", ".fixture/fx-logs"]);
+    let (_, out) = env.run(&[&["clean"], &with[..]].concat(), "");
+    assert_eq!(
+        out.lines().nth(1).unwrap(),
+        "Items that cannot be recreated are included (--include-not-regenerable).",
+        "{out}"
+    );
+    let warning = out
+        .find("WARNING: 1 selected item(s) CANNOT BE RECREATED (--include-not-regenerable).")
+        .expect("warning shown");
+    assert!(warning > out.find("DRY RUN").unwrap(), "{out}");
+    let listed: Vec<&str> = out[warning..].lines().skip(1).take(2).collect();
+    assert!(listed[0].ends_with("  ~/.fixture/fx-logs"), "{out}");
+    assert_eq!(listed[1], "Re-run with --execute to do it.", "{out}");
+    assert!(!out.contains("matching item(s)"), "{out}");
+
+    // The same warning and list are right above the prompt.
+    let before = env.listing();
+    let (ok, out) = env.run(&[&["clean"], &with[..], &["--execute"]].concat(), "no\n");
+    assert!(ok);
+    let prompt = out.find("Type `yes`").expect("prompt shown");
+    let warning = out.find("CANNOT BE RECREATED").expect("warning shown");
+    assert!(warning < prompt, "{out}");
+    assert!(out[warning..prompt].contains("  ~/.fixture/fx-logs\n"), "{out}");
+    assert!(out[warning..prompt].lines().count() <= 4, "{out}");
+    assert_eq!(env.listing(), before);
+
+    // `junk` lists the item either way; the flag only changes the closing line.
+    let would_move = |out: &str| -> usize {
+        let rest = out.split("would move ").nth(1).unwrap();
+        rest.split(' ').next().unwrap().parse().unwrap()
+    };
+    let (_, plain) = env.run(&["junk"], "");
+    let (_, counted) = env.run(&["junk", "--include-not-regenerable"], "");
+    assert!(plain.contains("~/.fixture/fx-logs") && counted.contains("~/.fixture/fx-logs"));
+    assert!(plain.contains("`shift-out clean` would move "), "{plain}");
+    assert!(counted.contains("`shift-out clean --include-not-regenerable` would move "), "{counted}");
+    assert!(counted.contains("including items that cannot be recreated"), "{counted}");
+    assert_eq!(would_move(&counted), would_move(&plain) + 1);
+
+    // Executed without the flag the log stays; with it, it goes.
+    let (ok, _) = env.run(&[&["clean"], &rules[..], &["--execute", "--yes"]].concat(), "");
+    assert!(ok);
+    assert!(!env.exists(".fixture/fx-cache") && env.exists(".fixture/fx-logs/app.log"));
+    let (ok, out) = env.run(&[&["clean"], &with[..], &["--execute", "--yes"]].concat(), "");
+    assert!(ok, "{out}");
+    assert!(!env.exists(".fixture/fx-logs"));
+    assert_eq!(env.trash_count(), 2);
+}
+
+#[test]
+fn protected_managed_and_inspect_only_items_stay_with_every_flag_on() {
+    let env = Env::new();
+    env.write_rules(&format!(
+        "{}{}{}{}",
+        fixture_rule("fx-cache", "low", "regenerable", TRASH),
+        fixture_rule("fx-protected", "protected", "regenerable", TRASH),
+        fixture_rule(
+            "fx-managed",
+            "low",
+            "regenerable",
+            "strategy = \"managed\"\nmanaged_action = \"docker_prune\""
+        ),
+        fixture_rule("fx-inspect", "high", "not_regenerable", "strategy = \"inspect_only\""),
+    ));
+    let never = ["fx-protected", "fx-managed", "fx-inspect"];
+    for id in never.iter().chain(&["fx-cache"]) {
+        env.write(&format!(".fixture/{id}/blob"));
+    }
+    let listed = env.junk_json(&[]);
+    for id in never {
+        assert!(listed.iter().any(|c| c.rule_id == id), "{id} is a candidate");
+    }
+
+    let all_on = ["--risk", "low,medium,high", "--include-not-regenerable", "--min-size", "0"];
+    let fixtures = ["--rule", "fx-cache", "--rule", "fx-protected", "--rule", "fx-managed", "--rule", "fx-inspect"];
+    let args = [&all_on[..], &fixtures[..]].concat();
+    assert_eq!(env.dry_run(&args), [".fixture/fx-cache"]);
+    let (_, out) = env.run(&[&["clean"], &args[..]].concat(), "");
+    // Protected is not a level `--risk` accepts, so it never even matches.
+    assert!(
+        out.contains(
+            "2 matching item(s) are not cleaned automatically: 2 not moved to the Trash \
+             (managed / inspect only); see `shift-out junk`."
+        ),
+        "{out}"
+    );
+
+    let (ok, out) = env.run(&[&["clean"], &all_on[..], &["--execute", "--yes"]].concat(), "");
+    assert!(ok, "{out}");
+    assert!(!env.exists(".fixture/fx-cache"));
+    for id in never {
+        assert!(env.exists(&format!(".fixture/{id}/blob")), "{id} must never be trashed");
+    }
+    assert!(env.exists(".npm/_cacache/index/entry"));
+}
+
+const LATER_CACHE: &str = "Library/Caches/com.example.later";
+const SAVED_NOTE: &str = "Using the scan saved ";
+
+#[test]
+fn saved_scan_serves_the_saved_tree_and_a_plain_run_rescans() {
+    let env = Env::new();
+    assert_eq!(env.saved_scans(), 0);
+    let (_, first) = env.run(&["scan"], "");
+    assert!(!first.contains(SAVED_NOTE), "{first}");
+    assert_eq!(env.saved_scans(), 1);
+
+    // Added after the scan was saved.
+    env.write(&format!("{LATER_CACHE}/blob"));
+    env.write("later-top/blob");
+
+    let (_, out) = env.run(&["scan", "--saved-scan"], "");
+    let note = out.lines().next().unwrap();
+    assert!(note.starts_with(SAVED_NOTE) && note.contains(" ago ("), "{out}");
+    assert!(note.ends_with("UTC); run without --saved-scan to rescan"), "{out}");
+    assert!(!out.contains("later-top"), "{out}");
+    assert_eq!(out.split_once("\n\n").unwrap().1, first, "the saved tree is what was scanned");
+
+    let (_, out) = env.run(&["junk", "--saved-scan"], "");
+    assert!(out.starts_with(SAVED_NOTE), "{out}");
+    assert!(out.contains("com.example.a") && !out.contains("com.example.later"), "{out}");
+    // JSON stays clean: the note goes to stderr.
+    let json = binary(&env, &["junk", "--json", "--saved-scan"]);
+    assert!(json.stdout.starts_with(b"[\n"));
+    assert!(!String::from_utf8_lossy(&json.stdout).contains("com.example.later"));
+    assert!(String::from_utf8_lossy(&json.stderr).contains(SAVED_NOTE));
+
+    let (_, out) = env.run(&["clean", "--saved-scan"], "");
+    assert!(out.starts_with("Filters: risk = low;"), "{out}");
+    assert!(out.lines().nth(2).unwrap().starts_with(SAVED_NOTE), "{out}");
+    assert!(out.contains("com.example.a") && !out.contains("com.example.later"), "{out}");
+
+    // Without the flag the disk is walked again, and that scan replaces the saved one.
+    let (_, out) = env.run(&["junk"], "");
+    assert!(!out.contains(SAVED_NOTE) && out.contains("com.example.later"), "{out}");
+    assert_eq!(env.saved_scans(), 1);
+    let (_, out) = env.run(&["junk", "--saved-scan"], "");
+    assert!(out.starts_with(SAVED_NOTE) && out.contains("com.example.later"), "{out}");
+    let (_, out) = env.run(&["scan"], "");
+    assert!(!out.contains(SAVED_NOTE) && out.contains("later-top"), "{out}");
+}
+
+#[test]
+fn saved_scan_with_nothing_saved_scans_and_saves() {
+    for command in ["scan", "junk", "clean"] {
+        let env = Env::new();
+        let (ok, out) = env.run(&[command, "--saved-scan"], "");
+        assert!(ok);
+        assert!(!out.contains(SAVED_NOTE), "{command}:\n{out}");
+        assert!(out.contains("com.example.a") || command == "scan", "{command}:\n{out}");
+        assert_eq!(env.saved_scans(), 1, "{command}");
+    }
+    // Each root has its own saved scan.
+    let env = Env::new();
+    env.run(&["scan"], "");
+    let library = env.home().join("Library");
+    let (_, out) = env.run(&["junk", library.to_str().unwrap(), "--saved-scan"], "");
+    assert!(!out.contains(SAVED_NOTE) && out.contains("com.example.a"), "{out}");
+    assert_eq!(env.saved_scans(), 2);
+}
+
+#[test]
+fn real_cleanup_removes_the_saved_scan_and_a_dry_run_keeps_it() {
+    let env = Env::new();
+    env.run(&["clean"], "");
+    assert_eq!(env.saved_scans(), 1, "a dry run keeps the scan it saved");
+    let (_, out) = env.run(&["clean", "--saved-scan"], "");
+    assert!(out.contains(SAVED_NOTE), "{out}");
+    assert_eq!(env.saved_scans(), 1);
+    env.run(&["clean", "--saved-scan", "--execute"], "no\n");
+    assert_eq!(env.saved_scans(), 1, "an aborted run cleaned nothing");
+
+    // Cleaning from the saved scan works, and the saved scan is gone afterwards.
+    let expected = env.selected(&["low"]);
+    let (ok, out) = env.run(&["clean", "--saved-scan", "--execute", "--yes"], "");
+    assert!(ok, "{out}");
+    assert!(out.contains(SAVED_NOTE), "{out}");
+    env.assert_only_gone(&expected);
+    assert_eq!(env.saved_scans(), 0);
+
+    let (_, out) = env.run(&["junk", "--saved-scan"], "");
+    assert!(!out.contains(SAVED_NOTE) && !out.contains("com.example.a"), "{out}");
+}
+
+#[test]
+fn cache_dir_is_where_scans_are_saved_and_nowhere_else() {
+    let env = Env::new();
+    let before = env.listing();
+    assert!(!env.cache_dir().exists());
+    for command in ["scan", "junk", "clean"] {
+        env.run(&[command], "");
+    }
+    assert_eq!(env.saved_scans(), 1, "one file per root, replaced by each scan");
+    assert_eq!(env.listing(), before, "nothing is written into the scanned home");
+    assert!(!env.exists("Library/Application Support/shift-out"));
+    let mut side: Vec<String> = fs::read_dir(env.side_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with("history.db"))
+        .collect();
+    side.sort();
+    assert_eq!(side, ["scan-cache", "trash"]);
+
+    // Another directory holds its own saved scans.
+    let other = env.side_dir.path().join("other-cache");
+    let home = env.home();
+    let argv = ["shift-out", "--home", home.to_str().unwrap(), "--cache-dir", other.to_str().unwrap()];
+    for saved in [false, true] {
+        let cli = Cli::try_parse_from([&argv[..], &["scan", "--saved-scan"]].concat()).unwrap();
+        let mut out = Vec::new();
+        run(&cli, &env.platform, &mut "".as_bytes(), &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().contains(SAVED_NOTE), saved);
+    }
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+    assert_eq!(env.saved_scans(), 1);
+    assert_eq!(env.listing(), before);
+}
+
+#[test]
+fn scan_prints_the_storage_categories_and_json_contains_them() {
+    let env = Env::new();
+    let (ok, out) = env.run(&["scan"], "");
+    assert!(ok);
+    let categories = out.find("Storage categories:\n").expect("breakdown printed");
+    let largest = out.find("Largest ").unwrap();
+    assert!(categories < largest, "{out}");
+    // Each row: size, unit, share, category.
+    let rows: Vec<Vec<&str>> = out[categories..largest]
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    // The fake home holds ~/Documents and ~/code, dot folders and ~/Library.
+    let names: Vec<String> = rows.iter().map(|row| row[3..].join(" ")).collect();
+    assert_eq!(names, ["Documents", "Developer", "System Data"], "{out}");
+    assert!(rows.iter().all(|row| row[2].ends_with('%')), "{out}");
+    let share: f64 = rows
+        .iter()
+        .map(|row| row[2].trim_end_matches('%').parse::<f64>().unwrap())
+        .sum();
+    assert!((share - 100.0).abs() < 0.3, "shares add up to the scanned total: {share}\n{out}");
+
+    // A root inside one category shows only that category.
+    let caches = env.home().join("Library/Caches");
+    let (_, out) = env.run(&["scan", caches.to_str().unwrap()], "");
+    let block = &out[out.find("Storage categories:\n").unwrap()..out.find("Largest ").unwrap()];
+    assert_eq!(block.lines().count(), 3, "{out}");
+    assert!(block.lines().nth(1).unwrap().ends_with("  100.0%  System Data"), "{out}");
+
+    let (ok, json) = env.run(&["scan", "--json", "--top", "2"], "");
+    assert!(ok);
+    assert!(json.starts_with("{\n  \"root\": \"") && json.ends_with("}\n"), "{json}");
+    assert!(json.contains("  \"from_saved_scan\": false,\n"), "{json}");
+    let number = |line: &str, key: &str| -> u64 {
+        let rest = line.split(&format!("\"{key}\": ")).nth(1).unwrap();
+        rest.split([',', '}']).next().unwrap().parse().unwrap()
+    };
+    let total = number(json.lines().find(|l| l.starts_with("  \"bytes\": ")).unwrap(), "bytes");
+    let rows: Vec<&str> = json.lines().filter(|l| l.starts_with("    {\"category\": ")).collect();
+    assert_eq!(rows.len(), 6, "every category, empty ones included:\n{json}");
+    assert_eq!(rows.iter().map(|row| number(row, "bytes")).sum::<u64>(), total, "{json}");
+    let system = rows.iter().find(|row| row.contains("\"category\": \"System Data\"")).unwrap();
+    assert!(number(system, "bytes") > 0 && system.contains("\"share_percent\": "), "{system}");
+    assert!(system.contains("/Library/Caches\", \"bytes\": "), "its largest folders: {system}");
+    assert_eq!(json.lines().filter(|l| l.starts_with("    {\"name\": ")).count(), 2, "{json}");
+    assert!(json.contains("  \"volume\": {\"used_bytes\": 600000000, \"not_covered_bytes\": "), "{json}");
+    if let Ok(mut child) = std::process::Command::new("python3")
+        .args(["-I", "-c", "import json,sys; d=json.load(sys.stdin); assert len(d['categories'])==6 and len(d['largest'])==2"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success(), "python3 could not parse:\n{json}");
     }
 }
