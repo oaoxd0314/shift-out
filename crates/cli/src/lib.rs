@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use shift_out_core::app::{
-    self, DataPaths, EditOutcome, Exclusion, Filter, RiskFilter, RuleEdit, RuleEditError, Rules,
-    Scan, ScanSource,
+    self, Category, DataPaths, EditOutcome, Entry, Exclusion, Filter, MAX_FOLDERS, RiskFilter,
+    RuleEdit, RuleEditError, Rules, Scan, ScanSource,
 };
 use shift_out_core::cleaner;
 use shift_out_core::model::{
@@ -28,6 +28,8 @@ const EXAMPLES: &str = "\
 EXAMPLES:
   shift-out scan ~/Library --top 10
       Show the storage categories and the 10 largest items in ~/Library (read-only)
+  shift-out scan --category system-data --top 5
+      Show what is in one storage category: its 5 largest folders and the rest (read-only)
   shift-out junk ~/Library --risk low,medium --min-size 500MB
       List low and medium risk candidates of at least 500 MB (read-only)
   shift-out junk --rule xcode-derived-data --json
@@ -89,9 +91,18 @@ pub enum Command {
     Scan {
         /// Directory to scan [default: the home directory]
         path: Option<PathBuf>,
-        /// How many of the largest direct children to list
-        #[arg(long, value_name = "N", default_value_t = 20)]
-        top: usize,
+        /// How many of the largest direct children to list; with --category, how many of
+        /// the category's folders [default: 20, with --category 10]
+        #[arg(long, value_name = "N")]
+        top: Option<usize>,
+        /// Show what is in one storage category instead of the largest items: its total and
+        /// its folders, largest first, each with its share of the category; the folders
+        /// beyond --top and loose files are one closing "Other" line, so the lines add up to
+        /// the total. Names (any letter case): applications, documents, developer,
+        /// system-data, trash, other. An unknown name is an error
+        /// [default: the largest items of the directory]
+        #[arg(long, value_name = "NAME", value_parser = Category::parse)]
+        category: Option<Category>,
         /// Print the result as JSON instead of text
         #[arg(long)]
         json: bool,
@@ -169,7 +180,7 @@ pub enum RulesAction {
         /// Rule id, as listed by `shift-out rules`
         id: String,
         /// New risk: low, medium, high or protected
-        #[arg(value_parser = parse_any_risk)]
+        #[arg(value_parser = app::parse_risk_level)]
         risk: RiskLevel,
     },
     /// Remove the risk override of one rule, back to its default risk
@@ -250,17 +261,6 @@ fn describe(filter: &Filter) -> String {
     )
 }
 
-/// The risk a rule may be set to: any level, Protected included.
-fn parse_any_risk(text: &str) -> Result<RiskLevel, String> {
-    match text {
-        "low" => Ok(RiskLevel::Low),
-        "medium" => Ok(RiskLevel::Medium),
-        "high" => Ok(RiskLevel::High),
-        "protected" => Ok(RiskLevel::Protected),
-        _ => Err("accepted levels are low, medium, high, protected".into()),
-    }
-}
-
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
 /// Runs one command. `Ok(false)` means the command ran but at least one item failed.
@@ -300,15 +300,22 @@ pub fn run(
         true => ScanSource::PreferSaved,
         false => ScanSource::Fresh,
     };
+    // Housekeeping before a command that scans, and so before this process saves anything.
+    if matches!(
+        cli.command,
+        Command::Scan { .. } | Command::Junk { .. } | Command::Clean { .. }
+    ) {
+        app::prune_saved_scans(&paths);
+    }
 
     match &cli.command {
         Command::Rules { action, json } => {
             cmd_rules(action.as_ref(), *json, &paths.rules_file, &home, out)?;
             Ok(true)
         }
-        Command::Scan { path, top, json, saved_scan } => {
+        Command::Scan { path, top, category, json, saved_scan } => {
             let scan = scan(&root_of(path)?, source(*saved_scan), &paths)?;
-            cmd_scan(&scan, &home, *top, *json, platform, out)?;
+            cmd_scan(&scan, &home, *top, *category, *json, platform, out)?;
             Ok(true)
         }
         Command::Junk { path, json, filters, saved_scan } => {
@@ -344,9 +351,9 @@ pub fn run(
                     "Items that cannot be recreated are included (--include-not-regenerable)."
                 )?;
             }
-            let extra = rules.list().iter().filter(|rule| rule.user_defined).count();
-            let (overrides, ignores) = (rules.overrides().len(), rules.ignores().len());
-            if overrides + ignores + extra > 0 {
+            if !rules.user_is_empty() {
+                let extra = rules.list().iter().filter(|rule| rule.user_defined).count();
+                let (overrides, ignores) = (rules.overrides().len(), rules.ignores().len());
                 writeln!(
                     out,
                     "User rules in effect: {} ({overrides} override(s), {ignores} ignore(s), \
@@ -447,7 +454,8 @@ fn warn_incomplete(scan: &Scan, out: &mut dyn Write) -> std::io::Result<()> {
 fn cmd_scan(
     scan: &Scan,
     home: &Path,
-    top: usize,
+    top: Option<usize>,
+    category: Option<Category>,
     json: bool,
     platform: &dyn Platform,
     out: &mut dyn Write,
@@ -464,7 +472,13 @@ fn cmd_scan(
         .collect();
     children.sort_by_key(|node| std::cmp::Reverse(node.allocated_size));
     let total = children.len();
-    children.truncate(top);
+    children.truncate(top.unwrap_or(20));
+    // The category asked for, as the core lists it: its folders, then the one "Other" entry.
+    let detail = category.map(|category| {
+        let usage = &categories[category as usize];
+        (usage, usage.entries(top.unwrap_or(MAX_FOLDERS)))
+    });
+    let share = |bytes: u64, of: u64| bytes as f64 * 100.0 / of.max(1) as f64;
     let usage = platform.disk_usage(root)?;
     let used = usage.total_bytes.saturating_sub(usage.free_bytes);
 
@@ -482,14 +496,15 @@ fn cmd_scan(
         writeln!(out, "  \"categories\": [")?;
         for (i, entry) in categories.iter().enumerate() {
             let folders: Vec<String> = entry
-                .folders
+                .entries(MAX_FOLDERS)
                 .iter()
-                .map(|folder| {
-                    format!(
+                .filter_map(|listed| match listed {
+                    Entry::Folder(folder) => Some(format!(
                         "{{\"path\": {}, \"bytes\": {}}}",
                         json_str(&folder.path.to_string_lossy()),
                         folder.bytes
-                    )
+                    )),
+                    Entry::Other(_) => None,
                 })
                 .collect();
             writeln!(
@@ -504,17 +519,52 @@ fn cmd_scan(
             )?;
         }
         writeln!(out, "  ],")?;
-        writeln!(out, "  \"largest\": [")?;
-        for (i, node) in children.iter().enumerate() {
+        if let Some((usage, entries)) = &detail {
             writeln!(
                 out,
-                "    {{\"name\": {}, \"bytes\": {}}}{}",
-                json_str(&node.name.to_string_lossy()),
-                node.allocated_size,
-                comma(i, children.len())
+                "  \"category\": {{\"id\": {}, \"category\": {}, \"bytes\": {}, \
+                 \"share_percent\": {:.1}, \"entries\": [",
+                json_str(usage.category.id()),
+                json_str(usage.category.label()),
+                usage.bytes,
+                percent(usage.bytes)
             )?;
+            for (i, entry) in entries.iter().enumerate() {
+                let sizes = format!(
+                    "\"bytes\": {}, \"share_percent\": {:.1}",
+                    entry.bytes(),
+                    share(entry.bytes(), usage.bytes)
+                );
+                let line = match entry {
+                    Entry::Folder(folder) => format!(
+                        "{{\"path\": {}, {sizes}}}",
+                        json_str(&folder.path.to_string_lossy())
+                    ),
+                    Entry::Other(rest) => format!(
+                        "{{\"other\": true, {sizes}, \"folders\": {}, \"folder_bytes\": {}, \
+                         \"loose_bytes\": {}, \"description\": {}}}",
+                        rest.folders,
+                        rest.folder_bytes,
+                        rest.loose_bytes,
+                        json_str(&rest.describe())
+                    ),
+                };
+                writeln!(out, "    {line}{}", comma(i, entries.len()))?;
+            }
+            writeln!(out, "  ]}},")?;
+        } else {
+            writeln!(out, "  \"largest\": [")?;
+            for (i, node) in children.iter().enumerate() {
+                writeln!(
+                    out,
+                    "    {{\"name\": {}, \"bytes\": {}}}{}",
+                    json_str(&node.name.to_string_lossy()),
+                    node.allocated_size,
+                    comma(i, children.len())
+                )?;
+            }
+            writeln!(out, "  ],")?;
         }
-        writeln!(out, "  ],")?;
         writeln!(
             out,
             "  \"volume\": {{\"used_bytes\": {used}, \"not_covered_bytes\": {}}}",
@@ -545,14 +595,39 @@ fn cmd_scan(
     }
     writeln!(out)?;
 
-    writeln!(out, "Largest {} of {total} items:", children.len())?;
-    for node in &children {
+    if let Some((usage, entries)) = &detail {
         writeln!(
             out,
-            "{:>10}  {}",
-            human(node.allocated_size),
-            node.name.to_string_lossy()
+            "{}: {} ({:.1}% of this scan)",
+            usage.category.label(),
+            human(usage.bytes),
+            percent(usage.bytes)
         )?;
+        if entries.is_empty() {
+            writeln!(out, "  Nothing in this scan is in this category.")?;
+        }
+        for entry in entries {
+            let name = match entry {
+                Entry::Folder(folder) => tilde(&folder.path, home),
+                Entry::Other(rest) => format!("Other ({})", rest.describe()),
+            };
+            writeln!(
+                out,
+                "{:>10}  {:>5.1}%  {name}",
+                human(entry.bytes()),
+                share(entry.bytes(), usage.bytes)
+            )?;
+        }
+    } else {
+        writeln!(out, "Largest {} of {total} items:", children.len())?;
+        for node in &children {
+            writeln!(
+                out,
+                "{:>10}  {}",
+                human(node.allocated_size),
+                node.name.to_string_lossy()
+            )?;
+        }
     }
     writeln!(out)?;
 
@@ -630,6 +705,14 @@ fn cmd_junk(
         writeln!(out, "{:12}why:     {}", "", c.reasons.join("; "))?;
         writeln!(out, "{:12}effect:  {}", "", c.side_effect)?;
         writeln!(out, "{:12}cleanup: {}", "", strategy_text(c.cleanup_strategy))?;
+        // Why `clean` leaves it out, in the core's words; the flag is this client's.
+        if let Some(reason) = app::exclusion_reason(c, filter.include_not_regenerable) {
+            let flag = match app::is_not_regenerable(c) {
+                true => " Add --include-not-regenerable to select it.",
+                false => "",
+            };
+            writeln!(out, "{:12}not selectable: {reason}{flag}", "")?;
+        }
     }
 
     writeln!(out, "\nTotals by risk:")?;
@@ -829,9 +912,10 @@ fn cmd_clean(
     if selection.includes_high {
         warnings += &format!("{HIGH_RISK_WARNING}\n");
     }
-    let irreplaceable: Vec<&JunkCandidate> = selected
+    let irreplaceable: Vec<&JunkCandidate> = selection
+        .not_regenerable
         .iter()
-        .filter(|c| app::cleanability(c, false) == Err(Exclusion::NotRegenerable))
+        .map(|&ix| &candidates[ix])
         .collect();
     if !irreplaceable.is_empty() {
         warnings += &format!(
@@ -1279,18 +1363,15 @@ fn regenerability_label(regenerability: Regenerability) -> &'static str {
     }
 }
 
-fn managed_tool(action: ManagedAction) -> (&'static str, &'static str) {
+/// The JSON name of a managed action. The command it stands for is the core's.
+fn managed_id(action: ManagedAction) -> &'static str {
     match action {
-        ManagedAction::DockerPrune => ("docker_prune", "docker system prune"),
-        ManagedAction::SimctlDeleteUnavailable => {
-            ("simctl_delete_unavailable", "xcrun simctl delete unavailable")
-        }
-        ManagedAction::TmutilDeleteLocalSnapshots => {
-            ("tmutil_delete_local_snapshots", "tmutil deletelocalsnapshots")
-        }
-        ManagedAction::PnpmStorePrune => ("pnpm_store_prune", "pnpm store prune"),
-        ManagedAction::NpmCacheClean => ("npm_cache_clean", "npm cache clean --force"),
-        ManagedAction::EmptyTrash => ("empty_trash", "emptying the Trash in Finder"),
+        ManagedAction::DockerPrune => "docker_prune",
+        ManagedAction::SimctlDeleteUnavailable => "simctl_delete_unavailable",
+        ManagedAction::TmutilDeleteLocalSnapshots => "tmutil_delete_local_snapshots",
+        ManagedAction::PnpmStorePrune => "pnpm_store_prune",
+        ManagedAction::NpmCacheClean => "npm_cache_clean",
+        ManagedAction::EmptyTrash => "empty_trash",
     }
 }
 
@@ -1299,7 +1380,7 @@ fn strategy_id(strategy: CleanupStrategy) -> String {
         CleanupStrategy::MoveToTrash => "move_to_trash".into(),
         CleanupStrategy::PermanentDelete => "permanent_delete".into(),
         CleanupStrategy::InspectOnly => "inspect_only".into(),
-        CleanupStrategy::ManagedOperation(action) => format!("managed:{}", managed_tool(action).0),
+        CleanupStrategy::ManagedOperation(action) => format!("managed:{}", managed_id(action)),
     }
 }
 
@@ -1312,7 +1393,7 @@ fn strategy_text(strategy: CleanupStrategy) -> String {
         CleanupStrategy::InspectOnly => "inspect only, never cleaned by this tool".into(),
         CleanupStrategy::ManagedOperation(action) => format!(
             "managed by `{}` (not run by this version)",
-            managed_tool(action).1
+            app::managed_command(action)
         ),
     }
 }

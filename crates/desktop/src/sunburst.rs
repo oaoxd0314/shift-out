@@ -52,6 +52,69 @@ pub fn layout(source: &dyn Source, root: u32, rings: u8, min_angle: f64) -> Vec<
     segments
 }
 
+/// One innermost-ring segment given by the caller instead of read from a parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub name: String,
+    pub size: u64,
+    /// The directory the segment stands for: it opens on a click and its children fill the
+    /// rings outside it. `None` for a synthetic entry, which has nothing below it.
+    pub dir: Option<u32>,
+}
+
+/// Like [`layout`] for a first ring that is not the children of one node: `roots` are laid
+/// out on ring 0 exactly as given, in that order, each with its own colour group, and none
+/// is merged however narrow. A root without a directory is drawn as an "Other" segment.
+/// Below each directory the rings are those [`layout`] would draw. Roots of size 0 are left
+/// out.
+pub fn layout_roots(
+    source: &dyn Source,
+    roots: &[Root],
+    rings: u8,
+    min_angle: f64,
+) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let roots: Vec<&Root> = roots.iter().filter(|root| root.size > 0).collect();
+    let total: u64 = roots.iter().map(|root| root.size).sum();
+    if rings == 0 || total == 0 {
+        return segments;
+    }
+    let mut cursor = 0.0;
+    for (group, root) in roots.iter().enumerate() {
+        let end = if group + 1 == roots.len() {
+            TAU
+        } else {
+            cursor + root.size as f64 / total as f64 * TAU
+        };
+        segments.push(Segment {
+            name: root.name.clone(),
+            size: root.size,
+            ring: 0,
+            group,
+            start: cursor,
+            end,
+            dir: root.dir,
+            other: root.dir.is_none(),
+        });
+        if let Some(dir) = root.dir
+            && rings > 1
+        {
+            place(
+                source,
+                dir,
+                (cursor, end),
+                1,
+                Some(group),
+                rings,
+                min_angle,
+                &mut segments,
+            );
+        }
+        cursor = end;
+    }
+    segments
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place(
     source: &dyn Source,
@@ -317,5 +380,82 @@ mod tests {
     #[test]
     fn empty_directory_yields_nothing() {
         assert!(layout(&TREE, 4, 2, 0.0).is_empty());
+    }
+
+    fn root(name: &str, size: u64, dir: Option<u32>) -> Root {
+        Root {
+            name: name.into(),
+            size,
+            dir,
+        }
+    }
+
+    #[test]
+    fn given_roots_are_the_first_ring_in_their_order() {
+        // Not the children of one node, and not in size order: C, then A, then a synthetic.
+        let roots = [
+            root("C", 25, Some(3)),
+            root("A", 50, Some(1)),
+            root("rest", 25, None),
+        ];
+        let segs = layout_roots(&TREE, &roots, 3, 0.0);
+        let inner = ring(&segs, 0);
+        let got: Vec<(&str, u64, Option<u32>, usize)> = inner
+            .iter()
+            .map(|s| (s.name.as_str(), s.size, s.dir, s.group))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("C", 25, Some(3), 0),
+                ("A", 50, Some(1), 1),
+                ("rest", 25, None, 2)
+            ]
+        );
+        assert!(inner[0].start.abs() < EPS && (inner[2].end - TAU).abs() < EPS);
+        assert!((inner[1].end - inner[1].start - TAU / 2.0).abs() < EPS);
+        for pair in inner.windows(2) {
+            assert!((pair[0].end - pair[1].start).abs() < EPS);
+        }
+        // Only the synthetic root is an "Other" segment, and nothing is drawn below it.
+        let flags: Vec<bool> = inner.iter().map(|s| s.other).collect();
+        assert_eq!(flags, [false, false, true]);
+        assert!(segs.iter().filter(|s| s.ring > 0).all(|s| s.group != 2));
+
+        // Below a directory: the same rings `layout` draws, inside its span and group.
+        let a = inner[1];
+        for name in ["A1", "A2", "A2x"] {
+            let kid = segs.iter().find(|s| s.name == name).unwrap();
+            assert!(kid.start >= a.start - EPS && kid.end <= a.end + EPS);
+            assert_eq!(kid.group, a.group);
+        }
+        assert_eq!(segs.iter().find(|s| s.name == "A2").unwrap().dir, Some(5));
+        assert!(segs.iter().any(|s| s.name == "A2x" && s.ring == 2));
+        assert!(
+            layout_roots(&TREE, &roots, 1, 0.0)
+                .iter()
+                .all(|s| s.ring == 0)
+        );
+    }
+
+    #[test]
+    fn given_roots_are_never_merged_and_empty_ones_are_left_out() {
+        // The small root is far below the minimum angle and is still its own segment.
+        let roots = [
+            root("big", 1_000_000, Some(1)),
+            root("small", 1, Some(2)),
+            root("nothing", 0, Some(3)),
+        ];
+        let segs = layout_roots(&TREE, &roots, 1, 20f64.to_radians());
+        let names: Vec<&str> = segs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["big", "small"]);
+        assert!(segs.iter().all(|s| !s.other));
+        assert!((segs[1].end - TAU).abs() < EPS);
+        // Deeper rings still merge as usual: C1 is below 20 degrees of C's half circle.
+        let deep = layout_roots(&TREE, &[root("C", 25, Some(3))], 2, 80f64.to_radians());
+        assert!(deep.iter().any(|s| s.ring == 1 && s.other));
+
+        assert!(layout_roots(&TREE, &[], 3, 0.0).is_empty());
+        assert!(layout_roots(&TREE, &[root("nothing", 0, None)], 3, 0.0).is_empty());
     }
 }

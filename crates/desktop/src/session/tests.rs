@@ -884,9 +884,12 @@ fn dry_run_keeps_the_saved_scan_and_a_real_cleanup_removes_it() {
     session.review(&env.platform).unwrap();
     assert!(env.is_saved());
 
-    // Handing out the job changes nothing yet; running it forgets the saved scan.
+    // Handing out the job forgets the saved scan, before anything has moved: a run that is
+    // cut short leaves no saved scan of the disk as it was.
     let job = session.begin_cleanup().unwrap();
-    assert!(env.is_saved());
+    assert!(env.platform.trashed.borrow().is_empty());
+    assert!(!env.is_saved());
+    assert_eq!(session.cache_error, None);
     session.finish_cleanup(job.run(&env.platform));
     assert!(!env.platform.trashed.borrow().is_empty());
     assert!(!env.is_saved());

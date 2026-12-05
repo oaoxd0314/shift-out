@@ -33,6 +33,7 @@ The app is ad-hoc signed and not notarized, so macOS blocks its first launch. Op
 
 ```sh
 shift-out scan ~/Library --top 10                                      # where the space goes
+shift-out scan --category system-data --top 5                          # what is in one storage category
 shift-out junk ~/Library --risk low,medium --min-size 500MB            # list candidates
 shift-out clean ~/Library --risk low,medium --min-size 1GB             # dry run
 shift-out clean ~/Library --risk low,medium --min-size 1GB --execute   # scan and clean, asks for `yes`
@@ -43,7 +44,8 @@ shift-out history                                                      # past cl
 
 | Flag | Applies to | Meaning | Default |
 |---|---|---|---|
-| `--top <N>` | `scan` | How many of the largest items to list | 20 |
+| `--top <N>` | `scan` | How many of the largest items to list; with `--category`, how many of its folders | 20; with `--category`: 10 |
+| `--category <NAME>` | `scan` | List the folders of one storage category instead of the largest items: `applications`, `documents`, `developer`, `system-data`, `trash`, `other` | the largest items |
 | `--json` | `junk` | Print JSON instead of a table | off |
 | `--risk <LEVELS>` | `junk`, `clean` | Comma-separated: `low`, `medium`, `high` | `junk`: every level; `clean`: `low` |
 | `--min-size <SIZE>` | `junk`, `clean` | Bytes, or a number with `KB`, `MB`, `GB`, `TB` (decimal, e.g. `1.5GB`) | no minimum |

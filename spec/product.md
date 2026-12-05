@@ -75,7 +75,7 @@ macOS 儲存空間設定裡的 System Data 大致是「歸不進 App、文件、
 
 | 指令 | 作用 | 旗標 |
 |---|---|---|
-| `scan [PATH]` | 掃描並列出類別容量、最大的直接子項目，以及磁碟已用量、掃描涵蓋量與差額，唯讀 | `--top <N>`（預設 20）、`--json`、`--saved-scan` |
+| `scan [PATH]` | 掃描並列出類別容量、最大的直接子項目（或 `--category` 指定的類別裡的資料夾），以及磁碟已用量、掃描涵蓋量與差額，唯讀 | `--top <N>`（預設 20，搭配 `--category` 時 10）、`--category <NAME>`、`--json`、`--saved-scan` |
 | `junk [PATH]` | 列出候選項目、理由、風險、副作用與處理方式，唯讀 | `--json`、`--risk`、`--min-size`、`--rule`、`--include-not-regenerable`、`--saved-scan` |
 | `clean [PATH]` | 依風險、大小、規則選出項目並移到垃圾桶；預設是 dry run | `--risk`、`--min-size`、`--rule`、`--include-medium`、`--include-not-regenerable`、`--saved-scan`、`--execute`、`--yes` |
 | `rules`、`rules list` | 列出所有規則（id、類別、原本風險、有效風險、是否被 override、是否為使用者自訂）、ignore 清單與規則檔路徑，唯讀 | `--json` |
@@ -100,6 +100,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 
 ### 掃描與存檔
 
+- `scan`、`junk`、`clean` 開始時先整理 `--cache-dir`：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔。整理失敗不影響指令，也不印訊息。其他指令不碰這個目錄。
 - `scan`、`junk`、`clean` 預設每次執行都重新掃描。掃描完成就存檔到 `--cache-dir`，覆蓋同一個根目錄先前的存檔；存檔與 Desktop 共用。存檔寫入失敗只在 stderr 印一行警告，這次的結果照常輸出。
 - 加 `--saved-scan` 時，該根目錄有存檔就直接用存檔、不掃描，並印一行 `Using the scan saved 3 hours ago (2026-12-05 10:11:12 UTC); run without --saved-scan to rescan`；沒有存檔就照常掃描並存檔，不印這一行。這一行在 `scan` 與 `junk` 是輸出的第一行，在 `clean` 接在篩選條件那一段之後；`--json` 時印到 stderr。
 - `clean --execute` 真正執行清除後刪除該根目錄的存檔；dry run 與在確認提示取消的執行都保留存檔。用存檔清除時，每個項目在執行前仍逐項重新驗證（見 [cleanup.md](cleanup.md)）。
@@ -107,7 +108,14 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 ### `scan` 的輸出
 
 - `Storage categories:` 區塊在最大項目清單之前：每個非空類別一列，列出大小、佔掃描總量的百分比與類別名稱（Applications、Documents、Developer、System Data、Trash、Other）。掃描根目錄在 home 底下時只會出現適用的類別，例如掃 `~/Library/Caches` 只有 System Data。分類規則見 [architecture.md](architecture.md)。
-- `--json` 輸出一個物件：`root`、`from_saved_scan`、`scanned_at`（UTC）、`complete`、`entries`、`bytes`、`categories`（六個類別都列出，各有 `category`、`bytes`、`share_percent` 與最大的資料夾 `folders`）、`largest`（最大的直接子項目，數量由 `--top` 決定）、`volume`（`used_bytes`、`not_covered_bytes`）。掃描不完整的警告印到 stderr。
+- `--json` 輸出一個物件：`root`、`from_saved_scan`、`scanned_at`（UTC）、`complete`、`entries`、`bytes`、`categories`（六個類別都列出，各有 `category`、`bytes`、`share_percent` 與最大的資料夾 `folders`，最多 10 個）、`largest`（最大的直接子項目，數量由 `--top` 決定）、`volume`（`used_bytes`、`not_covered_bytes`）。掃描不完整的警告印到 stderr。
+- `--category <NAME>` 把最大項目清單換成一個類別的內容，其餘區塊不變。名稱是 `applications`、`documents`、`developer`、`system-data`、`trash`、`other`，不分大小寫；不認得的名稱是參數錯誤，訊息列出所有名稱。輸出一行 `System Data: 12.3 GB (45.6% of this scan)`，接著每個資料夾一列：大小、佔該類別的百分比、路徑，由大到小。`--top <N>` 決定列幾個資料夾（預設 10）；其餘的資料夾與不屬於任何資料夾的散檔合成最後一列 `Other (4 more folders)`（或 `… and loose files`、`loose files`），所以各列加總等於類別總量。沒有剩餘時沒有 Other 這一列；類別是空的時印 `Nothing in this scan is in this category.`。可以與 `--saved-scan` 併用。
+- `--category` 搭配 `--json` 時，物件沒有 `largest`，改有 `category`：`id`、`category`、`bytes`、`share_percent` 與 `entries`。`entries` 與文字輸出是同一組：資料夾是 `{path, bytes, share_percent}`，最後的 Other 是 `{other: true, bytes, share_percent, folders, folder_bytes, loose_bytes, description}`；`bytes` 加總等於類別的 `bytes`。
+- 類別裡有哪些資料夾、Other 怎麼算，是 core 的 `app::Usage::entries`，與 Desktop 的 Disk Analyzer 同一份。
+
+### `junk` 的輸出
+
+- 每個候選項目一列（大小、風險、規則、路徑），下面是 `why:`、`effect:`、`cleanup:`。`clean` 選不到的項目多一行 `not selectable:`，內容是 core 的 `app::exclusion_reason`，與 Desktop 詳細面板的 Not selectable 相同：Protected、managed（寫出該自己執行的指令）、inspect only、permanent delete，或不能重新產生；最後一種在句子後面接 `Add --include-not-regenerable to select it.`，加了 `--include-not-regenerable` 就沒有這一行。
 
 ### 篩選
 
@@ -165,9 +173,16 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 ### Disk Analyzer
 
 - 沒有掃描結果時顯示 `Scan Home` 與 `Choose Folder…` 兩個按鈕。
-- 類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段（Applications、Documents、Developer、System Data、Trash、Other），接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），最後是「Free」。這是畫面上唯一的磁碟容量條。下面的圖例列出顏色、類別名稱與大小，Not covered 那一項寫成 `Not covered by this scan (other folders, unreadable locations, snapshots)`；點圖例會列出該類別最大的資料夾（最多 10 個），點資料夾會把旭日圖切到那裡，再點一次圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
+- 類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段（Applications、Documents、Developer、System Data、Trash、Other），接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），最後是「Free」。這是畫面上唯一的磁碟容量條。下面的圖例列出顏色、類別名稱與大小，Not covered 那一項寫成 `Not covered by this scan (other folders, unreadable locations, snapshots)`；點圖例選取該類別，旭日圖與清單都換成它的內容（見下面「選取類別」），再點一次同一個圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
   - 只算掃描範圍內的東西，而且 home 底下的 dot 目錄（`.npm`、`.cargo`、`.cache`…）算在 Developer；macOS 把它們算在 Documents。所以數字不會與 macOS 設定完全一致。
-- 旭日圖（三圈）、breadcrumb、目前目錄的子項目清單（名稱、佔比與大小，由大到小）。滑過區塊顯示名稱與大小，點資料夾往下鑽。
+- 旭日圖（三圈）、breadcrumb、目前目錄的子項目清單（名稱、佔比與大小，由大到小）。圖的中央是目前目錄的名稱與大小。滑過區塊顯示名稱與大小，點資料夾往下鑽。breadcrumb 以 `›` 分隔，第一項是掃描根目錄。
+- 選取類別：
+  - 旭日圖的第一圈是該類別的資料夾，最多 10 個，由大到小；其餘的資料夾與散檔合成一個中性色的 `Other` 區塊。外面兩圈是各資料夾實際的子項目。圖的中央是類別名稱與類別總量。
+  - 右側清單是同一組項目、同一個順序：資料夾以 `~/…` 路徑顯示，最後一列是 `Other` 與說明（例：`4 more folders and loose files`）。第一圈的區塊與清單的列一一對應，大小加總等於類別總量。
+  - 點資料夾（圖上或清單裡）往下鑽，類別維持選取，breadcrumb 是 `掃描根目錄 › 類別 › 資料夾 › 子資料夾…`；從掃描根目錄到該資料夾之間的目錄不屬於這個類別，不列出。點 breadcrumb 的類別回到類別的第一層，點資料夾回到該資料夾。
+  - 點 breadcrumb 的掃描根目錄，或再點一次已選取的圖例，取消選取並回到整個掃描的根目錄。往下鑽之後點另一個類別的圖例，直接換到那個類別的第一層。
+  - `Other` 不是檔案樹上的位置：區塊與列都不能點，沒有 pointer 游標，也沒有「Reveal in Finder」。
+  - 類別裡有哪些項目是 core 的 `app::Usage::entries`，與 CLI 的 `scan --category` 同一份。
 - 清單的每一列有「Reveal in Finder」。
 - 這個畫面只能看與導覽，沒有任何刪除或清除動作。
 
@@ -184,7 +199,7 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
   - 第二行右邊，「Include items that cannot be regenerated」開關：一個方框加上文字 `· On` 或 `· Off`，預設關閉。關閉時 `not_regenerable` 的項目不能勾選，chip 也不會選到，詳細面板說明原因並指出這個開關；開啟後才能勾選，chip 也會算進去。開啟本身不勾選任何項目；關閉會取消這些項目的勾選。
   - 第三行，規則篩選 chip：`All rules`，加上這次掃描裡有候選項目的每個規則 id 與它在目前大小篩選下的項目數，順序與清單相同（最大項目所屬的規則在前）。點規則 chip 加入或移出篩選，可以同時選多個；`All rules` 清空規則篩選。使用中的 chip 有底色與實心方點。chip 最多顯示兩列，超過的部分上下捲動。修改規則檔後，已經沒有候選項目的規則會自動從篩選裡移除。
 - 篩選只決定清單顯示哪些列與 chip 作用的範圍，切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filters」。沒有任何列符合時顯示「No candidates match the size and rule filters.」。
-- 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因。
+- 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因（Not selectable）。原因的句子來自 core 的 `app::exclusion_reason`，與 CLI 的 `junk` 清單裡 `not selectable:` 那一行相同；managed 項目會寫出該自己執行的指令。原因是不能重新產生時，句子後面接著指出畫面上的開關。
 - 詳細面板的「Never clean this」：把該項目的路徑加進使用者規則檔的 ignore 清單（寫法與 CLI 的 `rules ignore` 相同：home 底下的路徑存成 `~/...`，其他存絕對路徑），存檔後立刻重新辨識。
 - Review 畫面列出每個項目在 dry run 的結果與副作用，以及會移到垃圾桶的項目數與容量；按鈕是 `Cancel` 與 `Move N items to Trash`。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。
   - 選取裡有 High 項目時（`Selection.includes_high`），清單上方有一個 danger 色邊框的警告框，標題是「Warning: High risk items are selected」。
@@ -213,10 +228,11 @@ CLI 的規則、選取、掃描存檔、類別容量與資料檔位置都呼叫 
 ### 掃描結果存檔（scan cache）
 
 - 掃描完成（不含被取消的）就存檔，每個掃描根目錄一份，重掃會覆蓋。存檔與 CLI 共用：CLI 掃過的根目錄，Desktop 也能直接顯示。
+- 每次啟動整理一次存檔目錄，在背景執行，而且在這次啟動第一次讀取或寫入存檔之前完成：刪掉掃描根目錄已經不存在的存檔、格式版本不同的存檔，以及存檔中斷留下的暫存檔。失敗不顯示訊息。
 - 啟動時如果 home 有存檔就直接顯示，不掃描；沒有存檔時等使用者按 Scan。用「Choose Folder…」選的資料夾有存檔也直接顯示，沒有才掃。
 - Header 的 `(saved scan)` 表示這份資料不是這次啟動掃的。
 - 候選項目不存檔，每次都從載入的檔案樹重新辨識。
-- 可以直接用存檔的資料清除（清除前會逐項重新驗證，見 [cleanup.md](cleanup.md)）。真正清除後存檔會刪掉。
+- 可以直接用存檔的資料清除（清除前會逐項重新驗證，見 [cleanup.md](cleanup.md)）。按下確認、清除開始之前就刪掉存檔，所以清除中途被中斷也不會留下描述清除前狀態的存檔。
 
 ## 視覺識別
 

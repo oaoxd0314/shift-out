@@ -10,11 +10,15 @@ pub mod rules;
 pub mod scan;
 pub mod selection;
 
-pub use categories::{Category, Folder, MAX_FOLDERS, Usage, breakdown};
+pub use categories::{Category, CategoryError, Entry, Folder, MAX_FOLDERS, Rest, Usage, breakdown};
 pub use paths::DataPaths;
 pub use rules::{EditOutcome, IgnorePathError, RuleEdit, RuleEditError, Rules, ignore_form};
-pub use scan::{Scan, ScanSource, forget_saved_scan_after, load_saved_scan, scan};
+pub use scan::{
+    Scan, ScanSource, forget_saved_scan, forget_saved_scan_after, load_saved_scan,
+    prune_saved_scans, scan,
+};
 pub use selection::{
     Exclusion, Filter, RiskError, RiskFilter, Selection, SizeError, UnknownRule, cleanability,
-    matches, parse_risks, parse_size, reclaimable_bytes, select, validate_rule_ids,
+    exclusion_reason, is_not_regenerable, managed_command, matches, parse_risk_level, parse_risks,
+    parse_size, reclaimable_bytes, select, select_among, validate_rule_ids,
 };

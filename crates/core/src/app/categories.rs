@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{FileKind, FileTree, NodeId};
 
+/// How many folders of a category a client lists before the rest is merged into one line.
 pub const MAX_FOLDERS: usize = 10;
 
 /// In display order; the discriminant indexes the result of [`breakdown`].
@@ -17,6 +18,23 @@ pub enum Category {
     Trash,
     Other,
 }
+
+/// A name that is not a category. The message lists the names that are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryError(pub String);
+
+impl std::fmt::Display for CategoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` is not a storage category; the categories are {}",
+            self.0,
+            Category::ALL.map(Category::id).join(", ")
+        )
+    }
+}
+
+impl std::error::Error for CategoryError {}
 
 impl Category {
     pub const ALL: [Category; 6] = [
@@ -38,6 +56,27 @@ impl Category {
             Category::Other => "Other",
         }
     }
+
+    /// The name a category is asked for by, e.g. on a command line.
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::Applications => "applications",
+            Category::Documents => "documents",
+            Category::Developer => "developer",
+            Category::SystemData => "system-data",
+            Category::Trash => "trash",
+            Category::Other => "other",
+        }
+    }
+
+    /// Reads an [`id`](Category::id), in any letter case.
+    pub fn parse(text: &str) -> Result<Category, CategoryError> {
+        let name = text.trim();
+        Category::ALL
+            .into_iter()
+            .find(|category| category.id().eq_ignore_ascii_case(name))
+            .ok_or_else(|| CategoryError(text.to_string()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +86,95 @@ pub struct Folder {
     pub bytes: u64,
 }
 
+/// What stands for everything of a category that is not listed as a folder of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rest {
+    /// `folder_bytes + loose_bytes`.
+    pub bytes: u64,
+    /// How many folders were merged, and their bytes.
+    pub folders: usize,
+    pub folder_bytes: u64,
+    /// Bytes of the category that are in none of its folders: files directly inside a
+    /// directory that is split between categories (home, `~/Library`, the ancestors of
+    /// home), and the blocks such a directory holds itself.
+    pub loose_bytes: u64,
+}
+
+impl Rest {
+    /// What the entry holds, in words: "3 more folders", "3 more folders and loose files",
+    /// "loose files".
+    pub fn describe(&self) -> String {
+        let folders = match self.folders {
+            0 => None,
+            1 => Some("1 more folder".to_string()),
+            n => Some(format!("{n} more folders")),
+        };
+        match (folders, self.loose_bytes > 0) {
+            (Some(folders), true) => format!("{folders} and loose files"),
+            (Some(folders), false) => folders,
+            (None, _) => "loose files".to_string(),
+        }
+    }
+}
+
+/// One line of a category shown as a tree level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// A real directory of the tree; a client can show what is below `id`.
+    Folder(Folder),
+    /// The synthetic "Other" entry. It is not a place in the tree.
+    Other(Rest),
+}
+
+impl Entry {
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Entry::Folder(folder) => folder.bytes,
+            Entry::Other(rest) => rest.bytes,
+        }
+    }
+
+    /// The directory to open; `None` for the synthetic entry.
+    pub fn id(&self) -> Option<NodeId> {
+        match self {
+            Entry::Folder(folder) => Some(folder.id),
+            Entry::Other(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usage {
     pub category: Category,
     /// Allocated bytes inside the scanned tree.
     pub bytes: u64,
-    /// The topmost directories that are entirely in this category, largest first,
-    /// at most [`MAX_FOLDERS`].
+    /// Every topmost directory that is entirely in this category and holds something,
+    /// largest first, then by path. Clients list [`Usage::entries`], not this.
     pub folders: Vec<Folder>,
+}
+
+impl Usage {
+    /// The category as one tree level, and the one source for "the folders of a category":
+    /// the first `max_folders` folders, largest first, then at most one [`Entry::Other`] for
+    /// everything else (the folders beyond the cap and the loose bytes), so that the entries
+    /// add up to `bytes` exactly. There is no `Other` entry when nothing is left over.
+    pub fn entries(&self, max_folders: usize) -> Vec<Entry> {
+        let shown = max_folders.min(self.folders.len());
+        let (listed, merged) = self.folders.split_at(shown);
+        let in_folders: u64 = self.folders.iter().map(|folder| folder.bytes).sum();
+        let folder_bytes: u64 = merged.iter().map(|folder| folder.bytes).sum();
+        let loose_bytes = self.bytes.saturating_sub(in_folders);
+        let mut entries: Vec<Entry> = listed.iter().cloned().map(Entry::Folder).collect();
+        if folder_bytes + loose_bytes > 0 {
+            entries.push(Entry::Other(Rest {
+                bytes: folder_bytes + loose_bytes,
+                folders: merged.len(),
+                folder_bytes,
+                loose_bytes,
+            }));
+        }
+        entries
+    }
 }
 
 const SYSTEM_ROOTS: [&str; 3] = ["/Library", "/private", "/System"];
@@ -115,7 +235,7 @@ pub fn breakdown(tree: &FileTree, home: &Path) -> Vec<Usage> {
         let entry = &mut usage[category as usize];
         if whole {
             entry.bytes += node.allocated_size;
-            if is_dir {
+            if is_dir && node.allocated_size > 0 {
                 entry.folders.push(Folder {
                     id,
                     path,
@@ -137,7 +257,6 @@ pub fn breakdown(tree: &FileTree, home: &Path) -> Vec<Usage> {
         entry
             .folders
             .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-        entry.folders.truncate(MAX_FOLDERS);
     }
     usage.into()
 }
@@ -421,27 +540,242 @@ mod tests {
         assert_eq!(folders(&usage, Category::Documents), ["/Users/me/Pictures"]);
     }
 
-    #[test]
-    fn folders_are_sorted_and_capped() {
-        let files: Vec<(String, u64)> = (1..=14u64)
-            .map(|i| (format!("dir{i:02}/file"), i * 1_000))
+    /// `count` folders directly in home named `<prefix>NN`, the last one the largest.
+    fn numbered(prefix: &str, count: u64) -> FileTree {
+        let files: Vec<(String, u64)> = (1..=count)
+            .map(|i| (format!("{prefix}{i:02}/file"), i * 1_000))
             .collect();
         let files: Vec<(&str, u64)> = files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
-        let tree = tree(HOME, &files);
+        tree(HOME, &files)
+    }
+
+    fn sum(entries: &[Entry]) -> u64 {
+        entries.iter().map(Entry::bytes).sum()
+    }
+
+    /// The `Other` entry, after checking that there is at most one and that it is last.
+    fn rest(entries: &[Entry]) -> Option<Rest> {
+        let others: Vec<Rest> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Other(rest) => Some(*rest),
+                Entry::Folder(_) => None,
+            })
+            .collect();
+        assert!(others.len() <= 1, "more than one Other entry");
+        if let Some(last) = entries.last() {
+            assert_eq!(others.is_empty(), last.id().is_some(), "Other is last");
+        }
+        others.first().copied()
+    }
+
+    #[test]
+    fn folders_are_all_listed_largest_first() {
+        let tree = numbered("dir", 14);
         let usage = breakdown(&tree, Path::new(HOME));
         assert_sums_to_root(&tree, &usage);
 
         let documents = &usage[Category::Documents as usize];
-        assert_eq!(documents.folders.len(), MAX_FOLDERS);
+        assert_eq!(documents.folders.len(), 14);
         assert_eq!(documents.folders[0].path, Path::new("/Users/me/dir14"));
-        assert_eq!(documents.folders[9].path, Path::new("/Users/me/dir05"));
+        assert_eq!(documents.folders[13].path, Path::new("/Users/me/dir01"));
         assert!(
             documents
                 .folders
                 .windows(2)
                 .all(|pair| pair[0].bytes > pair[1].bytes)
         );
-        // The cap only limits the list, not the total.
         assert_eq!(documents.bytes, tree.node(tree.root_id).allocated_size);
+    }
+
+    #[test]
+    fn equal_folders_are_ordered_by_path_and_empty_ones_are_left_out() {
+        let mut tree = tree(HOME, &[(".b/x", 500), (".a/x", 500), (".c/x", 900)]);
+        // A directory that holds nothing contributes nothing.
+        let empty = tree.nodes.len() as NodeId;
+        tree.nodes.push(FileNode {
+            id: empty,
+            parent_id: Some(tree.root_id),
+            name: ".empty".into(),
+            kind: FileKind::Directory,
+            logical_size: 0,
+            allocated_size: 0,
+            modified_at: None,
+            identity: None,
+            scan_status: ScanStatus::Ok,
+        });
+        tree.children_index.push(Vec::new());
+        tree.children_index[tree.root_id as usize].push(empty);
+
+        let usage = breakdown(&tree, Path::new(HOME));
+        assert_eq!(
+            folders(&usage, Category::Developer),
+            ["/Users/me/.c", "/Users/me/.a", "/Users/me/.b"]
+        );
+    }
+
+    #[test]
+    fn entries_sum_to_the_category_total_for_every_scan_root() {
+        let above: &[(&str, u64)] = &[
+            ("Applications/Safari.app/bin", 80_000),
+            ("Library/Caches/blob", 11_000),
+            ("private/var/vm/swapfile", 70_000),
+            ("usr/bin/tool", 4_000),
+            ("Users/Shared/file", 2_500),
+            ("Users/me/.Trash/old", 5_000),
+            ("Users/me/.npm/blob", 30_000),
+            ("Users/me/Library/Developer/x", 60_000),
+            ("Users/me/Library/Caches/y", 40_000),
+            ("Users/me/Library/prefs.plist", 300),
+            ("Users/me/Pictures/a.jpg", 10_000),
+            ("Users/me/notes.txt", 800),
+        ];
+        let inside: &[(&str, u64)] = &[
+            ("Developer/CoreSimulator/dev", 50_000),
+            ("Caches/blob", 40_000),
+            ("Application Support/db", 9_000),
+            ("prefs.plist", 300),
+        ];
+        for (root, files) in [
+            (HOME, HOME_FILES),
+            ("/Users/me/Library", inside),
+            ("/", above),
+        ] {
+            let tree = tree(root, files);
+            let usage = breakdown(&tree, Path::new(HOME));
+            assert_sums_to_root(&tree, &usage);
+            for entry in &usage {
+                // Whatever the cap, nothing is lost and nothing is counted twice.
+                for max in [0, 1, 2, MAX_FOLDERS, usize::MAX] {
+                    let entries = entry.entries(max);
+                    assert_eq!(
+                        sum(&entries),
+                        entry.bytes,
+                        "{root} {:?} {max}",
+                        entry.category
+                    );
+                    assert!(entries.iter().all(|e| e.bytes() > 0));
+                    rest(&entries);
+                    let listed = entries.iter().filter(|e| e.id().is_some()).count();
+                    assert_eq!(listed, max.min(entry.folders.len()));
+                }
+                assert_eq!(entry.entries(MAX_FOLDERS).is_empty(), entry.bytes == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn loose_bytes_are_in_the_other_entry() {
+        let tree = tree(HOME, HOME_FILES);
+        let usage = breakdown(&tree, Path::new(HOME));
+
+        // System Data: `~/Library` itself and the loose file in it are in no folder.
+        let entries = usage[Category::SystemData as usize].entries(MAX_FOLDERS);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            rest(&entries),
+            Some(Rest {
+                bytes: DIR_BLOCK + 300,
+                folders: 0,
+                folder_bytes: 0,
+                loose_bytes: DIR_BLOCK + 300,
+            })
+        );
+        assert_eq!(rest(&entries).unwrap().describe(), "loose files");
+
+        // Developer is made of whole folders only: nothing is left over.
+        let entries = usage[Category::Developer as usize].entries(MAX_FOLDERS);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(rest(&entries), None);
+
+        // A real entry carries the node to open.
+        let Entry::Folder(first) = &entries[0] else {
+            panic!("not a folder")
+        };
+        assert_eq!(tree.path_of(first.id), first.path);
+        assert_eq!(entries[0].id(), Some(first.id));
+    }
+
+    #[test]
+    fn folders_beyond_the_cap_become_one_other_entry() {
+        // 14 dot-directories: Developer, and no loose bytes in that category.
+        let tree = numbered(".tool", 14);
+        let usage = breakdown(&tree, Path::new(HOME));
+        let developer = &usage[Category::Developer as usize];
+
+        let entries = developer.entries(MAX_FOLDERS);
+        assert_eq!(entries.len(), MAX_FOLDERS + 1);
+        assert_eq!(sum(&entries), developer.bytes);
+        // The four smallest: 1, 2, 3 and 4 KB, each with its directory block.
+        let merged = 10_000 + 4 * DIR_BLOCK;
+        assert_eq!(
+            rest(&entries),
+            Some(Rest {
+                bytes: merged,
+                folders: 4,
+                folder_bytes: merged,
+                loose_bytes: 0,
+            })
+        );
+        assert_eq!(rest(&entries).unwrap().describe(), "4 more folders");
+        // The listed ones are the largest, in order: the head of `folders`.
+        let listed: Vec<&Folder> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Folder(folder) => Some(folder),
+                Entry::Other(_) => None,
+            })
+            .collect();
+        assert_eq!(listed[0].path, Path::new("/Users/me/.tool14"));
+        assert_eq!(listed[9].path, Path::new("/Users/me/.tool05"));
+        assert!(listed.iter().copied().eq(&developer.folders[..MAX_FOLDERS]));
+        assert!(listed.windows(2).all(|pair| pair[0].bytes > pair[1].bytes));
+
+        // A smaller cap moves more folders into the same single entry.
+        let top3 = developer.entries(3);
+        assert_eq!(top3.len(), 4);
+        assert_eq!(rest(&top3).unwrap().folders, 11);
+        assert_eq!(sum(&top3), developer.bytes);
+
+        // Merged folders and loose bytes share the one entry.
+        let documents = breakdown(&numbered("dir", 14), Path::new(HOME));
+        let entries = documents[Category::Documents as usize].entries(MAX_FOLDERS);
+        let other = rest(&entries).unwrap();
+        assert_eq!((other.folders, other.loose_bytes), (4, DIR_BLOCK));
+        assert_eq!(other.bytes, other.folder_bytes + other.loose_bytes);
+        assert_eq!(other.describe(), "4 more folders and loose files");
+    }
+
+    #[test]
+    fn exactly_the_cap_gives_no_other_entry() {
+        let tree = numbered(".tool", MAX_FOLDERS as u64);
+        let usage = breakdown(&tree, Path::new(HOME));
+        let developer = &usage[Category::Developer as usize];
+
+        let entries = developer.entries(MAX_FOLDERS);
+        assert_eq!(entries.len(), MAX_FOLDERS);
+        assert_eq!(rest(&entries), None);
+        assert_eq!(sum(&entries), developer.bytes);
+        // One fewer listed: the smallest becomes the entry.
+        let fewer = developer.entries(MAX_FOLDERS - 1);
+        assert_eq!(rest(&fewer).unwrap().describe(), "1 more folder");
+    }
+
+    #[test]
+    fn category_names_parse_in_any_case() {
+        for category in Category::ALL {
+            assert_eq!(Category::parse(category.id()), Ok(category));
+            assert_eq!(Category::parse(&category.id().to_uppercase()), Ok(category));
+        }
+        assert_eq!(Category::parse("System-Data"), Ok(Category::SystemData));
+        assert_eq!(Category::parse(" trash "), Ok(Category::Trash));
+        for text in ["", "system data", "systemdata", "apps", "developers"] {
+            assert_eq!(Category::parse(text), Err(CategoryError(text.into())));
+        }
+        assert_eq!(
+            Category::parse("apps").unwrap_err().to_string(),
+            "`apps` is not a storage category; the categories are applications, documents, \
+             developer, system-data, trash, other"
+        );
     }
 }

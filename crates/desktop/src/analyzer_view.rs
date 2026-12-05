@@ -11,10 +11,8 @@ use gpui::{
     uniform_list,
 };
 
-use shift_out_core::app::{Category, Usage};
-
 use crate::explore::{self, DirView};
-use crate::format::{human, tilde};
+use crate::format::human;
 use crate::session::Session;
 use crate::sunburst::{self, Segment};
 use crate::ui::{self, Button};
@@ -113,10 +111,10 @@ impl ShiftOut {
             )
         });
 
-        let trail = explore::breadcrumb(session.tree(), view.dir);
+        let trail = explore::breadcrumb(session.tree(), &self.categories, view.location);
         let last = trail.len() - 1;
         let breadcrumb = div().flex().flex_wrap().items_center().gap_1().children(
-            trail.into_iter().enumerate().map(|(i, (id, name))| {
+            trail.into_iter().enumerate().map(|(i, (crumb, name))| {
                 let entry = div().id(("crumb", i)).px_1().rounded_sm().child(name);
                 let entry = if i == last {
                     entry
@@ -125,14 +123,14 @@ impl ShiftOut {
                         .text_color(rgb(ui::TEXT_SECONDARY))
                         .cursor_pointer()
                         .hover(|style| style.text_color(rgb(ui::TEXT)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_dir(id, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_crumb(crumb, cx)))
                 };
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
                     .when(i > 0, |d| {
-                        d.child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("/"))
+                        d.child(div().text_color(rgb(ui::TEXT_SECONDARY)).child("\u{203a}"))
                     })
                     .child(entry)
             }),
@@ -168,20 +166,20 @@ impl ShiftOut {
                     .flex()
                     .gap_6()
                     .child(self.chart(view.clone(), cx))
-                    .child(
-                        match self.category.and_then(|c| self.categories.get(c as usize)) {
-                            Some(usage) => self.category_folders(usage, cx).into_any_element(),
-                            None => self.dir_list(view, cx).into_any_element(),
-                        },
-                    ),
+                    .child(self.dir_list(view, cx)),
             )
             .into_any_element()
     }
 
     /// The one bar for the volume: the scan by category, used space the scan did not see, and
-    /// free space (the bar's background). The legend items select a category; the legend is
-    /// also the only place that states the not-covered and free sizes.
+    /// free space (the bar's background). The legend items select a category, which the chart
+    /// and the list then show; the legend is also the only place that states the not-covered
+    /// and free sizes.
     fn category_bar(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self
+            .dir_view
+            .as_ref()
+            .and_then(|view| view.location.category());
         let (not_covered, free) = match &self.usage {
             Some(usage) => (session.not_covered(usage), usage.free_bytes),
             None => (0, 0),
@@ -230,15 +228,12 @@ impl ShiftOut {
                     .gap_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(self.category == Some(category), |d| d.bg(ui::selected()))
+                    .when(selected == Some(category), |d| d.bg(ui::selected()))
                     .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                     .child(dot(ui::CATEGORIES[category as usize]))
                     .child(category.label())
                     .child(size(usage.bytes))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.category = (this.category != Some(category)).then_some(category);
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_category(category, cx)))
             }))
             .children(self.usage.iter().flat_map(|usage| {
                 let plain = |color: u32, label: &'static str, bytes: u64| {
@@ -267,73 +262,10 @@ impl ShiftOut {
         div().flex().flex_col().gap_1().child(bar).child(legend)
     }
 
-    /// The folders that make up the selected category. A click only navigates.
-    fn category_folders(&self, usage: &Usage, cx: &mut Context<Self>) -> impl IntoElement {
-        let category: Category = usage.category;
-        let hint = if usage.folders.is_empty() {
-            "No whole folder of this scan is in this category."
-        } else {
-            "Largest folders. Click one to open it."
-        };
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(
-                div()
-                    .px_2()
-                    .pb_1()
-                    .flex()
-                    .justify_between()
-                    .gap_3()
-                    .child(format!("{} · {}", category.label(), human(usage.bytes)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(ui::TEXT_SECONDARY))
-                            .child(hint),
-                    ),
-            )
-            .children(usage.folders.iter().enumerate().map(|(ix, folder)| {
-                let id = folder.id;
-                div()
-                    .id(("category-folder", ix))
-                    .h(px(ROW_HEIGHT))
-                    .flex_none()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.category = None;
-                        this.open_dir(id, cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(tilde(&folder.path, &self.home)),
-                    )
-                    .child(div().flex_none().child(human(folder.bytes)))
-            }))
-    }
-
     fn chart(&self, view: Rc<DirView>, cx: &mut Context<Self>) -> impl IntoElement {
         let hovered = self.hovered;
         let entity = cx.entity();
-        let name = self
-            .session
-            .as_ref()
-            .map(|session| explore::name_of(session.tree(), view.dir))
-            .unwrap_or_default();
+        let name = view.title.clone();
         let size = view.size;
 
         let chart = canvas(
@@ -429,8 +361,8 @@ impl ShiftOut {
             .child(
                 div().flex_1().min_h(px(0.)).child(
                     uniform_list(
-                        // Keyed by directory so the scroll position resets on navigation.
-                        ("dir-rows", view.dir as usize),
+                        // Keyed by location so the scroll position resets on navigation.
+                        ("dir-rows", view.location.key()),
                         view.rows.len(),
                         cx.processor(|this, range: Range<usize>, _, cx| this.dir_rows(range, cx)),
                     )
@@ -447,10 +379,35 @@ impl ShiftOut {
             .filter_map(|ix| view.rows.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let id = row.id;
+                // Only a real directory opens; a file and the "Other" entry of a category
+                // are inert.
+                let open = id.filter(|_| row.is_dir);
                 let name = if row.is_dir {
                     format!("{}/", row.name)
                 } else {
                     row.name.clone()
+                };
+                let note = row.note.clone().map(|note| {
+                    div()
+                        .flex_none()
+                        .text_color(rgb(ui::TEXT_SECONDARY))
+                        .child(note)
+                });
+                // The synthetic entry is not a place in Finder: its button is laid out for
+                // the columns to line up, and not shown.
+                let reveal = ui::button(
+                    ("reveal", ix),
+                    "Reveal in Finder",
+                    Button::Secondary,
+                    id.is_some(),
+                )
+                .text_xs();
+                let reveal = match id {
+                    Some(id) => reveal.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.reveal(id, cx);
+                    })),
+                    None => reveal.invisible(),
                 };
                 div()
                     .id(("dir-row", ix))
@@ -464,12 +421,13 @@ impl ShiftOut {
                     .items_center()
                     .gap_3()
                     .rounded_sm()
-                    .when(row.is_dir, |d| {
+                    .when_some(open, |d, id| {
                         d.cursor_pointer()
                             .hover(|style| style.bg(rgb(ui::SURFACE_HOVER)))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_dir(id, cx)))
                     })
                     .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+                    .children(note)
                     .child(
                         div()
                             .w(px(64.))
@@ -493,14 +451,7 @@ impl ShiftOut {
                             .justify_end()
                             .child(human(row.size)),
                     )
-                    .child(
-                        ui::button(("reveal", ix), "Reveal in Finder", Button::Secondary, true)
-                            .text_xs()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.reveal(id, cx);
-                            })),
-                    )
+                    .child(reveal)
                     .into_any_element()
             })
             .collect()
