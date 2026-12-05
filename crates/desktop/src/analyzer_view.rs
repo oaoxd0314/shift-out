@@ -1,4 +1,5 @@
-//! Disk Analyzer: sunburst of the current directory, breadcrumb, and its children as a list.
+//! Disk Analyzer: category bar, sunburst of the current directory, breadcrumb, and its
+//! children as a list.
 
 use std::f64::consts::PI;
 use std::ops::Range;
@@ -10,8 +11,10 @@ use gpui::{
     uniform_list,
 };
 
+use crate::categories::{Category, Usage};
 use crate::explore::{self, DirView};
-use crate::format::human;
+use crate::format::{human, tilde};
+use crate::session::Session;
 use crate::sunburst::{self, Segment};
 use crate::ui::{self, Button};
 use crate::{ShiftOut, View};
@@ -162,6 +165,7 @@ impl ShiftOut {
             .gap_2()
             .children(incomplete)
             .children(stale)
+            .child(self.category_bar(session, cx))
             .child(breadcrumb)
             .child(
                 div()
@@ -177,10 +181,149 @@ impl ShiftOut {
                     .flex()
                     .gap_6()
                     .child(self.chart(view.clone(), cx))
-                    .child(self.dir_list(view, cx)),
+                    .child(
+                        match self.category.and_then(|c| self.categories.get(c as usize)) {
+                            Some(usage) => self.category_folders(usage, cx).into_any_element(),
+                            None => self.dir_list(view, cx).into_any_element(),
+                        },
+                    ),
             )
             .children(not_covered)
             .into_any_element()
+    }
+
+    /// One bar for the volume: the scan by category, used space the scan did not see, and
+    /// free space (the bar's background). The legend items select a category.
+    fn category_bar(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+        let (not_covered, free) = match &self.usage {
+            Some(usage) => (session.not_covered(usage), usage.free_bytes),
+            None => (0, 0),
+        };
+        let total = (session.covered() + not_covered + free).max(1) as f32;
+        let segment = |bytes: u64, color: u32| {
+            div()
+                .h_full()
+                .flex_none()
+                .w(relative(bytes as f32 / total))
+                .bg(rgb(color))
+        };
+        let dot = |color: u32| div().size(px(8.)).flex_none().rounded_full().bg(rgb(color));
+        let size = |bytes: u64| div().text_color(rgb(ui::MUTED)).child(human(bytes));
+        let used = || self.categories.iter().filter(|usage| usage.bytes > 0);
+
+        let bar = div()
+            .h(px(10.))
+            .w_full()
+            .flex()
+            .rounded_sm()
+            .overflow_hidden()
+            .bg(rgb(ui::PANEL_HI))
+            .children(
+                used().map(|usage| segment(usage.bytes, ui::CATEGORIES[usage.category as usize])),
+            )
+            .child(segment(not_covered, ui::OTHER));
+
+        let legend = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_1()
+            .children(used().map(|usage| {
+                let category = usage.category;
+                div()
+                    .id(("category", category as usize))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(self.category == Some(category), |d| d.bg(rgb(ui::PANEL_HI)))
+                    .hover(|style| style.bg(rgb(ui::PANEL_HI)))
+                    .child(dot(ui::CATEGORIES[category as usize]))
+                    .child(category.label())
+                    .child(size(usage.bytes))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.category = (this.category != Some(category)).then_some(category);
+                        cx.notify();
+                    }))
+            }))
+            .children(self.usage.map(|usage| {
+                let plain = |color: u32, label: &'static str, bytes: u64| {
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(color))
+                        .child(div().text_color(rgb(ui::MUTED)).child(label))
+                        .child(size(bytes))
+                };
+                div()
+                    .flex()
+                    .when(not_covered > 0, |d| {
+                        d.child(plain(ui::OTHER, "Not covered by this scan", not_covered))
+                    })
+                    .child(plain(ui::PANEL_HI, "Free", usage.free_bytes))
+            }));
+
+        div().flex().flex_col().gap_1().child(bar).child(legend)
+    }
+
+    /// The folders that make up the selected category. A click only navigates.
+    fn category_folders(&self, usage: &Usage, cx: &mut Context<Self>) -> impl IntoElement {
+        let category: Category = usage.category;
+        let hint = if usage.folders.is_empty() {
+            "No whole folder of this scan is in this category."
+        } else {
+            "Largest folders. Click one to open it."
+        };
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .flex()
+                    .justify_between()
+                    .gap_3()
+                    .child(format!("{} · {}", category.label(), human(usage.bytes)))
+                    .child(div().text_xs().text_color(rgb(ui::MUTED)).child(hint)),
+            )
+            .children(usage.folders.iter().enumerate().map(|(ix, folder)| {
+                let id = folder.id;
+                div()
+                    .id(("category-folder", ix))
+                    .h(px(ROW_HEIGHT))
+                    .flex_none()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(ui::PANEL)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.category = None;
+                        this.open_dir(id, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(tilde(&folder.path, &self.home)),
+                    )
+                    .child(div().flex_none().child(human(folder.bytes)))
+            }))
     }
 
     fn chart(&self, view: Rc<DirView>, cx: &mut Context<Self>) -> impl IntoElement {

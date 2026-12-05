@@ -167,7 +167,27 @@ pub trait Platform {
 
 實作現況：
 
-- 旭日圖 layout（`sunburst`）、目錄瀏覽與選取（`explore`）、掃描與清除的 session 邏輯（`session`）是不含 gpui 型別的純 Rust module，有單元測試。Rendering 只在 `main` 與各 `*_view` module。
+- 旭日圖 layout（`sunburst`）、目錄瀏覽與選取（`explore`）、類別統計（`categories`）、掃描與清除的 session 邏輯（`session`）是不含 gpui 型別的純 Rust module，有單元測試。Rendering 只在 `main` 與各 `*_view` module。
 - 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`Session::confirm`），只能從 Review 畫面的確認按鈕走到。
 - 已知限制：清除目前在 main thread 執行，執行期間視窗會凍結。掃描是在背景執行。
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
+
+### Desktop 的類別容量條
+
+`categories::breakdown(tree, home)` 回傳每個類別在掃描範圍內的 allocated bytes，以及組成它的最大資料夾（最多 10 個，由大到小）。只看路徑分類，先符合的先算：
+
+| 類別 | 路徑 |
+|---|---|
+| Applications | `/Applications`、`~/Applications` |
+| Trash | `~/.Trash` |
+| Developer | `~/Library/Developer`，以及 home 正下方除了 `.Trash` 以外的每個 dot 目錄（`.npm`、`.cargo`、`.cache`、`.local`…） |
+| System Data | `~/Library` 的其餘部分；`/Library`、`/private`、`/System` |
+| Documents | home 底下的其他所有東西（`~/code`、`~/Documents`、`~/Pictures` 都在這裡，與 macOS 的算法相同） |
+| Other | 掃描範圍內、在 home 之外又不符合上面任何一條的東西 |
+
+- 與 macOS 的差異：macOS 把 home 底下的 dot 目錄算在 Documents，這裡算在 Developer，所以數字不會與 macOS 設定完全一致。home 正下方的 dot 檔案（不是目錄，例如 `.zshrc`）仍算 Documents。
+- 從掃描根目錄往下走，一個節點的整棵子樹類別確定後就不再往下，不會走訪每個節點。掃描根目錄可以是 home、home 裡的資料夾或 `/`。
+- 橫跨多個類別的目錄（`/`、`/Users`、home、`~/Library`）自己佔的 block 算在該目錄本身的類別（依序是 Other、Other、Documents、System Data），所以各類別加總等於掃描根目錄的 allocated size。
+- 「組成資料夾」是整棵子樹都屬於該類別的最上層目錄：Documents 是 home 的直接子目錄；Developer 是 `~/Library/Developer` 與各個 dot 目錄；System Data 是 `~/Library` 的直接子目錄（`Developer` 除外）與系統根目錄。掃描根目錄本身就整個屬於某一類時，它自己是唯一的一筆。只列目錄，不列散檔。
+- 容量條的分母是「掃描總和 + Not covered + 可用空間」，磁碟數字用 header 已經取得的那一份 `disk_usage`，不另外再取。
+- 這個功能只有檢視與導覽，沒有任何刪除或清除動作。

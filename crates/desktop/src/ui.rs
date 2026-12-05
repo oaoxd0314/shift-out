@@ -22,6 +22,8 @@ pub const SEGMENTS: [u32; 8] = [
     0x6680ea, 0xab8bea, 0xdda868, 0x69b4a8, 0x526ad0, 0x8e6dc9, 0xbf8e52, 0x4f9a8e,
 ];
 pub const OTHER: u32 = 0x5a5f6b;
+/// Storage categories, indexed by `Category as usize`. The legend always carries the name.
+pub const CATEGORIES: [u32; 6] = [0x6680ea, 0xdda868, 0x69b4a8, 0xab8bea, 0xe0796b, 0xc77fb5];
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Button {

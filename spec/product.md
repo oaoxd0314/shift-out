@@ -68,6 +68,8 @@ CLI（binary 名稱 `shift-out`）的指令：
 
 - Sidebar 只有三項：Disk Analyzer、Junk Inspector、History。Duplicates、Developer、Applications、Settings 都還沒做。
 - Disk Analyzer：旭日圖、breadcrumb、目前目錄的子項目清單。只能看，不能刪。
+- Disk Analyzer 上方有一條類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段，接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），剩下是可用空間。下面的圖例列出顏色、類別名稱與大小；點圖例會在右側列出該類別最大的資料夾（最多 10 個），點資料夾會把旭日圖切到那裡，再點一次圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
+  - 只算掃描範圍內的東西，而且 home 底下的 dot 目錄（`.npm`、`.cargo`、`.cache`…）算在 Developer；macOS 把它們算在 Documents。所以數字不會與 macOS 設定完全一致。
 - Junk Inspector 的流程：候選清單 → Review Cleanup（dry run）→ 明確確認 → 結果 → 重新掃描。真正的清除只能從確認按鈕觸發；清除後這次掃描視為過期，必須重新掃描才能再清。
 - History：清除紀錄，dry run 也列出。
 

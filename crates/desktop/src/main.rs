@@ -1,8 +1,9 @@
 //! shift-out desktop: scan, inspect junk, review and run a cleanup, show history.
 //! Rendering only lives in this file and the `*_view` modules; the logic is in
-//! `session`, `explore` and `sunburst`.
+//! `session`, `explore`, `sunburst` and `categories`.
 
 mod analyzer_view;
+mod categories;
 mod explore;
 mod format;
 mod history_view;
@@ -60,6 +61,9 @@ struct ShiftOut {
     /// Analyzer: directory on screen, with its cached chart layout and rows.
     dir_view: Option<Rc<DirView>>,
     hovered: Option<usize>,
+    /// Analyzer: category breakdown of the current scan, and the legend item selected.
+    categories: Vec<categories::Usage>,
+    category: Option<categories::Category>,
     /// Junk Inspector: candidate shown in the detail panel.
     focused: Option<usize>,
     history: Vec<HistoryEntry>,
@@ -80,6 +84,8 @@ impl ShiftOut {
             session: None,
             dir_view: None,
             hovered: None,
+            categories: Vec::new(),
+            category: None,
             focused: None,
             history: Vec::new(),
             message: None,
@@ -168,6 +174,8 @@ impl ShiftOut {
             Ok(session) => {
                 self.usage = MacOs.disk_usage(&session.root).ok();
                 let root_id = session.tree().root_id;
+                self.categories = categories::breakdown(session.tree(), &self.home);
+                self.category = None;
                 self.session = Some(session);
                 self.focused = None;
                 self.show_dir(root_id);
@@ -453,7 +461,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(980.), px(680.))),
+                window_min_size: Some(size(px(980.), px(740.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Disk Inspector".into()),
                     appears_transparent: true,
