@@ -101,7 +101,7 @@ App 沒有 icon。
 | 全部本機執行，不外傳資料 | 定案 |
 | gpui 鎖定 `=0.2.2` 並使用 `runtime_shaders`（不需要完整 Xcode） | 定案 |
 | 桌面元件自己刻，不用 gpui-component | 定案 |
-| 桌面版只有 Disk Analyzer / Junk Inspector / History 三個畫面，Analyzer 只能看不能刪 | 定案 |
+| 桌面版有 Disk Analyzer / Junk Inspector / History / Settings 四個畫面，Analyzer 只能看不能刪 | 定案 |
 | 開放使用者規則檔 `rules.local.toml`（override 風險、ignore 路徑、額外規則），優先於內建規則；不能放寬 Cleanup Engine 的 denylist 與重新驗證 | 定案 |
 | 以 MIT 授權開源（[LICENSE](../LICENSE)） | 定案 |
 
