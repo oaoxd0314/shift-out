@@ -14,6 +14,10 @@ use crate::rules::{Edit, RISK_CHOICES, Rules};
 use crate::ui::{self, Button};
 
 const ROW_HEIGHT: f32 = 46.0;
+/// Widths of the fixed columns, shared by the header and every row. The rule column takes
+/// what is left: 212 px at the minimum window width.
+const EFFECTIVE_WIDTH: f32 = 140.0;
+const CHOICE_WIDTH: f32 = 350.0;
 
 /// Shown wherever the rules are blocked: the error itself and what it stops.
 pub(crate) fn rules_error_panel(error: &str) -> Div {
@@ -38,16 +42,19 @@ pub(crate) fn rules_error_panel(error: &str) -> Div {
         ))
 }
 
-fn columns(rule: Div, default: Div, effective: Div, choice: Div) -> Div {
+/// One line of the rules table, header or row. A row is the root of its own layout inside
+/// `uniform_list`, where a flex container takes the width of its content unless told
+/// otherwise: hence the explicit full width.
+fn columns(rule: Div, effective: Div, choice: Div) -> Div {
     div()
+        .w_full()
         .px_2()
         .flex()
         .items_center()
         .gap_3()
-        .child(rule.flex_1().min_w(px(0.)))
-        .child(default.w(px(80.)).flex_none())
-        .child(effective.w(px(140.)).flex_none())
-        .child(choice.w(px(350.)).flex_none())
+        .child(rule.flex_1().min_w(px(0.)).overflow_hidden())
+        .child(effective.w(px(EFFECTIVE_WIDTH)).flex_none())
+        .child(choice.w(px(CHOICE_WIDTH)).flex_none())
 }
 
 impl ShiftOut {
@@ -181,7 +188,6 @@ impl ShiftOut {
             .child(
                 columns(
                     head("RULE"),
-                    head("DEFAULT"),
                     head("EFFECTIVE"),
                     head("RISK USED FOR THIS RULE"),
                 )
@@ -266,6 +272,14 @@ impl ShiftOut {
                 } else {
                     "default"
                 };
+                // Under an override, the second line says what the rule's own risk is.
+                let default = chosen.map(|_| {
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(ui::TEXT_SECONDARY))
+                        .child(format!("default {}", risk_label(rule.default_risk)))
+                });
                 columns(
                     div()
                         .flex()
@@ -279,21 +293,24 @@ impl ShiftOut {
                                 .child(rule.id.clone()),
                         ),
                     div()
-                        .text_color(ui::risk_color(rule.default_risk))
-                        .child(risk_label(rule.default_risk)),
-                    div()
                         .flex()
-                        .gap_1()
+                        .flex_col()
                         .child(
                             div()
-                                .text_color(ui::risk_color(rule.risk))
-                                .child(risk_label(rule.risk)),
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_color(ui::risk_color(rule.risk))
+                                        .child(risk_label(rule.risk)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(ui::TEXT_SECONDARY))
+                                        .child(format!("· {source}")),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_color(rgb(ui::TEXT_SECONDARY))
-                                .child(format!("· {source}")),
-                        ),
+                        .children(default),
                     choice,
                 )
                 .h(px(ROW_HEIGHT))

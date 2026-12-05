@@ -459,6 +459,10 @@ impl ShiftOut {
                 };
                 div()
                     .id(("dir-row", ix))
+                    // A row is the root of its own layout in `uniform_list`: without this
+                    // it is only as wide as its content, and the bar, size and button sit
+                    // right after the name.
+                    .w_full()
                     .h(px(ROW_HEIGHT))
                     .px_2()
                     .flex()

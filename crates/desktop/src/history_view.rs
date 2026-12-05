@@ -9,7 +9,10 @@ use crate::format::{human, outcome_parts, tilde, utc};
 use crate::ui;
 
 fn columns(time: Div, mode: Div, outcome: Div, size: Div, path: Div) -> Div {
+    // Full width stated: a row is the root of its own layout in `uniform_list`, where it
+    // would otherwise be only as wide as its content.
     div()
+        .w_full()
         .h(px(28.))
         .px_2()
         .flex()

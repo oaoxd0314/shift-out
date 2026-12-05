@@ -16,6 +16,12 @@ use crate::{ShiftOut, View};
 
 const ROW_HEIGHT: f32 = 30.0;
 const OUTCOME_ROW_HEIGHT: f32 = 46.0;
+/// Widths of the fixed columns of the candidate list, shared by its header and its rows.
+/// The path column takes what is left.
+const CHECK_WIDTH: f32 = 16.0;
+const SIZE_WIDTH: f32 = 80.0;
+const RISK_WIDTH: f32 = 80.0;
+const RULE_WIDTH: f32 = 230.0;
 
 fn head(label: &'static str) -> Div {
     div()
@@ -170,11 +176,17 @@ impl ShiftOut {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().w(px(16.)).flex_none())
-                    .child(head("SIZE").w(px(80.)).flex_none().flex().justify_end())
-                    .child(head("RISK").w(px(80.)).flex_none())
-                    .child(head("RULE").w(px(230.)).flex_none())
-                    .child(head("PATH")),
+                    .child(div().w(px(CHECK_WIDTH)).flex_none())
+                    .child(
+                        head("SIZE")
+                            .w(px(SIZE_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .justify_end(),
+                    )
+                    .child(head("RISK").w(px(RISK_WIDTH)).flex_none())
+                    .child(head("RULE").w(px(RULE_WIDTH)).flex_none())
+                    .child(head("PATH").flex_1().min_w(px(0.))),
             )
             .child(
                 div()
@@ -372,7 +384,7 @@ impl ShiftOut {
                 let checked = session.is_checked(ix);
                 let checkbox = div()
                     .id(("check", ix))
-                    .size(px(16.))
+                    .size(px(CHECK_WIDTH))
                     .flex_none()
                     .rounded_sm()
                     .border_1()
@@ -403,6 +415,9 @@ impl ShiftOut {
                 };
                 div()
                     .id(("junk-row", ix))
+                    // A row is the root of its own layout in `uniform_list`: without this
+                    // it is only as wide as its content.
+                    .w_full()
                     .h(px(ROW_HEIGHT))
                     .px_2()
                     .flex()
@@ -419,7 +434,7 @@ impl ShiftOut {
                     .child(checkbox)
                     .child(
                         div()
-                            .w(px(80.))
+                            .w(px(SIZE_WIDTH))
                             .flex_none()
                             .flex()
                             .justify_end()
@@ -427,14 +442,14 @@ impl ShiftOut {
                     )
                     .child(
                         div()
-                            .w(px(80.))
+                            .w(px(RISK_WIDTH))
                             .flex_none()
                             .text_color(ui::risk_color(candidate.risk))
                             .child(risk_label(candidate.risk)),
                     )
                     .child(
                         div()
-                            .w(px(230.))
+                            .w(px(RULE_WIDTH))
                             .flex_none()
                             .truncate()
                             .child(candidate.rule_name.clone()),
@@ -550,6 +565,7 @@ impl ShiftOut {
                     None => format!("Side effect: {effect}"),
                 };
                 div()
+                    .w_full()
                     .h(px(OUTCOME_ROW_HEIGHT))
                     .px_2()
                     .flex()
