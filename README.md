@@ -1,6 +1,10 @@
-[English](README.md) | [繁體中文](README.zh-TW.md)
+<p align="center">
+  <img src="assets/Shift.iconset/icon_128x128@2x.png" width="128" height="128" alt="shift-out icon">
+</p>
 
-# shift-out
+<h1 align="center">shift-out</h1>
+
+<p align="center"><a href="README.md">English</a> | <a href="README.zh-TW.md">繁體中文</a></p>
 
 Find and clear what fills macOS System Data. shift-out scans your home folder, lists caches, logs and developer tool data that can be recreated, and shows the reason, risk and side effect of each item before anything is moved. It comes as a CLI (`shift-out`) and a desktop app (`Shift Out.app`) that share one engine.
 

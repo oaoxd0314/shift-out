@@ -1,6 +1,10 @@
-[English](README.md) | [繁體中文](README.zh-TW.md)
+<p align="center">
+  <img src="assets/Shift.iconset/icon_128x128@2x.png" width="128" height="128" alt="shift-out icon">
+</p>
 
-# shift-out
+<h1 align="center">shift-out</h1>
+
+<p align="center"><a href="README.md">English</a> | <a href="README.zh-TW.md">繁體中文</a></p>
 
 找出並清掉佔滿 macOS System Data 的東西。shift-out 掃描你的 home 目錄，列出可以重新產生的快取、紀錄檔與開發工具資料，動手前會先告訴你每一項的理由、風險與副作用。它有 CLI（`shift-out`）與桌面版（`Shift Out.app`）兩個介面，共用同一套引擎。
 
