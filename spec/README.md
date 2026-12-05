@@ -34,15 +34,50 @@ _更新於 2026-12-05_
 
 ## 如何發佈
 
-    git tag v0.1.0 && git push origin v0.1.0
+先把 `Cargo.toml` 的 `[workspace.package] version` 改成要發的版本並 merge 進 `main`，再打 tag：
 
-`.github/workflows/release.yml` 會跑測試、build 桌面版（arm64）、組成 `Shift Out.app`、打包成 dmg 並建立 GitHub Release。Release 只有一個 dmg 與它的 sha256 檔，不另外發 CLI。最新版的固定下載網址：
+    git tag v0.2.0 && git push origin v0.2.0
+
+tag 必須剛好是 `v` + workspace 版本，不一致時 workflow 在 build 之前就失敗。之後沒有手動步驟：`.github/workflows/release.yml` 會跑測試、build 桌面版與 CLI（arm64）、打包、建立 GitHub Release，再更新 Homebrew tap。
+
+Release assets（只有 arm64）：
+
+| 檔案 | 內容 |
+|---|---|
+| `shift-out-aarch64-apple-darwin.dmg` + `.sha256` | `Shift Out.app`；bundle 內的 `Contents/MacOS/shift-out` 是 CLI |
+| `shift-out-aarch64-apple-darwin.tar.gz` + `.sha256` | CLI binary `shift-out` 與 `README.md`，給 Homebrew formula 用 |
+
+最新版的固定下載網址：
 
     https://github.com/oaoxd0314/shift-out/releases/latest/download/shift-out-aarch64-apple-darwin.dmg
 
-手動觸發這個 workflow（workflow_dispatch）只會 build 與打包（結果在該次 run 的 artifact），不會發佈。
+### Homebrew
 
-dmg 只有 ad-hoc 簽章，沒有 Developer ID 簽章，也沒有 notarization，所以第一次開啟會被 Gatekeeper 擋下。使用者要到 System Settings > Privacy & Security 按「Open Anyway」放行一次。App 也沒有 icon。Homebrew tap、Intel 版與正式簽章見 [roadmap.md](roadmap.md) 的「發佈」。
+tap 是 [oaoxd0314/homebrew-tap](https://github.com/oaoxd0314/homebrew-tap)，formula（CLI）與 cask（App）同名：
+
+    brew install oaoxd0314/tap/shift-out           # CLI
+    brew install --cask oaoxd0314/tap/shift-out    # Shift Out.app
+
+    brew update && brew upgrade shift-out          # CLI
+    brew update && brew upgrade --cask shift-out   # App
+
+- `Formula/shift-out.rb` 與 `Casks/shift-out.rb` 不在 tap 裡手改。Release 建立後，workflow 用 `packaging/homebrew/render.sh` 從 `packaging/homebrew/*.rb.in` 產生這兩個檔（版本取自 tag，sha256 取自剛 build 出來的檔案），commit 並 push 到 tap 的預設分支。要改 formula / cask 的內容就改樣板。
+- push 用的是 tap 上一把可寫的 SSH deploy key，私鑰存在本 repo 的 Actions secret `TAP_DEPLOY_KEY`，沒有其他地方留存。secret 不存在時 tag run 在 build 之前就失敗。要換 key：產生新的 ed25519 keypair，公鑰用 `gh repo deploy-key add --allow-write` 加到 tap，私鑰用 `gh secret set TAP_DEPLOY_KEY` 寫回本 repo，再刪掉 tap 上舊的 deploy key。
+- tag run 中途失敗（例如 release 已建立但 tap 沒更新）時，重跑同一個 run 即可：release 已存在就改為覆蓋 assets，tap 內容沒變就不 commit。
+- v0.1.0 只有 dmg，沒有 CLI tarball，所以 tap 目前只有 cask；formula 會在下一次 release 時出現。
+
+### 手動觸發
+
+手動觸發這個 workflow（workflow_dispatch）會 build、打包，並用 workspace 版本與實際的 sha256 產生 formula 與 cask，全部放在該次 run 的 artifact；不建立 release，也不 push 到 tap。
+
+### 簽章
+
+App 與 CLI 都只有 ad-hoc 簽章，沒有 Developer ID 簽章，也沒有 notarization。
+
+- App（dmg 或 cask）：下載的檔案帶有 quarantine 屬性（Homebrew 對 cask 的下載也會加上），第一次開啟會被 Gatekeeper 擋下。使用者要到 System Settings > Privacy & Security 按「Open Anyway」放行一次。cask 的 caveats 有寫這件事。
+- CLI（formula）：Homebrew 不對 formula 的下載加 quarantine，裝完可以直接執行。
+
+App 也沒有 icon。Intel 版與正式簽章見 [roadmap.md](roadmap.md) 的「發佈」。
 
 ## 已定案的決策
 
