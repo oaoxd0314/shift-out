@@ -3,9 +3,13 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use shift_out_core::app::Exclusion;
 use shift_out_core::model::{
-    CleanupStrategy, ItemOutcome, ManagedAction, Regenerability, RiskLevel,
+    CleanupStrategy, ItemOutcome, JunkCandidate, ManagedAction, Regenerability, RiskLevel,
 };
+
+/// The label of the Junk Inspector's opt-in switch, also named where it is the way out.
+pub const INCLUDE_NOT_REGENERABLE: &str = "Include items that cannot be regenerated";
 
 /// Decimal units, like Finder and the macOS storage settings.
 pub fn human(bytes: u64) -> String {
@@ -103,6 +107,20 @@ pub fn strategy_text(strategy: CleanupStrategy) -> String {
             };
             format!("Managed by {tool} (not run by this version)")
         }
+    }
+}
+
+/// Why the core does not let `candidate` be selected, in the words of the detail panel.
+pub fn exclusion_text(reason: Exclusion, candidate: &JunkCandidate) -> String {
+    match reason {
+        Exclusion::Protected => "Protected: this tool never cleans it.".to_string(),
+        Exclusion::NotMovedToTrash => format!(
+            "Only items that are moved to the Trash can be cleaned. This one: {}.",
+            strategy_text(candidate.cleanup_strategy)
+        ),
+        Exclusion::NotRegenerable => format!(
+            "It cannot be regenerated. Turn on \"{INCLUDE_NOT_REGENERABLE}\" above the list to make it selectable."
+        ),
     }
 }
 

@@ -142,13 +142,15 @@ CLI 預設每次執行都重新掃描；掃描完成（沒有被中斷）就存�
 ### 版面
 
 - Sidebar 有四項：Disk Analyzer、Junk Inspector，分隔線下方是 History、Settings。
-- Header 在每個畫面都有：掃描根目錄的名稱、掃描量與狀態（`Not scanned`、`Scanning…`、`Loading saved scan…`、`Scan completed`、`Scan incomplete`）、資料的時間（例：`Scan completed · Scanned 3 hours ago (saved scan)`）、`Scan` / `Rescan` 按鈕（掃描中變成 `Cancel`）、一條磁碟已用量的容量條與 `Volume: … used · … free of …`。
+- Header 在每個畫面都有：掃描根目錄的名稱、掃描量與狀態（`Not scanned`、`Scanning…`、`Loading saved scan…`、`Scan completed`、`Scan incomplete`、`Cleaning…`）、資料的時間（例：`Scan completed · Scanned 3 hours ago (saved scan)`）、`Scan` / `Rescan` 按鈕（掃描中變成 `Cancel`，清除進行中不能按），以及一行磁碟用量的文字。
+- 磁碟用量只有文字，沒有容量條：`Volume: … used · … free of …`。Disk Analyzer 的類別容量條在畫面上時，可用空間由它的圖例顯示，這一行改成 `Volume: … used of …`，所以已用、可用、Not covered 各只出現一次。
 - 掃描中顯示已掃描的項目數、已發現的容量、經過時間與目前的資料夾，不顯示百分比。
+- 取消掃描後畫面回到掃描前的樣子（上一次的掃描結果，或沒有結果的空畫面），header 顯示 `Scan cancelled.`。被取消的掃描不產生結果，也不存檔。
 
 ### Disk Analyzer
 
 - 沒有掃描結果時顯示 `Scan Home` 與 `Choose Folder…` 兩個按鈕。
-- 類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段（Applications、Documents、Developer、System Data、Trash、Other），接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），最後是「Free」。下面的圖例列出顏色、類別名稱與大小；點圖例會列出該類別最大的資料夾（最多 10 個），點資料夾會把旭日圖切到那裡，再點一次圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
+- 類別容量條（類似 macOS 設定的「儲存空間」）：每個非空類別一段（Applications、Documents、Developer、System Data、Trash、Other），接著是「Not covered by this scan」（磁碟已用量減掉掃描總和），最後是「Free」。這是畫面上唯一的磁碟容量條。下面的圖例列出顏色、類別名稱與大小，Not covered 那一項寫成 `Not covered by this scan (other folders, unreadable locations, snapshots)`；點圖例會列出該類別最大的資料夾（最多 10 個），點資料夾會把旭日圖切到那裡，再點一次圖例取消選取。分類規則見 [architecture.md](architecture.md) 的「Desktop 的類別容量條」。
   - 只算掃描範圍內的東西，而且 home 底下的 dot 目錄（`.npm`、`.cargo`、`.cache`…）算在 Developer；macOS 把它們算在 Documents。所以數字不會與 macOS 設定完全一致。
 - 旭日圖（三圈）、breadcrumb、目前目錄的子項目清單（名稱、佔比與大小，由大到小）。滑過區塊顯示名稱與大小，點資料夾往下鑽。
 - 清單的每一列有「Reveal in Finder」。
@@ -156,18 +158,23 @@ CLI 預設每次執行都重新掃描；掃描完成（沒有被中斷）就存�
 
 ### Junk Inspector
 
-流程：候選清單、`Review Cleanup`（dry run）、明確確認、結果、重新掃描。真正的清除只能從 Review 畫面的確認按鈕觸發；清除後這次掃描視為過期，必須重新掃描才能再清。
+流程：候選清單、`Review Cleanup`（dry run）、明確確認、清除中、結果、重新掃描。真正的清除只能從 Review 畫面的確認按鈕觸發；清除一開始，這次掃描就視為過期，必須重新掃描才能再清。
 
 - 候選清單的欄位：SIZE、RISK、RULE、PATH，由大到小。
-- 可以勾選的項目依照上面的「選取規則」：處理方式是移到垃圾桶、而且不是 Protected。Protected、inspect-only、managed、permanent delete 的項目列在清單裡但不能勾選，詳細面板會說明原因。
-- 「Include items that cannot be regenerated」開關預設關閉。關閉時 `not_regenerable` 的項目不能勾選，chip 也不會選到；開啟後才能勾選。關閉開關會取消這些項目的勾選。
-- 掃描完成時自動勾選的是預設選取：Low、移到垃圾桶、而且不是 `not_regenerable` 的項目。
-- 快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium、High），和大小篩選一起作用，等同 CLI 的 `--risk` 加 `--min-size`。chip 顯示等級，以及該等級在目前大小篩選下可勾選的項目數、總大小與狀態（none selected、some selected、all selected）。點一下勾選這些項目；這些項目已經全選時再點則全部取消。chip 不會動到被大小篩選隱藏的列，也只會動到原本就能勾選的項目。該等級在目前篩選下沒有可勾選項目時，chip 留在原位，顯示「0 items」且不能點。chip 旁有一行說明「Select applies to the sizes shown」。旁邊的 `Clear` 清空所有勾選，包含被篩選隱藏的項目。
-- 勾選的項目裡有 High 時，Review 畫面顯示明顯的警告。
-- 大小篩選 chip：`All`、`≥ 1 GB`、`≥ 100 MB`（十進位單位，剛好等於門檻的項目算在內）。決定清單顯示哪些列，以及快速選取 chip 作用的範圍。切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filter」。
+- 可以勾選的項目依照上面的「選取規則」：處理方式是移到垃圾桶、而且不是 Protected。Low、Medium、High 都可以勾選。Protected、inspect-only、managed、permanent delete 的項目列在清單裡但不能勾選，詳細面板會說明原因。
+- 掃描完成時自動勾選的是預設選取（`app::select` 加 `Filter::default_for_clean()`）：Low、移到垃圾桶、而且不是 `not_regenerable` 的項目。
+- 清單上方的篩選列有三行，合起來就是一個 `app::Filter`（最小容量、規則 id、是否包含 `not_regenerable`），三個條件同時成立；風險等級由快速選取 chip 在按下時帶入。所以同一組條件下，畫面選到的項目與 CLI 的 `--risk`、`--min-size`、`--rule`、`--include-not-regenerable` 選到的完全相同。
+  - 第一行，快速選取 chip：每個有可勾選項目的風險等級一個（Low、Medium、High），沒有可勾選項目的等級不顯示。chip 顯示等級，以及該等級在目前篩選下可勾選的項目數、總大小與狀態（none selected、some selected、all selected）。點一下勾選這些項目；這些項目已經全選時再點則全部取消。chip 只會動到目前篩選顯示、而且可以勾選的列。該等級在目前篩選下沒有可勾選項目時，chip 留在原位，顯示「0 items」且不能點。旁邊的 `Clear` 清空所有勾選，包含被篩選隱藏的項目；再旁邊有一行說明「Select applies to the rows shown」。
+  - 第二行左邊，大小篩選 chip：`All`、`≥ 10 MB`、`≥ 100 MB`、`≥ 500 MB`、`≥ 1 GB`、`≥ 5 GB`、`≥ 10 GB`（十進位單位，剛好等於門檻的項目算在內）。使用中的那一個有底色與一個實心方點。重新掃描後沿用原本選的大小。
+  - 第二行右邊，「Include items that cannot be regenerated」開關：一個方框加上文字 `· On` 或 `· Off`，預設關閉。關閉時 `not_regenerable` 的項目不能勾選，chip 也不會選到，詳細面板說明原因並指出這個開關；開啟後才能勾選，chip 也會算進去。開啟本身不勾選任何項目；關閉會取消這些項目的勾選。
+  - 第三行，規則篩選 chip：`All rules`，加上這次掃描裡有候選項目的每個規則 id 與它在目前大小篩選下的項目數，順序與清單相同（最大項目所屬的規則在前）。點規則 chip 加入或移出篩選，可以同時選多個；`All rules` 清空規則篩選。使用中的 chip 有底色與實心方點。chip 最多顯示兩列，超過的部分上下捲動。修改規則檔後，已經沒有候選項目的規則會自動從篩選裡移除。
+- 篩選只決定清單顯示哪些列與 chip 作用的範圍，切換篩選本身不改變勾選；被篩掉但仍勾選的項目照樣算進選取總計與 Review，並在總計旁顯示「N selected items hidden by filters」。沒有任何列符合時顯示「No candidates match the size and rule filters.」。
 - 詳細面板：命中的理由（Why）、Side effect、Regenerable、Cleanup，以及不能勾選時的原因。
 - 詳細面板的「Never clean this」：把該項目的路徑加進使用者規則檔的 ignore 清單（寫法與 CLI 的 `rules ignore` 相同：home 底下的路徑存成 `~/...`，其他存絕對路徑），存檔後立刻重新辨識。
 - Review 畫面列出每個項目在 dry run 的結果與副作用，以及會移到垃圾桶的項目數與容量；按鈕是 `Cancel` 與 `Move N items to Trash`。資料來自上一次啟動留下的存檔時，Review 畫面會顯示掃描時間。
+  - 選取裡有 High 項目時（`Selection.includes_high`），清單上方有一個 danger 色邊框的警告框，標題是「Warning: High risk items are selected」。
+  - 選取裡有 `not_regenerable` 項目時，清單上方有一個警告框寫出數量（「N of these items cannot be regenerated」），並說明清空垃圾桶後無法再產生；這些項目各自的那一列第二行以「Cannot be regenerated ·」開頭。
+- 按下確認後，清除在背景執行，視窗照常重畫與回應。這段期間畫面標題是「Cleaning…」，並寫出正在移動的項目數，清單維持 Review 的內容；`Cancel` 與確認按鈕都不能按（確認按鈕顯示 `Cleaning N items…`），header 的 `Rescan` 不能按，Settings 的 Reload、Remove 與風險選項不能按並顯示說明，視窗不能關閉。清除無法中途取消。清除結束後自動切到結果畫面。Review 的 dry run 只做檔案狀態檢查，直接在按下時完成。
 - 結果畫面分開顯示：已移到垃圾桶的項目數與容量、Skipped、Failed、Not executed 的數量、觀測到的可用空間變化，並說明清空垃圾桶後空間才會釋放。畫面上有 `Rescan` 按鈕。
 
 ### History
@@ -182,6 +189,7 @@ CLI 預設每次執行都重新掃描；掃描完成（沒有被中斷）就存�
 - Ignore 清單，每一項有 `Remove`。
 - 規則清單：名稱、id、原本風險、有效風險，以及每條規則的風險選項 `Default`、`Low`、`Medium`、`High`、`Protected`（`Default` 是移除 override）。原本風險是 Protected 的規則沒有選項。使用者自訂的規則標示 user-defined。
 - 每次修改都先存檔，再用記憶體裡的檔案樹重新辨識（不重掃），並清空所有勾選、退出進行中的 Review。存檔失敗就顯示錯誤，狀態不變。透過這裡的修改會重寫整個檔案，手寫的註解會消失。
+- 清除進行中不能修改規則：Reload、Remove 與風險選項都不能按，頁面上方顯示「A cleanup is running. The rules can be changed when it has finished.」。
 
 ### 使用者規則檔的套用
 

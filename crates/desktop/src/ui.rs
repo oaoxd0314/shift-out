@@ -185,6 +185,24 @@ pub fn notice(message: impl Into<SharedString>) -> Div {
         .child(message.into())
 }
 
+/// A bordered panel for something that must be read before acting. `tone` is a semantic
+/// token; the title says in words what the colour stands for.
+pub fn alert(tone: u32, title: impl Into<SharedString>, body: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(tone))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(rgb(tone)).child(title.into()))
+        .child(body.into())
+}
+
 /// WCAG 2 contrast of the tokens. Pure arithmetic on the constants; no window.
 #[cfg(test)]
 mod tests {

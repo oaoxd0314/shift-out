@@ -11,7 +11,8 @@ use gpui::{
     uniform_list,
 };
 
-use crate::categories::{Category, Usage};
+use shift_out_core::app::{Category, Usage};
+
 use crate::explore::{self, DirView};
 use crate::format::{human, tilde};
 use crate::session::Session;
@@ -100,22 +101,16 @@ impl ShiftOut {
             .into_any_element();
         };
 
-        let incomplete = (!session.result.complete).then(|| {
+        let incomplete = (!session.scan.complete).then(|| {
             ui::notice(format!(
                 "Scan incomplete: {} directories could not be read. Sizes are a lower bound.",
-                session.result.errors.len()
+                session.scan.errors.len()
             ))
         });
         let stale = session.is_stale().then(|| {
             ui::notice(
                 "Items were moved to the Trash after this scan. Rescan to see the current state.",
             )
-        });
-        let not_covered = self.usage.map(|usage| {
-            div().text_color(rgb(ui::TEXT_SECONDARY)).child(format!(
-                "Not covered by this scan: {} (other folders, unreadable locations, snapshots)",
-                human(session.not_covered(&usage))
-            ))
         });
 
         let trail = explore::breadcrumb(session.tree(), view.dir);
@@ -180,12 +175,12 @@ impl ShiftOut {
                         },
                     ),
             )
-            .children(not_covered)
             .into_any_element()
     }
 
-    /// One bar for the volume: the scan by category, used space the scan did not see, and
-    /// free space (the bar's background). The legend items select a category.
+    /// The one bar for the volume: the scan by category, used space the scan did not see, and
+    /// free space (the bar's background). The legend items select a category; the legend is
+    /// also the only place that states the not-covered and free sizes.
     fn category_bar(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
         let (not_covered, free) = match &self.usage {
             Some(usage) => (session.not_covered(usage), usage.free_bytes),
@@ -245,7 +240,7 @@ impl ShiftOut {
                         cx.notify();
                     }))
             }))
-            .children(self.usage.map(|usage| {
+            .children(self.usage.iter().flat_map(|usage| {
                 let plain = |color: u32, label: &'static str, bytes: u64| {
                     div()
                         .px_2()
@@ -257,16 +252,16 @@ impl ShiftOut {
                         .child(div().text_color(rgb(ui::TEXT_SECONDARY)).child(label))
                         .child(size(bytes))
                 };
-                div()
-                    .flex()
-                    .when(not_covered > 0, |d| {
-                        d.child(plain(
-                            ui::DATAVIZ_NEUTRAL,
-                            "Not covered by this scan",
-                            not_covered,
-                        ))
-                    })
-                    .child(plain(ui::TRACK, "Free", usage.free_bytes))
+                let uncovered = (not_covered > 0).then(|| {
+                    plain(
+                        ui::DATAVIZ_NEUTRAL,
+                        "Not covered by this scan (other folders, unreadable locations, snapshots)",
+                        not_covered,
+                    )
+                });
+                uncovered
+                    .into_iter()
+                    .chain([plain(ui::TRACK, "Free", usage.free_bytes)])
             }));
 
         div().flex().flex_col().gap_1().child(bar).child(legend)

@@ -173,10 +173,10 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 
 | Module | 內容 | 有沒有 gpui 型別 |
 |---|---|---|
-| `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task | 有 |
+| `main` | 視窗、sidebar、header、掃描與載入存檔的背景 task；資料位置來自 `app::DataPaths::for_home` | 有 |
 | `analyzer_view`、`junk_view`、`history_view`、`settings_view`、`ui` | 各畫面的 rendering 與共用元件 | 有 |
-| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、Review（dry run）、確認清除、過期狀態。能不能勾選、預設勾選、規則的載入與修改、存檔的取用與刪除都呼叫 `shift_out_core::app` | 沒有 |
-| `quick_select` | 風險 chip 與大小篩選的畫面狀態；選到哪些項目由 `app::selection` 決定 | 沒有 |
+| `session` | 一次掃描在畫面上的生命週期：候選項目、勾選狀態、篩選條件（一個 `app::Filter`）、Review（dry run）、清除中、結果、過期狀態。能不能勾選、預設勾選、規則的載入與修改、存檔的取用與刪除都呼叫 `shift_out_core::app` | 沒有 |
+| `quick_select` | 風險 chip、大小篩選、規則篩選的畫面狀態（chip 的數字與狀態、點一下要切換哪些列、哪些列顯示）；選到哪些項目由 `app::select`、顯示哪些列由 `app::matches` 決定 | 沒有 |
 | `explore` | Disk Analyzer 的目錄瀏覽：目前目錄的旭日圖與清單、進入子目錄 | 沒有 |
 | `sunburst` | 旭日圖的 layout（極座標、角度）與 hit testing | 沒有 |
 | `format` | 容量、時間、路徑的顯示格式 | 沒有 |
@@ -184,8 +184,8 @@ Cleaner 與 client 的流程邏輯只透過這個 trait 做 OS 操作，測試�
 - 沒有 gpui 型別的 module 是純 Rust，有單元測試。
 - 元件自己刻，不用 gpui-component。gpui 鎖定 `=0.2.2`，開 `runtime_shaders`（啟動時才編譯 Metal shader，build 不需要完整 Xcode）。
 - 掃描、存檔、載入存檔與辨識在 GPUI 的 background executor 執行。Scanner 的進度寫進一個共用的 slot，UI 每 150 ms 讀一次並重畫，不逐項觸發 render。
-- Review 的 dry run 與真正的清除在 main thread 執行。
-- 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`Session::confirm`），只能從 Review 畫面的確認按鈕走到。
+- Review 的 dry run 在 main thread 執行（每個項目只做幾次檔案狀態檢查）。真正的清除在 background executor 執行：確認按鈕呼叫 `Session::begin_cleanup`，session 進入 Cleaning 階段並交出一個 `CleanupJob`；job 在背景執行清除、寫入清除紀錄、刪除存檔，結果由 `Session::finish_cleanup` 收下。Cleaning 階段拒絕第二次確認、Review、勾選與規則檔的修改，也不能開始掃描或關閉視窗。
+- 真正的清除（`dry_run = false` 的 `cleaner::execute`）在 Desktop 只有一個呼叫點（`CleanupJob::run`）。`CleanupJob` 只能由 `Session::begin_cleanup` 建立，執行一次就消耗掉，而 `begin_cleanup` 只能從 Review 畫面的確認按鈕走到。
 - 清單（目錄內容、候選項目、清除結果、紀錄、規則）用虛擬化的 `uniform_list`。
 - 旭日圖畫三圈；角度小於 0.035 rad 的兄弟區塊合併成一個「Other」區塊，被合併的區塊底下不再往下走。Layout 與清單只在切換目錄時重算。
 - 視窗預設 1180 × 780，最小 980 × 740。
