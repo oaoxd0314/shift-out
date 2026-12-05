@@ -233,7 +233,7 @@ pub fn save_scan_after_cleanup(
 - 結果是 `Deleted` 或 `Trashed` 的項目連同整個子樹離開檔案樹，它的 `logical_size` 與 `allocated_size` 從每一層祖先扣掉，一路到 root。
 - Hard link 照 scanner 的規則更新，結果與重新走訪磁碟相同：被移除子樹裡的名稱從 `FileTree::hard_links` 拿掉；承載容量的那個名稱被移除而檔案還有其他名稱留在樹裡時，留下來的名稱中 id 最小的那個接手容量，它的節點與每一層祖先都加回這些 bytes。Link 數扣掉被永久刪除的名稱數；被移到垃圾桶的名稱仍然是一個 link，不扣。只剩一個 link 的檔案離開這張表，成為一般檔案。
 - `Skipped`、`NotExecuted`、`WouldDelete`、`WouldTrash` 的項目不動。
-- 回傳的樹與 scanner 產生的形狀相同：id 就是位置（沒有空號）、parent 排在 child 前面、同一層的順序不變、`children_index` 與 `parent_id` 一致，所以 `storage::scan_cache::save` 接受它，其他程式也把它當成一般的掃描結果。被移除的節點不留在 arena 裡。
+- 回傳的樹與 scanner 產生的形狀相同：id 就是位置（沒有空號）、parent 排在 child 前面、同一層的順序不變、同一個目錄的子節點 id 連續，所以 `storage::scan_cache::save` 接受它，其他程式也把它當成一般的掃描結果。被移除的節點不留在 arena 裡。
 - `scanned_at`、`complete`、`from_saved` 照原本的值：沒被移除的部分仍然是那次掃描看到的樣子，資料不會顯得比實際新。`errors` 裡路徑在被移除子樹內的項目拿掉，其餘保留。
 - 回傳 `None` 表示需要重新掃描，函式不猜：報告是 dry run；有任何項目是 `Failed`（它可能只被刪掉一部分，實際狀態不明）；被移除項目的路徑在樹裡找不到、是 root 本身、或 identity 與樹裡的節點不同；樹不是 scanner 的形狀，或祖先的容量小於被移除項目的容量。回傳 `None` 時什麼都不存，傳入的 `scan` 在任何情況下都不被修改。
 - 做法是走一遍整個 arena，跳過被移除的子樹並重新編號。時間與額外記憶體都與節點數成正比，與被移除的項目數無關。結果是另一棵樹，所以完成前記憶體裡同時有清除前後兩棵樹；除此之外的工作記憶體是每個節點 5 bytes。
