@@ -15,7 +15,6 @@ mod sunburst;
 mod ui;
 
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
@@ -25,13 +24,13 @@ use gpui::{
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use shift_out_core::app::{self, Category, DataPaths, Rules, ScanSource, Usage};
-use shift_out_core::model::{NodeId, ScanProgress};
+use shift_out_core::model::{FileTree, NodeId, ScanProgress};
 use shift_out_core::platform::macos::MacOs;
 use shift_out_core::platform::{DiskUsage, Platform};
 use shift_out_core::scanner::ScanOptions;
 use shift_out_core::storage::HistoryEntry;
 
-use explore::{Crumb, DirView, Location};
+use explore::Explorer;
 use format::human;
 use session::Session;
 use ui::Button;
@@ -65,10 +64,13 @@ struct ShiftOut {
     running: Option<Running>,
     generation: u64,
     session: Option<Session>,
-    /// Analyzer: the directory or category on screen, with its cached chart layout and rows.
-    /// Its location says which legend item is selected.
-    dir_view: Option<Rc<DirView>>,
+    /// Analyzer: the included categories and the directory on screen, with its cached chart
+    /// layout and rows. Each scan put on screen gets a new one.
+    explorer: Option<Explorer>,
+    /// Analyzer: the chart segment under the pointer.
     hovered: Option<usize>,
+    /// Analyzer: the first-ring segment of the list row under the pointer.
+    hovered_row: Option<usize>,
     /// Analyzer: category breakdown of the current scan.
     categories: Vec<Usage>,
     /// Junk Inspector: candidate shown in the detail panel.
@@ -95,8 +97,9 @@ impl ShiftOut {
             running: None,
             generation: 0,
             session: None,
-            dir_view: None,
+            explorer: None,
             hovered: None,
+            hovered_row: None,
             categories: Vec::new(),
             focused: None,
             history: Vec::new(),
@@ -258,50 +261,41 @@ impl ShiftOut {
             session.set_min_size(previous.filter().min_size);
         }
         self.usage = MacOs.disk_usage(&session.root).ok();
-        let root_id = session.tree().root_id;
         self.categories = app::breakdown(session.tree(), &self.home);
+        // Every category included, at the scan root.
+        self.explorer = Some(Explorer::new(session.tree(), &self.home));
+        (self.hovered, self.hovered_row) = (None, None);
         self.session = Some(session);
         self.focused = None;
-        self.show(Location::Dir(root_id));
     }
 
-    /// Rebuilds the cached chart and rows; called only when the location changes.
-    fn show(&mut self, location: Location) {
-        if let Some(session) = &self.session {
-            let view = explore::view(session.tree(), &self.categories, &self.home, location);
-            self.dir_view = Some(Rc::new(view));
-            self.hovered = None;
-        }
-    }
-
-    /// Moves the analyzer to where `step` leads from the location on screen.
-    fn navigate(
-        &mut self,
-        step: impl FnOnce(&shift_out_core::model::FileTree, Location) -> Location,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(session), Some(view)) = (&self.session, &self.dir_view) else {
-            return;
-        };
-        let next = step(session.tree(), view.location);
-        if next != view.location {
-            self.show(next);
+    /// Applies `change` to the analyzer; the chart and rows are rebuilt by it. The hover
+    /// pointed into the view on screen before and is dropped.
+    fn analyze(&mut self, change: impl FnOnce(&mut Explorer, &FileTree), cx: &mut Context<Self>) {
+        if let (Some(session), Some(explorer)) = (&self.session, &mut self.explorer) {
+            change(explorer, session.tree());
+            (self.hovered, self.hovered_row) = (None, None);
             cx.notify();
         }
     }
 
-    /// A click on a folder, in the chart or the list. A selected category stays selected.
+    /// A click on a folder: in the chart, the list or the breadcrumb.
     fn open_dir(&mut self, target: NodeId, cx: &mut Context<Self>) {
-        self.navigate(|tree, at| explore::enter(tree, at, target), cx);
+        self.analyze(
+            |explorer, tree| {
+                explorer.open(tree, target);
+            },
+            cx,
+        );
     }
 
-    /// A click on a legend item: that category, or the whole scan when it was selected.
-    fn select_category(&mut self, category: Category, cx: &mut Context<Self>) {
-        self.navigate(|tree, at| explore::select_category(tree, at, category), cx);
+    /// A click on a legend item: the category is excluded, or included again.
+    fn toggle_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        self.analyze(|explorer, tree| explorer.toggle(tree, category), cx);
     }
 
-    fn open_crumb(&mut self, crumb: Crumb, cx: &mut Context<Self>) {
-        self.navigate(|tree, at| explore::open_crumb(tree, at, crumb), cx);
+    fn include_all_categories(&mut self, cx: &mut Context<Self>) {
+        self.analyze(|explorer, tree| explorer.include_all(tree), cx);
     }
 
     fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {

@@ -11,8 +11,8 @@ pub mod scan;
 pub mod selection;
 
 pub use categories::{
-    Category, CategoryError, CategorySet, Child, Entry, FilteredView, Folder, MAX_FOLDERS, Rest,
-    Usage, breakdown,
+    Category, CategoryError, CategorySet, Child, FilteredView, Folder, MAX_FOLDERS, Usage,
+    breakdown,
 };
 pub use paths::DataPaths;
 pub use rules::{EditOutcome, IgnorePathError, RuleEdit, RuleEditError, Rules, ignore_form};
